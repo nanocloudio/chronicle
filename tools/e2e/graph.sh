@@ -134,10 +134,10 @@ fi
 emb_yaml=$E2E_GEN/embedded-$E2E_RUN.yaml
 emb_bin=$E2E_GEN/embedded-$E2E_RUN.bin
 cli graph "$DOC" process bcm2712 > "$emb_yaml" 2>/dev/null
-if "$FLX" build --emit image --output "$emb_bin" --epoch 3 --target bcm2712 "$emb_yaml" >/dev/null 2>&1; then
+if "$FLX" build --emit node --output "$emb_bin" --epoch 3 --target bcm2712 "$emb_yaml" >/dev/null 2>&1; then
   ok "a device-authored embedded graph builds an OTA slot image"
 else
-  no graph "fluxor refused the authored embedded graph: $("$FLX" build --emit image --output "$emb_bin" --epoch 3 --target bcm2712 "$emb_yaml" 2>&1 | head -1)"
+  no graph "fluxor refused the authored embedded graph: $("$FLX" build --emit node --output "$emb_bin" --epoch 3 --target bcm2712 "$emb_yaml" 2>&1 | head -1)"
 fi
 
 # Empty sections must be explicit empty collections, never bare keys.

@@ -76,8 +76,8 @@ its own version tag because siblings release independently.
 composing project's `fluxor.lock` must hold, which it holds by declaring each
 provider's project under `[dependencies]` (`fluxor update` pins a dependency's
 modules). [`graph_core.rs`](../../modules/common/graph_core.rs) renders the
-wired graph, and `fluxor build --emit image` resolves its modules from the OCI
-store into the graph image an OTA device pulls.
+wired graph, and `fluxor build --emit node` resolves its modules from the OCI
+store into the node image an OTA device pulls.
 
 An effect is a request the pipeline node before it asks. That node becomes the
 **requester** (`method:` set, `request_out` to the provider's `request_in`,

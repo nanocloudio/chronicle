@@ -19,7 +19,7 @@ Two things it does that a real server makes awkward:
     guess a free one — no window between choosing a port and something binding
     it, and concurrent runs cannot collide.
 
-It serves CONTINUOUSLY rather than once: the harness builds the graph bundle by
+It serves CONTINUOUSLY rather than once: the harness builds the node image by
 booting the graph (which connects), then runs it again to drive the case — so a
 one-shot sink would miss the real delivery. Each completed message overwrites
 <outfile>; the harness polls that file and kills the sink when done.

@@ -1,5 +1,5 @@
 # Workload source manifest for the `chronicle` CLI applet (fluxor's
-# docs/guides/service-bundles.md). `fluxor install chronicle` registers it so
+# docs/guides/workload-packages.md). `fluxor install chronicle` registers it so
 # `fluxor exec chronicle -- <cmd>` dispatches to the chronicle_cli PIC fmod. The graph (linux.yaml, beside this file) is the
 # cli-applet graph: cli_in → chronicle_cli → cli_out.
 [workload]

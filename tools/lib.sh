@@ -1,8 +1,8 @@
 # Shared harness for chronicle's CI gates and E2E drivers (tools/ci, tools/e2e)
 # — sourced, not run.
 #
-# Each E2E builds an example graph bundle with `fluxor run` (killed once the
-# bundle lands — the graph itself idles forever), then drives the fluxor-linux
+# Each E2E builds an example node image with `fluxor run` (killed once the
+# image lands — the graph itself idles forever), then drives the fluxor-linux
 # runtime directly so stdin/stdout are the graph's own cli ports with no build
 # chatter mixed in. Hex in / hex out keeps binary frames printable and
 # assertable with plain string compares.
@@ -13,7 +13,7 @@
 # the symptom is an unrelated-looking protocol failure. Every shared resource is
 # namespaced by $E2E_RUN:
 #
-#   bundle path   `fluxor run` derives it from the yaml BASENAME, so the graph
+#   image path    `fluxor build` derives it from the yaml BASENAME, so the graph
 #                 is copied to `<name>-$E2E_RUN.yaml` → target/linux/<that>/
 #   host ports    allocated from the kernel's ephemeral range, then substituted
 #                 into the generated graph (never hard-coded in a config a
@@ -98,9 +98,9 @@ s.close()'
 }
 
 # build_graph <yaml> [sed-expr…]: copy the example to a run-unique name, apply
-# any substitutions (ports), build its image, export IMG for run_*.
-# The copy is what makes the bundle path unique — `fluxor run` keys the output
-# dir on the yaml's basename.
+# any substitutions (ports), build its node image, export IMG for run_*.
+# The copy is what makes the image path unique — `fluxor build` keys the
+# output dir on the yaml's basename.
 build_graph() {
   local src=$1 base
   shift
@@ -111,18 +111,9 @@ build_graph() {
   local e
   for e in "$@"; do sed -i "$e" "$yaml"; done
 
-  IMG=target/linux/$base-$E2E_RUN/graph.img
+  IMG=target/linux/$base-$E2E_RUN/node.img
   rm -f "$IMG"
-  "$FLX" run "$yaml" </dev/null >/dev/null 2>&1 &
-  local pid=$!
-  E2E_PIDS="$E2E_PIDS $pid"
-  for _ in $(seq 1 240); do
-    [ -s "$IMG" ] && break
-    sleep 0.5
-  done
-  sleep 0.3
-  reap_graph "$pid"
-  [ -s "$IMG" ]
+  timeout 240 "$FLX" build "$yaml" </dev/null >/dev/null 2>&1 && [ -s "$IMG" ]
 }
 
 # start_graph <yaml> [sed-expr…]: build, then leave the graph RUNNING (a server
@@ -134,7 +125,7 @@ start_graph() {
   E2E_PIDS="$E2E_PIDS $GRAPH_PID"
 }
 
-# run_hex <input_hex> <secs> [argv…]: drive the built bundle; stdout as hex.
+# run_hex <input_hex> <secs> [argv…]: drive the built image; stdout as hex.
 # The runtime never exits on its own, so the timeout IS the run window.
 run_hex() {
   local hex=$1 secs=$2

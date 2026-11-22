@@ -18,7 +18,7 @@ property length back as payload.
 
 Like the SMTP sink it binds port 0 and prints the port, so nothing has to guess
 a free one, and it serves CONTINUOUSLY — the harness boots the graph once to
-build its bundle and again to drive the case, so a one-shot broker would miss
+build its image and again to drive the case, so a one-shot broker would miss
 the real publish. Each captured PUBLISH overwrites <outfile> as
 `<topic> <payload>`.
 

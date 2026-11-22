@@ -1,4 +1,4 @@
-# ARENA ADMISSION, exercised against the real loader.
+# ARENA ADMISSION, exercised against the build and the real loader.
 #
 # The same pipeline as sensor_rules/linux.yaml, with a `capacity:` envelope that
 # sizes the state arena DOWN to what the graph actually needs. The envelope is a
@@ -6,29 +6,28 @@
 # image, and the kernel's resource ledger enforces it as the arena's capacity for
 # that deployment, at or below the compiled `STATE_ARENA_SIZE`.
 #
-# The loader carves 24,776 B for `decision` and 328 B for `sensor_intake`: each
-# module's state size plus a 4-byte canary, 8-byte aligned. The `.fmod`s record
-# 24,768 and 320, those state sizes rounded up to whole 64-byte units, and
-# tools/e2e/arena-budget.sh holds each recorded figure to the carve the loader
-# reports, so the recorded numbers are the loader's own and not an independent
-# estimate that happens to look right.
+# The kernel carves the state arena for the natives it instantiates first
+# (`cli_in` and `cli_out`, 72 B each), then 328 B for `sensor_intake` and
+# 24,776 B for `decision`: each module's state size plus a 4-byte canary,
+# 8-byte aligned. The `.fmod`s record 24,768 and 320, those state sizes rounded
+# up to whole 64-byte units, and tools/e2e/arena-budget.sh holds the build's
+# state-arena table to each recorded figure plus 8, so the charged numbers are
+# the recorded ones and not an independent estimate that happens to look right.
 #
-# `fits` is sized at the sum of the two, 25,104. `tight` is one byte under it.
-# tools/e2e/arena-budget.sh drives both: the first must load and decide, the
-# second must be REFUSED AT MODULE LOAD, and the refusal must name the envelope
-# rather than the compiled arena — two ceilings guard this pool and a diagnostic
-# that named the wrong one would send a reader to rebuild a kernel over a number
-# that had nothing to do with it.
+# `fits` is sized at the sum of the four carves, 72 + 328 + 24,776 + 72 =
+# 25,248. `tight` is one byte under it. tools/e2e/arena-budget.sh drives both:
+# the first must build, load and decide; the second must be REFUSED BY THE
+# BUILD, over by 1 B, so it never reaches the loader.
 #
-# That refusal point is the claim limit_register.md makes about the state arena,
-# "exhaustion is refused at module load, not at the allocation that overruns",
-# and this is where it is checked.
+# The build applies the loader's carve rule, so this is where the claim
+# limit_register.md makes about the state arena, "exhaustion is refused at
+# module load, not at the allocation that overruns", is checked.
 #
-# This arm is sized at exactly what the two modules need.
+# This arm is sized at exactly what the four carves need.
 target: linux
 tick_us: 100
 capacity:
-  state_arena: 25104
+  state_arena: 25248
 platform:
   cli: {}
 modules:

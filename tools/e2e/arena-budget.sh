@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
-# ARENA ADMISSION — the loader refuses exhaustion at module load, to the byte.
+# ARENA ADMISSION — a graph whose state does not fit its arena is refused, to
+# the byte, before anything runs.
 #
 # `limit_register.md` says of the state arena: "Exhaustion is refused at module
-# load, not at the allocation that overruns." This checks it against the real
-# loader, using the packaging-time `capacity:` envelope to size the arena down
-# to the graph's exact need.
+# load, not at the allocation that overruns." The build holds the graph to the
+# same carve rule the loader applies, so a graph over its packaging-time
+# `capacity:` envelope is refused when its node image is built and never
+# reaches the loader at all.
 #
-# The two graphs differ by ONE BYTE of envelope:
-#   fits  — 25,104 B, exactly what `sensor_intake` (328) + `decision` (24,776)
-#           need. Must load and decide.
-#   tight — 25,103 B. `decision` must be refused, and nothing must be emitted.
+# The envelope is everything the kernel carves from the state arena: the
+# natives it instantiates (`cli_in`, `cli_out`, 72 B each), which carve first,
+# then the modules (`sensor_intake` 328, `decision` 24,776). The two graphs
+# differ by ONE BYTE of envelope:
+#   fits  — 25,248 B, exactly that sum. Must build, load and decide.
+#   tight — 25,247 B. The build must refuse it, over by 1 B, and write nothing.
 #
-# 24,776 and 328 are the loader's carves: the module's state size plus a 4-byte
-# canary, 8-byte aligned. The refusal names both (`need=`, `used=`), and the last
-# check below holds the state figure `pack` recorded in each `.fmod` (whole
-# 64-byte units, what compose-time admission charges: 24,768 and 320) to the
-# carve the loader actually made — so the recorded numbers are the loader's own,
-# not an estimate that happens to look right.
+# A module's carve is its state size plus a 4-byte canary, 8-byte aligned. The
+# last check holds the build's state-arena table for `fits` to the state figure
+# `pack` recorded in each `.fmod` (whole 64-byte units, 24,768 and 320) plus
+# the 8 bytes the carve adds, the natives to 72, and the envelope to the
+# table's total — so none of 24,776 / 328 / 72 / 25,248 is taken on trust.
 . "$(dirname "$0")/../lib.sh"
 modules_ready || { no arena "fluxor modules build failed"; finish; exit; }
 
@@ -42,61 +45,54 @@ else
   no arena "graph at its exact need produced '$fits', expected the decided outcome"
 fi
 
-tight=$(run_one tight)
-if [ -n "$tight" ]; then
-  no arena "one byte under the need still produced '$tight' — the loader did not refuse"
-elif ! grep -q "STATE ARENA EXHAUSTED" "$E2E_GEN/tight.err" 2>/dev/null; then
-  no arena "one byte under the need emitted nothing, but the loader never said why"
+# Build a graph's node image; prints the build's output (the state-arena
+# table, or the refusal).
+build_node() { # <graph>
+  "$FLX" build --emit node --output "$E2E_GEN/$1.node" "examples/arena_budget/$1.yaml" 2>&1
+}
+
+tight_out=$(build_node tight)
+tight_rc=$?
+if [ "$tight_rc" -eq 0 ]; then
+  no arena "one byte under the need still built"
+elif ! want "$tight_out" "over by 1 B"; then
+  no arena "the build refused the graph one byte under the need, but not by 1 B: $(printf '%s' "$tight_out" | grep -i 'error' | head -1)"
+elif [ -e "$E2E_GEN/tight.node" ]; then
+  no arena "the build refused the graph one byte under the need, but still wrote its image"
 else
-  ok "arena admission: one byte under the need is refused at module load"
+  ok "arena admission: one byte under the need is refused by the build, over by 1 B"
 fi
 
-# WHICH ceiling refused. Two guard this arena — the compiled `STATE_ARENA_SIZE`
-# and the packaged capacity envelope — and here it is the envelope, by
-# construction: the graph sets it one byte below the need while the compiled arena
-# is untouched and vastly larger. A refusal that named the compiled constant would
-# send a reader to rebuild a kernel over a number that had nothing to do with it,
-# so the message has to distinguish them and this asserts that it does.
-if grep -q "deployment envelope" "$E2E_GEN/tight.err" 2>/dev/null &&
-   grep -q "cap=25103" "$E2E_GEN/tight.err" 2>/dev/null; then
-  ok "arena admission: the refusal names the envelope and the cap actually in force"
-else
-  no arena "the loader refused but named the wrong ceiling: $(grep -o 'STATE ARENA EXHAUSTED.*' "$E2E_GEN/tight.err" 2>/dev/null | head -1)"
-fi
-
-# THE RECORDED FIGURES ARE THE LOADER'S OWN. The refusal reports the carve it
-# could not make (`need=`, decision) and the offset already carved before it
-# (`used=`, sensor_intake, loaded first). A carve is `align8(state + 4)`, so the
-# module's state size lies in [carve-11, carve-4]; `pack` records that size
-# rounded up to 64 bytes. Each `.fmod`'s recorded figure must be the 64-byte
-# rounding of a size in that window, and the envelope that fits must be the
-# two carves summed — so none of 24,776 / 328 / 25,104 is taken on trust.
-refusal=$(grep -o 'deployment envelope.*' "$E2E_GEN/tight.err" 2>/dev/null | head -1)
-need=$(printf '%s' "$refusal" | grep -oE 'need=[0-9]+' | grep -oE '[0-9]+')
-used=$(printf '%s' "$refusal" | grep -oE 'used=[0-9]+' | grep -oE '[0-9]+')
+# THE TABLE IS THE RECORDED FIGURES' OWN. The build charges each module
+# `align8(state + 4)`; `pack` records the state rounded up to 64 bytes, which
+# for these two modules is already 8-aligned with 4 spare, so the carve is the
+# recorded figure + 8. The natives are charged the state their vtables take.
+fits_out=$(build_node fits)
+row() { printf '%s\n' "$fits_out" | sed -n '/^State arena/,/^  total/p' \
+  | awk -v n="$1" '$1 == n { print $2; exit }'; }
 recorded() { "$FLX" inspect "target/fluxor/aarch64/modules/$1.fmod" 2>/dev/null \
   | grep -oE 'state: [0-9]+' | grep -oE '[0-9]+'; }
-# 0 when `rec` is the 64-byte rounding of some state size a carve of `c` implies.
-matches_carve() { # <recorded> <carve>
-  local rec=$1 c=$2 sz
-  for sz in $(seq $((c - 11)) $((c - 4))); do
-    [ $(((sz + 63) / 64 * 64)) -eq "$rec" ] && return 0
-  done
-  return 1
-}
 dec_rec=$(recorded decision)
 si_rec=$(recorded sensor_intake)
+dec=$(row decision)
+si=$(row sensor_intake)
+ci_in=$(row cli_in)
+ci_out=$(row cli_out)
+total=$(row total)
 fits_cap=$(grep -oE 'state_arena: [0-9]+' examples/arena_budget/fits.yaml | grep -oE '[0-9]+')
-if [ -z "$need" ] || [ -z "$used" ] || [ -z "$dec_rec" ] || [ -z "$si_rec" ]; then
-  no arena "missing a figure: need='$need' used='$used' recorded decision='$dec_rec' sensor_intake='$si_rec'"
-elif ! matches_carve "$dec_rec" "$need"; then
-  no arena "decision.fmod records $dec_rec B, not the 64-byte rounding of the loader's carve $need"
-elif ! matches_carve "$si_rec" "$used"; then
-  no arena "sensor_intake.fmod records $si_rec B, not the 64-byte rounding of the loader's carve $used"
-elif [ "$fits_cap" -ne $((need + used)) ]; then
-  no arena "fits.yaml sizes the envelope at $fits_cap B, but the loader carves $need + $used = $((need + used))"
+if [ -z "$dec" ] || [ -z "$si" ] || [ -z "$ci_in" ] || [ -z "$ci_out" ] || [ -z "$total" ] \
+   || [ -z "$dec_rec" ] || [ -z "$si_rec" ]; then
+  no arena "missing a figure: decision='$dec' sensor_intake='$si' cli_in='$ci_in' cli_out='$ci_out' total='$total' recorded decision='$dec_rec' sensor_intake='$si_rec'"
+elif [ "$dec" -ne $((dec_rec + 8)) ]; then
+  no arena "the build charges decision $dec B, not its recorded $dec_rec + 8"
+elif [ "$si" -ne $((si_rec + 8)) ]; then
+  no arena "the build charges sensor_intake $si B, not its recorded $si_rec + 8"
+elif [ "$ci_in" -ne 72 ] || [ "$ci_out" -ne 72 ]; then
+  no arena "the build charges the natives cli_in $ci_in B and cli_out $ci_out B, not 72 each"
+elif [ "$fits_cap" -ne "$total" ]; then
+  no arena "fits.yaml sizes the envelope at $fits_cap B, but the build charges $total"
 else
-  ok "arena admission: recorded state ($dec_rec, $si_rec) is the loader's carve ($need, $used) rounded to 64 B, and fits = $((need + used))"
+  ok "arena admission: the build charges recorded state + 8 ($dec, $si) and natives 72 each, and fits = $total"
 fi
 
 finish

@@ -55,7 +55,7 @@ limit_register_coverage = "fail"
 # tests at all (standards/make.md §5 — the loam trap).
 
 [ci.test]
-# The graph E2E gate: each script builds an example graph bundle and drives the
+# The graph E2E gate: each script builds an example node image and drives the
 # built .fmod artefacts through the fluxor-linux runtime, asserting real output:
 # exact frames for the on-device engines, and for the network compositions what
 # a live counterparty received — an SMTP sink, an MQTT broker or an HTTP echo
@@ -74,10 +74,14 @@ scripts = [
   "tools/ci/core-coverage.sh",
   "tools/ci/resource-summary.sh",
   "tools/ci/hop-count.sh",
-  # Behavioural drivers: each builds a graph bundle and drives the real .fmod
+  # Behavioural drivers: each builds a node image and drives the real .fmod
   # artefacts through the fluxor-linux runtime, asserting real output.
   "tools/e2e/*.sh",
 ]
+
+[[ci.examples.exemption]]
+path   = "examples/arena_budget/tight.yaml"
+reason = "deliberately one byte over its state arena; tools/e2e/arena-budget.sh asserts that the build refuses it"
 
 [ci.hygiene]
 # `modules/**` are no_std PIC objects that cannot host a test harness, so inline
@@ -100,16 +104,3 @@ reason = """Chronicle's engines mount the shared cores in modules/common/* whole
 so each engine's compile sees every core while consuming a subset; the unused \
 items belong to mounted files, not to the engine, so there is no call site to \
 put an #[expect] on."""
-
-# Manifest roots for the telemetry id-table (names, histogram bounds,
-# dimension domains): chronicle graphs COMPOSE store-resolved modules from
-# these sibling checkouts, and both the build's digest/bounds injection and
-# `fluxor id-table` resolve against the SAME list, so the digest handshake
-# holds with name-complete rows.
-[observability]
-id_table_dirs = [
-  "../fluxor/modules",
-  "../wave/modules",
-  "../clustor/modules",
-  "../quantum/modules",
-]

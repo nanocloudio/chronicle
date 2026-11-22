@@ -287,8 +287,8 @@ fluxor_rt::define_params! {
 
     // Every program param is a `blob`: its own bytes, in chunks of at most
     // 255 written straight into the buffer it is used from, the first led by
-    // its whole length (blob_core). `set_defaults()` hands each handler zero
-    // bytes first, which a `BlobIn` takes as no chunk.
+    // its whole length (blob_core). An absent param runs no handler; an
+    // empty one hands it zero bytes, which a `BlobIn` takes as no chunk.
     //
     // A pre-lowered bytecode `def`.
     1, def, blob, 0 => |s, d, len| {

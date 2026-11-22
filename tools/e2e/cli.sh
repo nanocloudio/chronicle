@@ -6,7 +6,7 @@
 #
 # The applet's GRAPH is driven directly (argv after `--`, exactly as `cli_in`
 # delivers it) rather than through `fluxor install` + `fluxor exec`. Install
-# writes a fixed bundle path (`target/fluxor/chronicle`) and mutates the global
+# writes a fixed package path (`target/fluxor/packages/chronicle`) and mutates the global
 # applet registry, so two concurrent runs would reinstall over each other
 # mid-exec. The install/exec plumbing is fluxor's
 # to test; what chronicle owns is the applet's behaviour, and this drives it
