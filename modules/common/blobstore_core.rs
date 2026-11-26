@@ -16,6 +16,11 @@
 // hash of its body: it can only write the same object again. A store that
 // decides inside the call never answers pending.
 //
+// A store decides one write at a time and refuses another meanwhile with
+// `EBUSY`: nothing taken. That is `Busy`, never a failure: the caller holds its
+// operation and asks the same write again on a later step, when the store's own
+// step has decided the one in flight.
+//
 // A read can be "not yet" too: `GET` and `RANGE_GET` MAY answer `EAGAIN` while
 // the provider's backing fetch has not landed. That is never absence: the read
 // reports `WouldBlock`, decides nothing, and the caller holds its operation and
@@ -47,7 +52,7 @@ pub const OBJ_CLOSE: u32 = crate::abi::registry::storage_object::CLOSE;
 use crate::abi::contracts::storage::object::{
     key as okey, precondition, put, range_get, write_answer, Kept, WriteAnswer,
 };
-use crate::abi::kernel_abi::errno::{EAGAIN, ENOENT, ENXIO};
+use crate::abi::kernel_abi::errno::{EAGAIN, EBUSY, ENOENT, ENXIO};
 
 /// Longest key this core builds: the prefix plus 64 hex characters.
 pub const BLOB_KEY_MAX: usize = 96;
@@ -60,6 +65,9 @@ pub enum BlobError {
     /// The provider took the write but has not decided it (`EINPROGRESS`).
     /// Not a failure: the write may still land, and repeating it is safe.
     Pending,
+    /// The store is deciding another write and took nothing (`EBUSY`). Not a
+    /// failure: ask the same write again, unchanged, on a later step.
+    Busy,
     /// A read answered "not yet" (`EAGAIN`): nothing is decided — not
     /// absence, not failure. The caller holds its operation unchanged, issues
     /// no write after it, and asks the same read again on a later step.
@@ -262,6 +270,7 @@ unsafe fn put_raw(
         body.len(),
     )) {
         WriteAnswer::Decided(0) => Ok(()),
+        WriteAnswer::Decided(EBUSY) => Err(BlobError::Busy),
         WriteAnswer::Decided(_) => Err(BlobError::PutFailed),
         WriteAnswer::Pending => Err(BlobError::Pending),
     }

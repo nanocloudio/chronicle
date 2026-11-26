@@ -27,7 +27,7 @@
 modules_ready || { no slot "fluxor modules build failed"; finish; exit; }
 
 use_store
-build_graph packaging/applet/chronicle/linux.yaml || { no slot "cli build"; finish; exit; }
+build_graph packaging/applet/chronicle/linux.yaml "$STORE_SED" || { no slot "cli build"; finish; exit; }
 cli() { run_text "" 10 -- "$@"; }
 
 # A small image with the layout fluxor emits: header, then modules, then config

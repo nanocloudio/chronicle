@@ -43,8 +43,10 @@ pub enum CkptError {
     Store,
     /// The store took a write but has not decided it yet.
     Pending,
-    /// A read answered "not yet": nothing is decided. Hold the operation and
-    /// ask again on a later step; never read this as "no checkpoint".
+    /// A read answered "not yet", or a write found the store busy deciding
+    /// another (`EBUSY`, nothing taken): nothing is decided. Hold the operation
+    /// and ask again on a later step; never read this as "no checkpoint". A
+    /// save asked again re-puts its body under the same digest, which is safe.
     WouldBlock,
     /// No checkpoint has been saved, or the one referenced is absent.
     NotFound,
@@ -64,7 +66,7 @@ impl From<BlobError> for CkptError {
         match e {
             BlobError::PutFailed => CkptError::Store,
             BlobError::Pending => CkptError::Pending,
-            BlobError::WouldBlock => CkptError::WouldBlock,
+            BlobError::Busy | BlobError::WouldBlock => CkptError::WouldBlock,
             BlobError::NotFound => CkptError::NotFound,
             BlobError::ReadFailed(e) => CkptError::ReadFailed(e),
             BlobError::TooLarge => CkptError::TooLarge,

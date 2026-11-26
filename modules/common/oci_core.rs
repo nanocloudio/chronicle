@@ -62,8 +62,10 @@ pub enum OciError {
     Store,
     /// The store took a write but has not decided it yet.
     Pending,
-    /// A read answered "not yet": nothing is decided and nothing was written
-    /// after it. Ask the same operation again on a later step.
+    /// A read answered "not yet", or a write found the store busy deciding
+    /// another (`EBUSY`, nothing taken): nothing was written after it. Every
+    /// write an operation makes is idempotent, so ask the same operation again
+    /// on a later step.
     WouldBlock,
     /// A referenced blob, tag, or required member is absent.
     NotFound,
@@ -85,7 +87,7 @@ impl From<BlobError> for OciError {
         match e {
             BlobError::PutFailed => OciError::Store,
             BlobError::Pending => OciError::Pending,
-            BlobError::WouldBlock => OciError::WouldBlock,
+            BlobError::Busy | BlobError::WouldBlock => OciError::WouldBlock,
             BlobError::NotFound => OciError::NotFound,
             BlobError::ReadFailed(e) => OciError::ReadFailed(e),
             BlobError::TooLarge => OciError::TooLarge,

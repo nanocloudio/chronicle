@@ -12,10 +12,9 @@
 . "$(dirname "$0")/../lib.sh"
 modules_ready || { no ckpt "fluxor modules build failed"; finish; exit; }
 
-export FLUXOR_STORE_DIR="$PWD/$E2E_GEN/store"
-mkdir -p "$FLUXOR_STORE_DIR"
+use_store
 
-build_graph packaging/applet/chronicle/linux.yaml || { no ckpt "cli build"; finish; exit; }
+build_graph packaging/applet/chronicle/linux.yaml "$STORE_SED" || { no ckpt "cli build"; finish; exit; }
 cli() { run_text "" 10 -- "$@"; }
 
 # Before anything is saved, recovery must say so rather than invent a state.

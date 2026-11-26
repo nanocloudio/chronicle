@@ -80,11 +80,13 @@ buffer_size  = 16
 
 # Content-addressed blob storage: `put`/`get` keep sealed artefacts under
 # `blobs/sha256/<hex>`, so a node that authors an artefact can also serve it.
-# Optional in practice — every other subcommand is pure compute and runs with no
-# provider wired; only put/get need this.
+# The claim is optional: every other subcommand is pure compute and runs with no
+# provider composed; only the store subcommands call it, and without a provider
+# they report that no store answered.
 [[resources]]
 requires_contract = "storage.object"
 access            = "write"
+optional          = true
 
 [observability]
 exempt = "run-to-completion CLI applet; no steady-state throughput to observe"

@@ -148,12 +148,16 @@ run_text() {
 # `build_graph packaging/applet/chronicle/linux.yaml`.
 cli() { run_text "" 10 -- "$@"; }
 
-# Route storage.object at a per-run directory, so concurrent runs never share
-# blobs. The linux runtime only wires a real backend when this is set; unset,
-# every put/get would (correctly) report no provider.
+# A per-run durable store, so concurrent runs never share objects. A graph
+# answers `storage.object` only when it composes a provider: pass `$STORE_SED`
+# to build_graph and the generated graph composes fluxor's `store` module,
+# its log in `$STORE_DIR` (absolute, at most 96 bytes). Every graph built with
+# it in one run shares that log, which is what carries objects from one
+# invocation to the next.
 use_store() {
-  export FLUXOR_STORE_DIR="$PWD/$E2E_GEN/store"
-  mkdir -p "$FLUXOR_STORE_DIR"
+  STORE_DIR="$PWD/$E2E_GEN/store"
+  mkdir -p "$STORE_DIR"
+  STORE_SED="/^modules:/a\\  - name: store\\n    dir: $STORE_DIR\\n    durable: on"
 }
 
 # Wait for a TCP port to accept, bounded. Readiness must be the port itself:

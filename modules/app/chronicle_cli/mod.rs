@@ -1251,8 +1251,11 @@ fn cmd_ckpt_save(s: &mut Work, hex: &[u8]) -> (usize, i32) {
         return (append(&mut s.out, 0, b"error: not valid hex\n"), 1);
     };
     // SAFETY: `s.syscalls` is the live table installed by module_new.
+    // A store busy deciding another write took nothing: the save is asked
+    // again on the next step, and re-putting its body is safe.
     match unsafe { ckpt_save(&*s.syscalls, &s.ir[..n]) } {
         Ok(d) => print_digest(&mut s.out, &d),
+        Err(CkptError::WouldBlock) => (0, WAIT),
         Err(e) => (ckpt_err(&mut s.out, e), 1),
     }
 }
@@ -1511,7 +1514,9 @@ fn cmd_oci_push(s: &mut Work, hex: &[u8], tag: &[u8]) -> (usize, i32) {
     };
     match r {
         Ok(d) => print_digest(&mut s.out, &d),
-        // The index read comes before any write, so a held push wrote nothing.
+        // Held on the index read, before any write, or on a write the busy
+        // store took nothing of: every write the push makes is idempotent, so
+        // asking it again on the next step is safe.
         Err(OciError::WouldBlock) => (0, WAIT),
         Err(e) => (oci_err(&mut s.out, e), 1),
     }
@@ -1634,6 +1639,8 @@ fn cmd_put(s: &mut Work, hex: &[u8]) -> (usize, i32) {
     let r = unsafe { blob_put(&*s.syscalls, &s.ir[..blen]) };
     match r {
         Ok(d) => print_digest(&mut s.out, &d),
+        // The store took nothing while it decides another write: ask again.
+        Err(BlobError::Busy) => (0, WAIT),
         Err(e) => (oci_err(&mut s.out, OciError::from(e)), 1),
     }
 }
@@ -2443,8 +2450,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             };
 
             if code == WAIT {
-                // A store read answered "not yet". The command decided
-                // nothing and wrote nothing after that read; it is asked
+                // A store read answered "not yet", or a write found the
+                // store busy and was taken nothing of. The command decided
+                // nothing and wrote nothing after that call; it is asked
                 // again on the next step — never within this one, since a
                 // store frees room only between steps.
                 s.held = 1;
