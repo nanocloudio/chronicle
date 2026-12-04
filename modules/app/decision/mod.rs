@@ -21,12 +21,6 @@
 //! and the reason, so a graph that stalls on a missing field says why.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other chronicle modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -35,7 +29,7 @@ use fluxor_abi as abi;
 
 use fluxor_rt::*;
 
-mod dec {
+pub mod dec {
     use super::abi::SyscallTable;
     include!("../../common/vm_core.rs");
     include!("../../common/pipeline_core.rs");
@@ -176,16 +170,12 @@ fluxor_rt::module_facts! { state: ModuleState }
 // rather than discovered when the device fails to load it.
 
 #[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
-#[no_mangle]
 #[link_section = ".text.module_new"]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "the fluxor module ABI entry point: the runtime owns these pointers and \
               their validity is the ABI's contract, and the signature is fixed by that \
-              contract rather than chosen here"
+              contract rather than chosen here (`decision::module_new`)"
 )]
 pub extern "C" fn module_new(
     in_chan: i32,

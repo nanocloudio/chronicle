@@ -18,8 +18,8 @@
 //
 // Backpressure. Any store call may answer "not yet": a read `Read::Pending`, and
 // a run's create, a block chunk's write or a run's commit `Put::Pending` (over
-// `storage.object`: `PUT_STREAMED_OPEN` / `PUT_STREAMED_WRITE` `EAGAIN`, nothing
-// taken; `PUT_STREAMED_COMMIT` `EINPROGRESS`, ask again byte-identical). The sort
+// `storage.object`: `PUT_STREAMED_OPEN` / `PUT_STREAMED_WRITE` `RETRY`, nothing
+// taken; `PUT_STREAMED_COMMIT` `IN_PROGRESS`, ask again byte-identical). The sort
 // then parks exactly where it was — the run not yet created, the block flushed
 // up to the chunk refused, the run not yet sealed — and the call returns; the
 // next `step` (or `next`) asks the same thing again, ahead of anything after it.
@@ -76,7 +76,7 @@ pub enum ExtErr {
     TooManyRuns,
     /// A block failed its CRC or framing check.
     Corrupt,
-    /// The run store refused (its errno).
+    /// The run store refused (its answer).
     Store(i32),
     /// An operation not valid in the current phase.
     Phase,
@@ -99,7 +99,7 @@ pub enum Put {
     /// or the commit not yet decided. The sort asks the same call again with
     /// the same arguments on a later step, never within this one.
     Pending,
-    /// Refused (the store's errno); the sort fails.
+    /// Refused (the store's answer); the sort fails.
     Err(i32),
 }
 

@@ -71,7 +71,7 @@ pub enum Reason {
     Corrupt = 8,
     /// Content did not match its content address.
     DigestMismatch = 9,
-    /// The channel could not accept the write yet (`EAGAIN`); retain and retry.
+    /// The channel could not accept the write yet (`RETRY`); retain and retry.
     WouldBlock = 10,
     /// A capability/authorisation refusal.
     Permission = 11,

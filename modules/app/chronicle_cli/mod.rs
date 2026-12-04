@@ -36,12 +36,6 @@
 //! version in release tables (`version_digest`).
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other chronicle modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -52,7 +46,7 @@ use fluxor_rt::*;
 
 // Evaluator + staged executor + hex codec + IR lowerer — identical source to
 // the on-device engines, all in ONE module so cross-references resolve.
-mod tc {
+pub mod tc {
     // `blobstore_core` talks to a provider, so unlike the pure-compute cores it
     // needs the ABI surface.
     use super::abi::SyscallTable;
@@ -211,9 +205,7 @@ use tc::{
     STAGE_SCRATCH_CAP,
 };
 
-const PORT_INPUT: u8 = 0;
 const PORT_OUTPUT: u8 = 1;
-const STEP_DONE: i32 = 1;
 
 // Sized as 2 x PLAN_BUF: a `.plan` travels as ONE hex argument, so the
 // argv record is twice the document plus the subcommand. The two constants
@@ -543,7 +535,10 @@ fn cmd_agg(s: &mut Work, arec: &[u8], argv: &[(usize, usize)], argc: usize) -> (
 /// pinned by the baked digests in `tests/harness/tests/chronicle_cli_suites/`
 /// (the corpus suite). A node that can do this can author a
 /// content-addressed artefact without a Linux toolchain.
-#[allow(clippy::too_many_arguments, reason = "one argument per artefact field")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per artefact field (`cmd_seal`)"
+)]
 fn cmd_seal(
     s: &mut Work,
     schema: &[u8],
@@ -588,7 +583,10 @@ fn cmd_seal(
 
 /// `seal-tf <schema> <params> <src> <pkg> <sym> <in_ty> <out_ty>`: seal a
 /// Transformation — the artefact a pipeline stage is made of.
-#[allow(clippy::too_many_arguments, reason = "one argument per artefact field")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument per artefact field (`cmd_seal_tf`)"
+)]
 fn cmd_seal_tf(
     s: &mut Work,
     schema: &[u8],
@@ -1292,8 +1290,8 @@ fn ckpt_err(out: &mut [u8], e: CkptError) -> usize {
         }
         CkptError::NotFound => append(out, 0, b"error: no checkpoint saved\n"),
         // Never "no checkpoint": the store could not say.
-        CkptError::ReadFailed(errno) => {
-            let p = append_read_failed(out, errno);
+        CkptError::ReadFailed(answer) => {
+            let p = append_read_failed(out, answer);
             append(out, p, b"; a checkpoint may exist\n")
         }
         CkptError::TooLarge => append(out, 0, b"error: checkpoint too large for the buffers\n"),
@@ -1581,13 +1579,13 @@ fn cmd_oci_fetch(s: &mut Work, hex: &[u8]) -> (usize, i32) {
     }
 }
 
-/// `error: the store failed the read (errno N)` — a refusal that is not
-/// absence (`EIO`, `ENOSPC`, `EACCES`, …). The caller finishes the line.
-fn append_read_failed(out: &mut [u8], errno: i32) -> usize {
-    let code = errno.unsigned_abs();
+/// `error: the store failed the read (answer -N)` — a refusal that is not
+/// absence (`IO_FAILED`, `NO_SPACE`, `DENIED`, …). The caller finishes the line.
+fn append_read_failed(out: &mut [u8], answer: i32) -> usize {
+    let code = answer.unsigned_abs();
     let mut d = [0u8; 4];
     let dl = dec_u8(if code > 255 { 255 } else { code as u8 }, &mut d);
-    let mut p = append(out, 0, b"error: the store failed the read (errno ");
+    let mut p = append(out, 0, b"error: the store failed the read (answer -");
     p = append(out, p, &d[..dl]);
     append(out, p, b")")
 }
@@ -1610,8 +1608,8 @@ fn oci_err(out: &mut [u8], e: OciError) -> usize {
         OciError::WouldBlock => append(out, 0, b"error: the store has not answered the read yet\n"),
         OciError::NotFound => append(out, 0, b"error: not found\n"),
         // Never "not found": the store could not say, and nothing was written.
-        OciError::ReadFailed(errno) => {
-            let p = append_read_failed(out, errno);
+        OciError::ReadFailed(answer) => {
+            let p = append_read_failed(out, answer);
             append(out, p, b"; nothing was written\n")
         }
         OciError::TooLarge => append(out, 0, b"error: too large for the bounded buffers\n"),
@@ -2020,16 +2018,12 @@ fluxor_rt::module_facts! { state: State, stack: tc::CELC_MAX_DEPTH * 1024 + 16 *
 // artefact or argv bound; re-derive this if one is added to a frame.
 
 #[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
-#[no_mangle]
 #[link_section = ".text.module_new"]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "the fluxor module ABI entry point: the runtime owns these pointers and \
               their validity is the ABI's contract, and the signature is fixed by that \
-              contract rather than chosen here"
+              contract rather than chosen here (`chronicle_cli::module_new`)"
 )]
 pub extern "C" fn module_new(
     in_chan: i32,
@@ -2478,11 +2472,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 s.w.out.as_ptr().add(s.out_off as usize),
                 remaining,
             );
-            // A full ring answers EAGAIN (writes are all-or-nothing):
+            // A full ring answers RETRY (writes are all-or-nothing):
             // retry next step. Any other negative is a broken channel.
             if w > 0 {
                 s.out_off += w as u16;
-            } else if w == 0 || w == abi::kernel_abi::errno::EAGAIN {
+            } else if w == 0 || w == abi::kernel_abi::answer::RETRY {
                 return StepReturn::Continue;
             } else {
                 s.done = 1;
@@ -2497,7 +2491,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             let w = (sys.channel_write)(s.exit_chan, c.as_ptr(), c.len());
             if w == c.len() as i32 {
                 s.exit_done = 1;
-            } else if w == 0 || w == abi::kernel_abi::errno::EAGAIN {
+            } else if w == 0 || w == abi::kernel_abi::answer::RETRY {
                 return StepReturn::Continue;
             } else {
                 s.done = 1;

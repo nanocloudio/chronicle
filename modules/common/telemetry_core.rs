@@ -22,7 +22,10 @@ const TLM_INTERVAL_MS: u64 = 5000;
 ///
 /// # Safety
 /// `sys` must be a live `SyscallTable` (as in `module_step`).
-#[allow(dead_code, reason = "emit-side helper; used by instrumented modules")]
+#[allow(
+    dead_code,
+    reason = "emit-side helper; used by instrumented modules (`tlm_tick`)"
+)]
 #[inline]
 unsafe fn tlm_tick(sys: &SyscallTable, last_ms: &mut u64) -> Option<(u16, u64)> {
     if !dev_telemetry_enabled(sys) {
@@ -44,7 +47,10 @@ unsafe fn tlm_tick(sys: &SyscallTable, last_ms: &mut u64) -> Option<(u16, u64)> 
 ///
 /// # Safety
 /// As `tlm_tick`.
-#[allow(dead_code, reason = "emit-side helper; used by instrumented modules")]
+#[allow(
+    dead_code,
+    reason = "emit-side helper; used by instrumented modules (`tlm_counter`)"
+)]
 #[inline]
 unsafe fn tlm_counter(sys: &SyscallTable, midx: u16, t: u64, id: u16, value: u64) {
     dev_telemetry_metric(
@@ -63,7 +69,10 @@ unsafe fn tlm_counter(sys: &SyscallTable, midx: u16, t: u64, id: u16, value: u64
 ///
 /// # Safety
 /// As `tlm_tick`.
-#[allow(dead_code, reason = "emit-side helper; used by instrumented modules")]
+#[allow(
+    dead_code,
+    reason = "emit-side helper; used by instrumented modules (`tlm_gauge`)"
+)]
 #[inline]
 unsafe fn tlm_gauge(sys: &SyscallTable, midx: u16, t: u64, id: u16, value: u64) {
     dev_telemetry_metric(
@@ -85,7 +94,10 @@ unsafe fn tlm_gauge(sys: &SyscallTable, midx: u16, t: u64, id: u16, value: u64) 
 ///
 /// # Safety
 /// As `tlm_tick`; `acct` must be a live `Accounting`.
-#[allow(dead_code, reason = "emit-side helper; used by instrumented modules")]
+#[allow(
+    dead_code,
+    reason = "emit-side helper; used by instrumented modules (`acct_emit`)"
+)]
 #[inline]
 unsafe fn acct_emit(sys: &SyscallTable, midx: u16, t: u64, base: u16, acct: &Accounting) {
     let mut i = 0usize;

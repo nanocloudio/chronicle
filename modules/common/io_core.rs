@@ -3,7 +3,7 @@
 // by every streaming `.fmod` and by the test harness.
 //
 // WHY A SEAM. The lifecycle must be driven across `module_step` calls (peek, read,
-// stage, retain), so proving "forced EAGAIN loses nothing" requires driving it in a
+// stage, retain), so proving "forced RETRY loses nothing" requires driving it in a
 // host test. `Chan` is a four-method passthrough over the Fluxor channel syscalls
 // with NO buffering or reordering semantics of its own — the production impl is a
 // newtype over `&SyscallTable` (the only `unsafe`), the test impl is a scripted
@@ -24,8 +24,8 @@ pub const POLL_OUT: u32 = 0x02;
 
 /// A four-method passthrough over one Fluxor channel handle. Return conventions
 /// mirror the syscalls exactly: `poll` returns a ready-event bitmask (`<=0` not
-/// ready); `peek`/`read` return bytes copied (`0` empty, `<0` errno); `write`
-/// returns bytes written (`0` the ring is full — retain and retry, `<0` errno).
+/// ready); `peek`/`read` return bytes copied (`0` empty, `<0` answer); `write`
+/// returns bytes written (`0` the ring is full — retain and retry, `<0` answer).
 pub trait Chan {
     fn poll(&self, events: u32) -> i32;
     /// Copy up to `buf.len()` head bytes without advancing the read cursor.
@@ -42,7 +42,7 @@ pub fn classify_write(ret: i32) -> Reason {
     if ret == 0 {
         Reason::WouldBlock
     } else {
-        // A negative channel return is an I/O-class dependency error; the errno is
+        // A negative channel return is an I/O-class dependency error; the answer is
         // not distinguished further.
         Reason::Io
     }

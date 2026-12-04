@@ -63,13 +63,13 @@ pub enum OciError {
     /// The store took a write but has not decided it yet.
     Pending,
     /// A read answered "not yet", or a write found the store busy deciding
-    /// another (`EBUSY`, nothing taken): nothing was written after it. Every
+    /// another (`BUSY`, nothing taken): nothing was written after it. Every
     /// write an operation makes is idempotent, so ask the same operation again
     /// on a later step.
     WouldBlock,
     /// A referenced blob, tag, or required member is absent.
     NotFound,
-    /// The store refused a read for a reason other than absence (its errno).
+    /// The store refused a read for a reason other than absence (its answer).
     /// Not absence: nothing is written on the strength of it.
     ReadFailed(i32),
     /// A caller buffer cannot hold the result.
@@ -568,6 +568,12 @@ pub struct OciFetch {
     mlen: usize,
     have_manifest: bool,
     next: usize,
+}
+
+impl Default for OciFetch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl OciFetch {

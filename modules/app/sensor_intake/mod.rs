@@ -38,12 +38,6 @@
 //! in CEL, where the cost is bounded and visible.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other chronicle modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -59,7 +53,7 @@ use fluxor_rt::*;
 // artefact by an order of magnitude. The record frame is written directly
 // instead; the format is four bytes of header per field and is pinned by the
 // round-trip test in `tests/`.
-mod si {
+pub mod si {
 
     include!("../../common/accounting_core.rs");
 }
@@ -141,16 +135,12 @@ fluxor_rt::module_facts! { state: ModuleState }
 // sensor graph's arena demand is summable at compose time.
 
 #[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
-#[no_mangle]
 #[link_section = ".text.module_new"]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "the fluxor module ABI entry point: the runtime owns these pointers and \
               their validity is the ABI's contract, and the signature is fixed by that \
-              contract rather than chosen here"
+              contract rather than chosen here (`sensor_intake::module_new`)"
 )]
 pub extern "C" fn module_new(
     in_chan: i32,

@@ -4,7 +4,7 @@
 // call `expr_step`. All domain sequencing — drain-before-admit, whole-frame
 // admission, decode/eval, output_too_large rejection, retained delivery — lives
 // here in safe code over the `io_core` seam, so its no-loss behaviour under forced
-// EAGAIN is a host test rather than a claim about an unsafe function.
+// RETRY is a host test rather than a claim about an unsafe function.
 //
 // Mounted after vm_core, pipeline_core, outcome_core and io_core (it uses
 // `decode_frame`/`frame_len`/`eval_scratch_metered`/`Scratch`/`Field`/`Message`/`Value`,

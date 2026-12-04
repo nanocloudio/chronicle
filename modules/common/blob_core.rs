@@ -25,6 +25,12 @@ pub struct BlobIn {
     pub overflow: bool,
 }
 
+impl Default for BlobIn {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BlobIn {
     pub const fn new() -> Self {
         BlobIn {

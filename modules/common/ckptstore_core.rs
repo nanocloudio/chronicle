@@ -44,13 +44,13 @@ pub enum CkptError {
     /// The store took a write but has not decided it yet.
     Pending,
     /// A read answered "not yet", or a write found the store busy deciding
-    /// another (`EBUSY`, nothing taken): nothing is decided. Hold the operation
+    /// another (`BUSY`, nothing taken): nothing is decided. Hold the operation
     /// and ask again on a later step; never read this as "no checkpoint". A
     /// save asked again re-puts its body under the same digest, which is safe.
     WouldBlock,
     /// No checkpoint has been saved, or the one referenced is absent.
     NotFound,
-    /// The store refused a read for a reason other than absence (its errno).
+    /// The store refused a read for a reason other than absence (its answer).
     /// Never "no checkpoint": the pointer or body may exist.
     ReadFailed(i32),
     /// The caller's buffer cannot hold the checkpoint.
@@ -96,6 +96,12 @@ pub struct CkptLoad {
     pub hold: ReadHold,
     digest: [u8; 32],
     have_digest: bool,
+}
+
+impl Default for CkptLoad {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CkptLoad {

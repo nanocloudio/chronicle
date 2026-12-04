@@ -5,8 +5,9 @@
 name    = "chronicle"
 version = "0.0.1"
 
-# fluxor provides the module SDK as three crates materialised by `fluxor sync`
-# under target/fluxor/ (`fluxor-abi`, `fluxor-rt`, `fluxor-sdk`), plus the
+# fluxor provides the module SDK as four crates materialised by `fluxor sync`
+# under target/fluxor/ (`fluxor-abi`, `fluxor-contracts`, `fluxor-rt`,
+# `fluxor-sdk`), plus the
 # `fluxor-linux` runtime binary.
 [dependencies]
 fluxor = "0.0.1"
@@ -91,16 +92,5 @@ reason = "deliberately one byte over its state arena; tools/e2e/arena-budget.sh 
 forbid_inline_tests = ["modules"]
 mode                = "strict"
 
-# The engines relax `dead_code` at the crate root, which `lints.md` §3
-# otherwise forbids in favour of a call-site `#[expect]`. Declared here with
-# the reason rather than suppressed: a PIC module mounts the shared cores in
-# `modules/common/*` whole while using a subset of each. That is a property of
-# how a PIC module is assembled, not of any one engine, and a call-site
-# attribute cannot state it — the unused items are in mounted files the engine
-# does not own.
-[[ci.hygiene.allow_crate_root]]
-prefix = "modules/app/"
-reason = """Chronicle's engines mount the shared cores in modules/common/* whole, \
-so each engine's compile sees every core while consuming a subset; the unused \
-items belong to mounted files, not to the engine, so there is no call site to \
-put an #[expect] on."""
+# A crate-root (or module-level) `#![allow(...)]` is refused: no file here
+# carries one, so there is no `[[ci.hygiene.allow_crate_root]]` row.

@@ -10,31 +10,31 @@
 // tampered store would otherwise return plausible bytes under a digest that no
 // longer describes them.
 //
-// A write is single-shot. A provider may answer `EINPROGRESS` — taken, not yet
+// A write is single-shot. A provider may answer `IN_PROGRESS` — taken, not yet
 // decided — and this core reports that as `Pending` rather than as a failure:
 // the write may still land. Repeating a blob put is safe, because its key is the
 // hash of its body: it can only write the same object again. A store that
 // decides inside the call never answers pending.
 //
 // A store decides one write at a time and refuses another meanwhile with
-// `EBUSY`: nothing taken. That is `Busy`, never a failure: the caller holds its
+// `BUSY`: nothing taken. That is `Busy`, never a failure: the caller holds its
 // operation and asks the same write again on a later step, when the store's own
 // step has decided the one in flight.
 //
-// A read can be "not yet" too: `GET` and `RANGE_GET` MAY answer `EAGAIN` while
+// A read can be "not yet" too: `GET` and `RANGE_GET` MAY answer `RETRY` while
 // the provider's backing fetch has not landed. That is never absence: the read
 // reports `WouldBlock`, decides nothing, and the caller holds its operation and
 // asks the same read again on a LATER step (never within this one — a store
 // frees room only between steps). The handle a `GET` opened is part of that
-// held request: when `RANGE_GET` answers `EAGAIN` nothing was copied and the
+// held request: when `RANGE_GET` answers `RETRY` nothing was copied and the
 // handle stays valid, so it is parked in the caller's [`ReadHold`] and the same
 // `RANGE_GET` is asked on it next time, rather than abandoning the fetch already
-// in flight with a second `GET`. A `GET` that answers `EAGAIN` opened nothing,
+// in flight with a second `GET`. A `GET` that answers `RETRY` opened nothing,
 // so there is nothing to hold and the `GET` itself is asked again.
 //
-// Only the errnos the object contract gives absence — `ENOENT` (what a `GET`
-// answers for a key with no object) and `ENXIO` (`HEAD`'s) — are `NotFound`.
-// Any other refusal (`EIO`, `ENOSPC`, `EACCES`, …) is `ReadFailed`: the object
+// Only the answer the object contract gives absence — `NOT_FOUND`, what a `GET`
+// or a `HEAD` answers for a key with no object — is `NotFound`.
+// Any other refusal (`IO_FAILED`, `NO_SPACE`, `DENIED`, …) is `ReadFailed`: the object
 // may well be there, so a caller refuses, retries or reports it, and never
 // takes it for "not there" — which would let an initializer write a fresh,
 // empty object over real data.
@@ -52,7 +52,7 @@ pub const OBJ_CLOSE: u32 = crate::abi::registry::storage_object::CLOSE;
 use crate::abi::contracts::storage::object::{
     key as okey, precondition, put, range_get, write_answer, Kept, WriteAnswer,
 };
-use crate::abi::kernel_abi::errno::{EAGAIN, EBUSY, ENOENT, ENXIO};
+use crate::abi::kernel_abi::answer::{BUSY, NOT_FOUND, RETRY};
 
 /// Longest key this core builds: the prefix plus 64 hex characters.
 pub const BLOB_KEY_MAX: usize = 96;
@@ -62,20 +62,20 @@ pub const BLOB_KEY_MAX: usize = 96;
 pub enum BlobError {
     /// The provider rejected the write.
     PutFailed,
-    /// The provider took the write but has not decided it (`EINPROGRESS`).
+    /// The provider took the write but has not decided it (`IN_PROGRESS`).
     /// Not a failure: the write may still land, and repeating it is safe.
     Pending,
-    /// The store is deciding another write and took nothing (`EBUSY`). Not a
+    /// The store is deciding another write and took nothing (`BUSY`). Not a
     /// failure: ask the same write again, unchanged, on a later step.
     Busy,
-    /// A read answered "not yet" (`EAGAIN`): nothing is decided — not
+    /// A read answered "not yet" (`RETRY`): nothing is decided — not
     /// absence, not failure. The caller holds its operation unchanged, issues
     /// no write after it, and asks the same read again on a later step.
     WouldBlock,
-    /// No object at that key: the store answered `ENOENT` or `ENXIO`.
+    /// No object at that key: the store answered `NOT_FOUND`.
     NotFound,
-    /// The store refused the read for a reason other than absence (`EIO`,
-    /// `ENOSPC`, `EACCES`, …), carried as its errno. Not absence: the object
+    /// The store refused the read for a reason other than absence (`IO_FAILED`,
+    /// `NO_SPACE`, `DENIED`, …), carried as its answer. Not absence: the object
     /// may exist, so nothing may be written on the strength of this — refuse,
     /// retry or report it.
     ReadFailed(i32),
@@ -87,10 +87,10 @@ pub enum BlobError {
     DigestMismatch,
 }
 
-/// What a refused read (`rc < 0`, not `EAGAIN`) means: `NotFound` only for the
-/// errnos the object contract gives absence, `ReadFailed` for every other.
+/// What a refused read (`rc < 0`, not `RETRY`) means: `NotFound` only for the
+/// answer the object contract gives absence, `ReadFailed` for every other.
 pub fn read_refusal(rc: i32) -> BlobError {
-    if rc == ENOENT || rc == ENXIO {
+    if rc == NOT_FOUND {
         BlobError::NotFound
     } else {
         BlobError::ReadFailed(rc)
@@ -129,7 +129,7 @@ pub fn blob_key(digest: &[u8; 32], out: &mut [u8; BLOB_KEY_MAX]) -> usize {
 const HEXD: &[u8; 16] = b"0123456789abcdef";
 
 /// A read parked on a "not yet": the handle a `GET` opened, and the request
-/// (`key`, `offset`, `cap`) whose `RANGE_GET` answered `EAGAIN`.
+/// (`key`, `offset`, `cap`) whose `RANGE_GET` answered `RETRY`.
 ///
 /// Caller-owned and kept across steps (module state), because the request it
 /// holds outlives the call that made it. Asking the SAME read again resumes on
@@ -141,6 +141,12 @@ pub struct ReadHold {
     klen: usize,
     offset: u64,
     cap: usize,
+}
+
+impl Default for ReadHold {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ReadHold {
@@ -270,7 +276,7 @@ unsafe fn put_raw(
         body.len(),
     )) {
         WriteAnswer::Decided(0) => Ok(()),
-        WriteAnswer::Decided(EBUSY) => Err(BlobError::Busy),
+        WriteAnswer::Decided(BUSY) => Err(BlobError::Busy),
         WriteAnswer::Decided(_) => Err(BlobError::PutFailed),
         WriteAnswer::Pending => Err(BlobError::Pending),
     }
@@ -336,8 +342,8 @@ unsafe fn get_raw(
 /// One window read: `GET` (or the handle `hold` parked for this very
 /// request), `RANGE_GET`, `CLOSE`.
 ///
-/// `GET` answering `EAGAIN` opened nothing: `WouldBlock`, nothing held.
-/// `RANGE_GET` answering `EAGAIN` copied nothing and left the handle valid:
+/// `GET` answering `RETRY` opened nothing: `WouldBlock`, nothing held.
+/// `RANGE_GET` answering `RETRY` copied nothing and left the handle valid:
 /// `WouldBlock`, the handle parked in `hold` for the same request to resume
 /// on. Any other answer closes the handle; a refusal is `NotFound` or
 /// `ReadFailed` as [`read_refusal`] decides.
@@ -363,7 +369,7 @@ unsafe fn get_range(
             return Err(BlobError::TooLarge);
         };
         let h = (sys.provider_call)(-1, OBJ_GET, karg.as_mut_ptr(), kn, core::ptr::null_mut(), 0);
-        if h == EAGAIN {
+        if h == RETRY {
             return Err(BlobError::WouldBlock);
         }
         if h < 0 {
@@ -380,7 +386,7 @@ unsafe fn get_range(
         dst.as_mut_ptr(),
         cap,
     );
-    if n == EAGAIN {
+    if n == RETRY {
         // Nothing copied; the handle stays valid and is the request's.
         hold.handle = h;
         hold.key = *key;

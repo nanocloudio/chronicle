@@ -11,12 +11,6 @@
 //! `agg_core.rs`, `include!`d verbatim from `modules/common/`.
 
 #![no_std]
-#![allow(
-    dead_code,
-    reason = "mounts shared cores from modules/common whole and uses a subset of \
-              each; their other items serve the other chronicle modules and the \
-              host harness"
-)]
 
 use core::ffi::c_void;
 
@@ -27,7 +21,7 @@ use fluxor_rt::*;
 
 // Evaluator + frame codec + aggregation engine + hex codec — identical source to
 // the host harness (tests/harness), all in ONE module so cross-references resolve.
-mod agg {
+pub mod agg {
     use super::abi::SyscallTable;
 
     // The aggregation core's capacities, which this mount supplies (see the
@@ -141,7 +135,7 @@ const EMIT_FRAME_MAX: usize = if SMALL { 128 } else { 512 };
 /// `emit_overflow` path. Deriving it means a change to `MAX_LANES` or `MAX_PANES`
 /// carries the queue with it.
 const EMIT_FRAMES_PER_EVENT: usize = MAX_LANES * MAX_PANES * 2;
-/// The emission queue holds a whole event's output so a full output ring (EAGAIN)
+/// The emission queue holds a whole event's output so a full output ring (RETRY)
 /// never forces a drop: emissions are captured here during `ingest`, then drained
 /// one frame per step, and the next event is not admitted until the queue empties.
 const EMIT_Q_CAP: usize = EMIT_FRAMES_PER_EVENT * (2 + EMIT_FRAME_MAX);
@@ -167,7 +161,7 @@ const SNAPSHOT_EXACT: usize = SNAPSHOT_GLOBAL_BYTES + MAX_LANES * (SNAPSHOT_LANE
 /// boundary: 40,960 at the full capacities, 4,096 at the tiny tier. The
 /// checkpoint buffer and the `checkpoint_out` record are both sized to this, so a
 /// full snapshot travels as one retained record — delivered atomically, retained
-/// on a full ring, with no chunk-reassembly protocol and no loss under EAGAIN.
+/// on a full ring, with no chunk-reassembly protocol and no loss under RETRY.
 ///
 /// The headroom is there because `SNAPSHOT_EXACT` is exact for the LAYOUT, and a
 /// rounded staging buffer costs nothing a 4 KiB granule was not going to spend
@@ -322,16 +316,12 @@ fluxor_rt::module_facts! { state: ModuleState }
 // rather than discovered when the device fails to load it.
 
 #[no_mangle]
-#[link_section = ".text.module_init"]
-pub extern "C" fn module_init(_syscalls: *const c_void) {}
-
-#[no_mangle]
 #[link_section = ".text.module_new"]
 #[allow(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "the fluxor module ABI entry point: the runtime owns these pointers and \
               their validity is the ABI's contract, and the signature is fixed by that \
-              contract rather than chosen here"
+              contract rather than chosen here (`aggregation::module_new`)"
 )]
 pub extern "C" fn module_new(
     in_chan: i32,
@@ -918,7 +908,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // frame per step, all-or-nothing: a full output ring leaves the frame in the
         // queue (head not advanced) to retry, and the next event is not admitted
         // until the queue empties — so a fan-out event never loses an emission under
-        // EAGAIN. Byte cursors are u32 because the queue exceeds 64 KiB.
+        // RETRY. Byte cursors are u32 because the queue exceeds 64 KiB.
         if s.emit_head < s.emit_tail {
             let head = s.emit_head as usize;
             let flen = u16::from_le_bytes([s.emit_q[head], s.emit_q[head + 1]]) as usize;

@@ -698,7 +698,7 @@ pub fn find_map(arena: &PlanArena, doc: &Doc, src: &[u8], symbol: &[u8]) -> Opti
 
 /// The parameters a map's predicate is compiled against: its element and the
 /// record — `e:E,r:T`, in the order the map stage passes them.
-pub fn map_params_text(src: &[u8], d: &MapDecl, out: &mut [u8]) -> Result<usize, ()> {
+fn map_params_text(src: &[u8], d: &MapDecl, out: &mut [u8]) -> Result<usize, ()> {
     let mut p = 0usize;
     let put = |b: &[u8], out: &mut [u8], p: &mut usize| -> Result<(), ()> {
         let dst = out.get_mut(*p..*p + b.len()).ok_or(())?;
@@ -733,7 +733,7 @@ pub fn map_params_text(src: &[u8], d: &MapDecl, out: &mut [u8]) -> Result<usize,
 ///   by another's numbers;
 /// * a count field that is not an int, or two counts naming the same field;
 /// * any field number above 255 (each header slot is one byte).
-pub fn map_validate(schema: &[u8], src: &[u8], d: &MapDecl) -> Result<[u8; MAP_HEADER], ()> {
+fn map_validate(schema: &[u8], src: &[u8], d: &MapDecl) -> Result<[u8; MAP_HEADER], ()> {
     let pn = d.param_name.of(src);
     if d.over_param.of(src) != pn
         || d.count_params.iter().any(|c| c.of(src) != pn)
@@ -840,7 +840,7 @@ pub fn append_plan_reason(out: &mut [u8], at: usize, k: PlanErrorKind) -> usize 
 /// ABI, no syscalls — so the host harness drives it directly.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the CLI State buffers, passed explicitly so the core stays a flat function"
+    reason = "the CLI State buffers, passed explicitly so the core stays a flat function (`author_document`)"
 )]
 pub fn author_document(
     src: &[u8],
@@ -1693,7 +1693,7 @@ pub fn author_document(
 /// harness drives it directly.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the CLI State buffers, passed explicitly so the core stays a flat function"
+    reason = "the CLI State buffers, passed explicitly so the core stays a flat function (`graph_document`)"
 )]
 pub fn graph_document(
     src: &[u8],
@@ -2000,7 +2000,7 @@ pub fn graph_document(
 /// selector. Flat over caller buffers.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the CLI State buffers, passed explicitly so the core stays a flat function"
+    reason = "the CLI State buffers, passed explicitly so the core stays a flat function (`agg_from_argv`)"
 )]
 pub fn agg_from_argv(
     arec: &[u8],
@@ -2175,7 +2175,7 @@ pub fn agg_from_argv(
 /// Assemble and seal a RELEASE artefact from CLI argv. Flat over caller buffers.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the CLI State buffers, passed explicitly so the core stays a flat function"
+    reason = "the CLI State buffers, passed explicitly so the core stays a flat function (`release_from_argv`)"
 )]
 pub fn release_from_argv(
     arec: &[u8],
