@@ -7,9 +7,11 @@
 // control messages that converge a running instance onto it, and the reconciler
 // that diffs an observed release against what an instance has applied.
 //
-// A version is identified by a CONTENT DIGEST, so the same tag resolves to the
-// same bytecode on every instance. That is what makes a mixed-version fleet
-// consistent: an instance behind the current revision fails closed for a version
+// A version is identified by a CONTENT DIGEST, and a tag is bound to one
+// digest for good: a manifest that rebinds a tag an instance holds, or that the
+// previous release bound, is refused (`TagRebound`), and the device refuses the
+// same add. So the same tag resolves to the same bytecode on every instance.
+// That is what makes a mixed-version fleet consistent: an instance behind the current revision fails closed for a version
 // it has not loaded (the caller retries elsewhere) rather than serving different
 // logic under the same tag. Validation exists to keep that promise — a manifest
 // that cannot be represented on device must be refused at commit time, not
@@ -39,6 +41,10 @@ pub enum ReleaseError {
     BadDigestLen,
     /// The output buffer cannot hold the message.
     TooLarge,
+    /// A tag already bound to one digest is offered with another — by the
+    /// release that preceded this one, or on an instance that holds it.
+    /// Changed code ships under a new tag.
+    TagRebound,
 }
 
 /// One version: a human tag, the program it runs, and that program's content
@@ -89,6 +95,26 @@ impl ManifestRef<'_> {
         }
         if self.index_of(self.default_tag).is_none() {
             return Err(ReleaseError::UnknownDefaultTag);
+        }
+        Ok(())
+    }
+
+    /// Check this manifest may succeed `prev`, the release committed before it:
+    /// every tag the two share keeps its digest. Called at commit time beside
+    /// [`validate`](Self::validate), so a rebinding is refused before any
+    /// instance — one that already holds the tag or a fresh one — sees it.
+    ///
+    /// This compares against one predecessor. A tag dropped from a release and
+    /// later reintroduced with new content is caught on every instance that
+    /// still holds it (by `reconcile` and by the device), but a write-once
+    /// record of every tag ever bound is the replicated store's to keep.
+    pub fn validate_successor(&self, prev: &ManifestRef) -> Result<(), ReleaseError> {
+        for v in self.versions {
+            if let Some(d) = prev.digest_of(v.tag) {
+                if d != v.digest {
+                    return Err(ReleaseError::TagRebound);
+                }
+            }
         }
         Ok(())
     }
@@ -255,9 +281,9 @@ impl Reconciler {
 
     /// The digest routing currently resolves the default to (via the barrier).
     ///
-    /// A full 32-byte sha256: the barrier carries the whole digest even though
-    /// the version TABLE keys on a shorter prefix, so a rollback target is never
-    /// ambiguous.
+    /// The barrier's slot is 32 bytes wide, but a manifest digest is
+    /// `VERSION_DIGEST_LEN` bytes (`validate` enforces it), so only that prefix
+    /// is significant and the rest is zero.
     pub fn active_default_digest(&self) -> Option<[u8; 32]> {
         self.barrier.active()
     }
@@ -270,8 +296,10 @@ impl Reconciler {
     /// Diff `manifest` at `revision` against what this instance has applied and
     /// write the control messages that converge it.
     ///
-    /// `loaded` answers "does this instance already have this tag?" — normally
-    /// backed by the module's own version table. Messages are written to
+    /// `held` answers "which digest does this instance hold under this tag?" —
+    /// normally backed by the module's own version table. A tag held under a
+    /// different digest refuses the whole manifest (`TagRebound`) before any
+    /// message is written. Messages are written to
     /// `out[i]` in the order they must be applied: every add first, then the
     /// default flip, so the default never points at a version not yet present.
     ///
@@ -282,7 +310,7 @@ impl Reconciler {
         &mut self,
         revision: u64,
         manifest: &ManifestRef,
-        loaded: &dyn Fn(&[u8]) -> bool,
+        held: &dyn Fn(&[u8]) -> Option<[u8; VERSION_DIGEST_LEN]>,
         out: &mut [&mut [u8]],
         lens: &mut [usize],
     ) -> Result<Option<ReconcileOutcome>, ReleaseError> {
@@ -290,11 +318,18 @@ impl Reconciler {
             return Ok(None);
         }
         manifest.validate()?;
+        for v in manifest.versions {
+            if let Some(d) = held(v.tag) {
+                if d[..] != *v.digest {
+                    return Err(ReleaseError::TagRebound);
+                }
+            }
+        }
 
         let mut n = 0usize;
         let mut n_added = 0usize;
         for v in manifest.versions {
-            if loaded(v.tag) {
+            if held(v.tag).is_some() {
                 continue;
             }
             if n >= out.len() || n >= lens.len() {

@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="420" viewBox="0 0 920 420" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">One record through the pipeline module</title>
+  <desc id="d">Left to right: a record arrives as bytes or as a record frame. The optional decode program parses bytes into a frame. The version selector, field 255, picks one of up to eight loaded versions, or the default. The selected version's stages run in order, each a compute, decision or map stage, each stage's constructed message serialised as the next one's input. The optional encode program renders the result as wire bytes. A record naming a version the node does not hold is refused and counted, and its exchange is answered 503. A failing stage takes its failure route if it has one; otherwise the record fails, is counted, and its exchange is answered 500. The control port adds, flips and removes versions while the node runs.</desc>
+
+  <style>
+    .band  { fill: #7d8590; font-size: 11px; letter-spacing: 2.2px; text-anchor: middle; }
+    .lab   { fill: #7d8590; font-size: 11px; letter-spacing: 2.2px; text-anchor: start; }
+    .name  { fill: #77808b; font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .sub   { fill: #7d8590; font-size: 11.5px; text-anchor: middle; }
+    .note  { fill: #7d8590; font-size: 12px; text-anchor: middle; }
+    .tag   { fill: #7d8590; font-size: 11px; text-anchor: middle; }
+    .tagl  { fill: #7d8590; font-size: 11px; text-anchor: start; }
+    .box   { fill: #8b949e; fill-opacity: .10; stroke: #8b949e; stroke-opacity: .5; }
+    .plat  { fill: none; stroke: #8b949e; stroke-opacity: .55; stroke-dasharray: 4 3; }
+    .wire  { stroke: #8b949e; stroke-opacity: .65; fill: none; stroke-width: 1.4; }
+    .live  { stroke: #5b8def; stroke-opacity: .75; fill: none; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { stroke: #8b949e; stroke-opacity: .65; fill: none; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { stroke: #8b949e; stroke-opacity: .28; }
+    .core  { fill: #5b8def; fill-opacity: .12; stroke: #5b8def; stroke-opacity: .55; }
+    .corename { fill: #4a7fc1; font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .mono  { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .head  { fill: #77808b; font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .cell  { fill: #7d8590; font-size: 12.5px; text-anchor: middle; }
+    .key   { fill: #7d8590; font-size: 12px; text-anchor: start; }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 1 L9 5 L0 9 z" fill="#8b949e" fill-opacity=".8"/></marker>
+    <marker id="as" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L9 5 L0 9 z" fill="#8b949e" fill-opacity=".8"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 1 L9 5 L0 9 z" fill="#5b8def" fill-opacity=".85"/></marker>
+  </defs>
+
+  <rect class="box" x="18" y="112" width="124" height="86" rx="6"/>
+  <text class="name" x="80" y="143">INPUT</text>
+  <text class="sub mono" x="80" y="161">record_in</text>
+  <text class="sub mono" x="80" y="177">request_in</text>
+  <rect class="box" x="170" y="112" width="124" height="86" rx="6"/>
+  <text class="name" x="232" y="143">DECODE</text>
+  <text class="sub" x="232" y="161">rd program</text>
+  <text class="sub" x="232" y="177">optional</text>
+  <rect class="box" x="322" y="112" width="124" height="86" rx="6"/>
+  <text class="name" x="384" y="143">SELECT</text>
+  <text class="sub" x="384" y="161">field 255 tag</text>
+  <text class="sub" x="384" y="177">or the default</text>
+  <rect class="core" x="474" y="112" width="276" height="86" rx="6"/>
+  <text class="corename" x="612" y="134">STAGES</text>
+  <rect class="box" x="488" y="148" width="76" height="36" rx="4"/>
+  <text class="sub" x="526" y="164">compute</text>
+  <text class="tag" x="526" y="178">kind 00</text>
+  <rect class="box" x="574" y="148" width="76" height="36" rx="4"/>
+  <text class="sub" x="612" y="164">decision</text>
+  <text class="tag" x="612" y="178">kind 01</text>
+  <rect class="box" x="660" y="148" width="76" height="36" rx="4"/>
+  <text class="sub" x="698" y="164">map</text>
+  <text class="tag" x="698" y="178">kind 02</text>
+  <rect class="box" x="778" y="112" width="124" height="86" rx="6"/>
+  <text class="name" x="840" y="143">ENCODE</text>
+  <text class="sub" x="840" y="161">ser program</text>
+  <text class="sub" x="840" y="177">optional</text>
+  <path class="wire" d="M142 155 L170 155" marker-end="url(#a)"/>
+  <path class="wire" d="M294 155 L322 155" marker-end="url(#a)"/>
+  <path class="wire" d="M446 155 L474 155" marker-end="url(#a)"/>
+  <path class="wire" d="M750 155 L778 155" marker-end="url(#a)"/>
+  <path class="wire" d="M902 155 L902 155"/>
+  <text class="band" x="460" y="40">PER RECORD, IN ORDER</text>
+  <line class="rule" x1="18" y1="52" x2="902" y2="52"/>
+  <text class="note" x="612" y="86">each stage's message is serialised as the next stage's input</text>
+  <rect class="box" x="322" y="262" width="124" height="64" rx="6"/>
+  <text class="name" x="384" y="282">CONTROL</text>
+  <text class="sub" x="384" y="300">add · default</text>
+  <text class="sub" x="384" y="316">remove</text>
+  <path class="wire" d="M384 262 L384 198" marker-end="url(#a)"/>
+  <text class="tag" x="384" y="344">up to 8 versions, by tag</text>
+  <path class="fail" d="M446 184 L460 184 L460 294 L474 294" marker-end="url(#a)"/>
+  <rect class="box" x="474" y="262" width="124" height="64" rx="6"/>
+  <text class="name" x="536" y="282">REFUSED</text>
+  <text class="sub" x="536" y="300">unknown version</text>
+  <text class="sub" x="536" y="316">answered 503</text>
+  <path class="fail" d="M688 198 L688 262" marker-end="url(#a)"/>
+  <rect class="box" x="626" y="262" width="124" height="64" rx="6"/>
+  <text class="name" x="688" y="282">FAILED</text>
+  <text class="sub" x="688" y="300">failure route,</text>
+  <text class="sub" x="688" y="316">else answered 500</text>
+  <rect class="box" x="778" y="262" width="124" height="64" rx="6"/>
+  <text class="name" x="840" y="282">OUTPUT</text>
+  <text class="sub mono" x="840" y="300">result_out</text>
+  <text class="sub mono" x="840" y="316">response_out</text>
+  <path class="wire" d="M840 198 L840 262" marker-end="url(#a)"/>
+  <text class="note" x="460" y="396">Every refusal is counted, and a record that belongs to an exchange is always answered.</text>
+</svg>

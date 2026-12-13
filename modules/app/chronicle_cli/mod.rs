@@ -774,8 +774,8 @@ fn cmd_slot_verify(s: &mut Work, arg: &[u8], abi_hex: &[u8]) -> (usize, i32) {
         }
     }
 
-    // A slot is 512 KB: it cannot arrive through argv and cannot be held in
-    // module state. So the argument is the image's CONTENT DIGEST and the bytes
+    // An image is as large as a board's slot: it cannot arrive through argv and
+    // cannot be held in module state. So the argument is the image's CONTENT DIGEST and the bytes
     // are streamed from the object store in BIN_BUF chunks — which is also where
     // an image actually is after an OTA transfer.
     let mut digest = [0u8; 32];
@@ -821,7 +821,7 @@ fn cmd_slot_verify(s: &mut Work, arg: &[u8], abi_hex: &[u8]) -> (usize, i32) {
     };
 
     // Stream the payload. `next_range` says exactly what is still wanted, so the
-    // loop reads no more of a half-megabyte image than it has to.
+    // loop reads no more of the image than it has to.
     loop {
         let (at, want) = v.next_range();
         if want == 0 {

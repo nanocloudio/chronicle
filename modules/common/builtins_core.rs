@@ -17,8 +17,8 @@
 //     reverses bytes. The compiler resolves the overload; the runtime keys
 //     off the builtin id, never sniffs content.
 //
-// GOVERNANCE: the table is append-only. An id, once published, keeps its
-// meaning forever — ids are wire contract exactly like content-type bytes.
+// NUMBERING: ids are dense. A program names a builtin by id, so renumbering
+// one changes every program that calls it, and with it that program's digest.
 // Each entry is gated by its extension's cfg feature, one per variant;
 // a `CALL` naming an id that is absent from this build fails closed with
 // `EvalError::BadBuiltin` — never a silent identity, never a guess.
@@ -38,7 +38,7 @@
 // into the arena's frozen prefix. Reads are index-wise; no borrow is held
 // across a write; the core stays entirely safe Rust.
 
-/// Builtin ids. Append-only; never reorder, never reuse.
+/// Builtin ids, numbered densely.
 pub mod builtin {
     // ── strings (feature "strings") ─────────────────────────────────────
     pub const SIZE: u16 = 1; //  (str|bytes) -> int          [byte length]
@@ -69,11 +69,9 @@ pub mod builtin {
                                  // ── encoders (feature "encoders") ───────────────────────────────────
     pub const B64_ENCODE: u16 = 25; //  (str|bytes) -> str   [std alphabet, pad]
     pub const B64_DECODE: u16 = 26; //  (str) -> bytes       [strict]
-                                    // 27..=30 and 33: unassigned, never reused
-                                    // (docs/bytecode_policy.md, "Unassigned codes").
-    pub const CONCAT: u16 = 31; //  a + b (strings) -> str      [scratch]
-    pub const INT_OF: u16 = 32; //  int(x): int|uint|str -> int     [conversion]
-    pub const STRING_OF: u16 = 34; //  string(x): int|uint|bool|str|bytes -> str [conversion]
+    pub const CONCAT: u16 = 27; //  a + b (strings) -> str      [scratch]
+    pub const INT_OF: u16 = 28; //  int(x): int|uint|str -> int     [conversion]
+    pub const STRING_OF: u16 = 29; //  string(x): int|uint|bool|str|bytes -> str [conversion]
 }
 
 /// Bounded output arena for scratch-producing builtins. The caller owns the

@@ -1,9 +1,9 @@
-"""Emit a small `graph_slot` slot image as hex, for `slot-verify-e2e.sh`.
+"""Emit a small node image as hex, for `slot-verify.sh`.
 
-Mirrors the layout `fluxor slot-image` produces — header, then the modules blob,
-then the config blob directly after it — but at a size a shell can put into the
-object store. `device_slot.rs` covers the real 512 KB article; this exists so the
-CLI's store-read + streaming path can be driven end to end.
+Mirrors the layout `fluxor build --emit node` produces — header, then the
+modules blob, then the config blob directly after it — but at a size a shell can
+put into the object store, so the CLI's store-read and streaming path can be
+driven end to end.
 
 Usage: mkslot.py <epoch> <modules> <config> <abi_byte_hex>
 """

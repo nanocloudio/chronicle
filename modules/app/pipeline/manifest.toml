@@ -25,7 +25,7 @@ default  = true
 
 # Input: a typed record frame (see mod.rs / pipeline_core.rs `decode_frame`):
 # [count:u8] then count × [number:u8][type:u8][len:u16 LE][payload], where
-# type 0 = byte string, type 1 = i64 (8 bytes LE) and type 3 = a nested
+# type 0 = byte string, type 1 = i64 (8 bytes LE) and type 2 = a nested
 # message (its own frame).
 [[ports]]
 name         = "record_in"
@@ -114,8 +114,9 @@ buffer_size  = 4096
 # Baseline accounting (ids 0..13, canonical order) front-loaded so index == id,
 # then pipeline's own instruments: `module_mode`, the init/reload fault flag,
 # the two reload-CONTROL counters (accepted/rejected hot-reload messages — control,
-# not record dispositions), and `unavailable` (a refinement of which succeeded inputs
-# were routed to the fail-closed VERSION_UNAVAILABLE marker).
+# not record dispositions), and `unavailable` (a split of `inputs_failed`: records
+# that named a version this instance does not hold, refused — their exchange
+# answered 503 — rather than run under another version).
 metrics = [
     "bytes_in", "bytes_out",
     "inputs_observed", "inputs_admitted", "inputs_rejected",

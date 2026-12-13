@@ -1,28 +1,26 @@
 # Writing a plan
 
-A **plan** is the declarative definition of a process: a single human-authored
-`.plan` document holding its type environment plus the logic and orchestration
-artefacts. It compiles **deterministically** to the sealed canonical artefacts
-plus the `Plan` that bundles them.
+A plan is the declarative definition of a process: one `.plan` document holding
+its type environment and its logic and orchestration artefacts. It compiles
+deterministically to the sealed canonical artefacts and the `Plan` that bundles
+them.
 
-It is a thin front end, by design. The document parser
-([`plan_core.rs`](../../modules/common/plan_core.rs)) recognizes only the
-*structure*; every expression body is captured as a verbatim source span and
-handed unchanged to the CEL compiler
-([`celc_core.rs`](../../modules/common/celc_core.rs)). The DSL therefore inherits
-the exact CEL-subset grammar, type-checker, lowerer, and content-digest identity
-of the engine — a plan authored in text seals to digests pinned by the golden
-corpus (`plan_identity_matches_the_prost_corpus`).
+The document parser ([`plan_core.rs`](../../modules/common/plan_core.rs))
+recognises only the structure. Every expression body is captured as a verbatim
+source span and handed unchanged to the CEL compiler
+([`celc_core.rs`](../../modules/common/celc_core.rs)), so a plan has exactly the
+CEL-subset grammar, type checker and lowering of the engine, and the same source
+always seals to the same digests.
 
 ## Example
 
-See [`examples/authoring/process_order.plan`](../../examples/authoring/process_order.plan)
-— `commerce.process_order`, authored end to end. Abridged here: the full file also
-declares `commerce.Money`, `commerce.NormalizedOrder` and `commerce.Route`.
-
-```
+```text
 plan commerce.process_order {
-  message commerce.Order { id: string = 1; total: commerce.Money = 3; }
+  message commerce.Money { units: int = 1; }
+  message commerce.Order { id: string = 1; customer_id: string = 2; total: commerce.Money = 3; }
+  message commerce.NormalizedOrder { id: string = 1; total: int = 2; }
+  message commerce.Route { kind: int = 1; order_id: string = 2; }
+
   enum AUTOMATIC = 0;
   enum MANUAL_REVIEW = 1;
 
@@ -43,14 +41,21 @@ plan commerce.process_order {
     call normalized = normalize(order);
     call routed = route(order);
     effect stored = @orders_store.put(normalized);
-    commit after stored;
     return normalized;
   }
   entry process = process;
 }
 ```
 
-## Grammar (EBNF sketch)
+A pipeline names no retry, timeout, compensation or commit point. Those belong
+to the provider that owns each effect (see
+[where retries belong](../architecture/model.md#where-retries-belong)): an effect is done when its
+provider answers it, and a provider that accepts records declares it as
+`stream.ordered_ack.sink`, so its acknowledgement is what makes a record
+durable. Delivery to an effect is at least once (a requester re-sends what was
+open when its provider's link drops), so make effects idempotent or keyed.
+
+## Grammar
 
 ```
 document      := 'plan' QNAME '{' decl* '}'
@@ -64,11 +69,11 @@ expression    := 'expression' IDENT '(' IDENT ':' type ')' '->' type '{' EXPR '}
 transformation:= 'transformation' IDENT '(' IDENT ':' type ')' '->' type '{' EXPR '}'
 decision      := 'decision' IDENT '(' IDENT ':' type ')' '->' type '{' rule* '}'
 rule          := 'when' EXPR '->' EXPR ';' | 'default' '->' EXPR ';'
-resource      := 'resource' IDENT ['required'] ';'
+resource      := 'resource' QNAME ['required'] ';'
 pipeline      := 'pipeline' IDENT '(' IDENT ':' type ')' '->' type '{' stage* '}'
 stage         := 'call' IDENT '=' QNAME '(' [IDENT (',' IDENT)*] ')' ';'
                | 'effect' IDENT '=' '@' IDENT ['.' IDENT] '(' IDENT ')' ';'
-               | 'commit' 'after' IDENT ';' | 'return' IDENT ';'
+               | 'return' IDENT ';'
 entry         := 'entry' IDENT '=' IDENT ';'
 aggregation   := 'aggregation' IDENT '(' IDENT ':' type ')' '->' type '{' aclause* '}'
 aclause       := 'key' EXPR ';' | 'event_time' EXPR ';'
@@ -86,77 +91,93 @@ type          := 'int'|'uint'|'bool'|'string'|'bytes' | QNAME
 EXPR          := <the CEL subset of celc_core, captured verbatim>
 ```
 
-`//` line comments are allowed anywhere. Rule priorities are assigned by
-declaration order (earlier binds tighter), matching the `first` hit policy.
+`//` line comments may appear between declarations and between clauses. An
+expression body is CEL and is handed to the compiler as written, so a comment
+inside one is a parse error.
+
+The grammar does not show how often a clause may appear. The parser requires:
+
+- exactly one `default` in a decision, and exactly one `return` in a pipeline;
+- `window`, `key`, `event_time` and `emit` in an aggregation, each at most once,
+  and every other aggregation clause except `operator` at most once;
+- exactly one each of `over`, `count` and `when` in a map;
+- at most one `provenance`.
+
+A missing clause is `MissingClause`. The types `double` and `float` are refused
+(`UnsupportedType`), and a declaration the grammar does not name is
+`unknown declaration` at its line and column.
+
+A decision's rules take precedence in declaration order: the first whose `when`
+holds wins.
 
 ## Absence, faults and `&&` / `||`
 
 An expression meets two kinds of trouble at run time, and `&&` / `||` resolve
-both the way CEL does — commutatively, whichever side it is on:
+both the way CEL does: commutatively, whichever side it is on.
 
-- **Absence.** A field the record does not carry is *unknown*, and so is
+- Absence. A field the record does not carry is *unknown*, and so is
   anything computed from it (a comparison, arithmetic, a builtin). `has(x)`
   asks about presence without being undone by it.
-- **Faults.** Integer division or remainder by zero, a result outside `int`
+- Faults. Integer division or remainder by zero, a result outside `int`
   (overflow), a value of the wrong type, selecting into something that is not
   a message.
 
-`false && e` is `false` and `true || e` is `true` whatever `e` is — unknown or
-faulted — and so are `e && false` and `e || true`. So a guard protects what it
-guards, in either order:
+`false && e` is `false` and `true || e` is `true` whatever `e` is (unknown or
+faulted), and so are `e && false` and `e || true`. So a guard protects what it
+guards, in either order. With `b.rate` at 0, the first of these is `false`
+rather than a division fault, and the second is `true`:
 
-```
-b.rate > 0 && b.used / b.rate > 10      // rate 0: false, not a division fault
-b.rate == 0 || b.used / b.rate < 5      // rate 0: true
+```text
+b.rate > 0 && b.used / b.rate > 10
+b.rate == 0 || b.used / b.rate < 5
 ```
 
 When the other side does not decide, the result is unknown if either side is
-unknown (unknowns take precedence over faults), otherwise the fault — the left
-operand's when both fault. A decision whose `when` ends unknown or faulted decides
-nothing: it fails closed — no later rule and no default fires — with its
-reason (an absent field, or the fault). A fault anywhere else — under an arithmetic or comparison
+unknown (unknowns take precedence over faults), otherwise the fault (the left
+operand's when both fault). A decision whose `when` ends unknown or faulted decides
+nothing: it fails closed, with its reason (an absent field, or the fault), and no
+later rule and no default fires. A fault anywhere else (under an arithmetic or comparison
 operator with no `&&` / `||` above it, in a constructed field, in a `cel.bind`
-value — is raised where it happens, unchanged.
+value) is raised where it happens, unchanged.
 
 Both operands are evaluated: there is no branching in the VM, so a guarded side
-still costs its instructions (within the program's derived cost bound) — it
-just cannot fail the expression. The compiled program is the same as before;
-the VM carries a fault on the stack slot it would have filled until an `&&` /
+still costs its instructions (within the program's derived cost bound); it
+just cannot fail the expression. The VM carries a fault on the stack slot it would have filled until an `&&` /
 `||` absorbs it or it reaches the result.
 
 ## Strings a decision builds
 
-A string a program reads — a field, a literal, a `substring`, a `trim` — is
+A string a program reads (a field, a literal, a `substring`, a `trim`) is
 borrowed where it lies. A string it *builds* is written into the stage's
 scratch arena: `+`, `lowerAscii` / `upperAscii`, `replace`, `reverse`,
 `base64`, and every nested message a construction packs (`ctx: Ctx{ … }`
 becomes one frame field, so it copies what it packs). The arena is
-`STAGE_SCRATCH_CAP`: 12288 B on a 64-bit core — three full-tier records — and
+`STAGE_SCRATCH_CAP`: 12288 B on a 64-bit core (three full-tier records), and
 512 B on a 32-bit one, where it shares a 2 KiB stack. It is the same arena in
 the `decision` node, in a pipeline's decision stage, and in `chronicle decide`,
 so a dry run and the node agree on what fits.
 
 What a run spends:
 
-- **A chain of `+` costs its result once.** `"{\"items\":[" + doc + "]}"`
+- A chain of `+` costs its result once. `"{\"items\":[" + doc + "]}"`
   writes the opening, the document and the close once each: every `+` whose
   left side is the string the previous `+` built extends it in place. A `+`
   whose left side is something else (a field, a literal, an older built
   string) copies that side.
-- **A predicate's strings are handed back** once it has answered. Every arm's
+- A predicate's strings are handed back once it has answered. Every arm's
   `when` up to the one that matches is evaluated, and none of what they built
   stays under the outcome, so concatenating in many conditions costs only the
   largest of them.
-- **A nested message copies its fields once more.** A kilobyte document inside
+- A nested message copies its fields once more. A kilobyte document inside
   a context message costs about two kilobytes; inside a context inside a
   context, three.
 
-So an outcome the size of a record — 4096 B at the full tier, the most a
-`decision` node emits — fits with two levels of nesting around its strings.
+So an outcome the size of a record (4096 B at the full tier, the most a
+`decision` node emits) fits with two levels of nesting around its strings.
 
 Running out is a named fault, never a clipped string:
 
-- **On a record**, building past the arena fails the run closed. The `decision`
+- On a record, building past the arena fails the run closed. The `decision`
   node counts it in `inputs_failed` and logs `[decision] failed closed at rule
   <i>: scratch arena overflow: the strings this branch builds pass
   STAGE_SCRATCH_CAP`; `chronicle decide <decision_hex> <record_hex>` prints
@@ -165,8 +186,8 @@ Running out is a named fault, never a clipped string:
   An outcome that builds within the arena but encodes past one record is a
   different bound, named as such: `error: outcome frame larger than a decision
   node's record (REC_BUF 4096 B)` (the node counts it in `errors_encode`).
-- **Before any record**, a branch whose *literals alone* pass the arena —
-  whatever the record holds, with every field taken as empty — can never
+- Before any record, a branch whose literals alone pass the arena,
+  whatever the record holds and with every field taken as empty, can never
   complete, so it is refused where it is written. `chronicle author` and
   `chronicle graph` print `error: <decision>: rule <i> outcome builds at least
   <N> B of strings on any record; a stage's scratch arena (STAGE_SCRATCH_CAP)
@@ -178,28 +199,24 @@ Running out is a named fault, never a clipped string:
 
 ## Guarantees
 
-- **Deterministic identity** — identical source ⇒ identical plan + artefact
-  digests (`sealing_is_deterministic`, `plan_identity_matches_the_prost_corpus`).
-- **Fidelity** — parsing and sealing are pinned against the golden corpus, so a
-  parser or compiler change that alters a document's artefacts is a visible,
-  breaking change (`document_parsing_matches_the_corpus`, `rejection_matches_the_corpus`).
-- **Structured errors** — parse errors carry a 1-based line/column; reference and
-  type errors are typed `PlanError` values, never panics. A body that does not
-  compile is named with the compiler's reason and its place in the document —
+- Deterministic identity: identical source seals to identical plan and artefact
+  digests.
+- Fixed meaning: a parser or compiler change that alters the artefacts a
+  document seals is a breaking change.
+- Structured errors: parse errors carry a 1-based line and column, and reference
+  and type errors are typed `PlanError` values, never panics. A body that does
+  not compile is named with the compiler's reason and its place in the document:
   `error: compile failed for label (the body): unknown field 'nope' at line 12
-  column 20` from `author`, `error: decision 'route' did not compile (rule 1
-  when): …` from `graph` — and `compile`/`compile-source`/`compile-stages` say
-  the same of a bare source (`CelcFault`: every refusal carries the byte it
-  points at; `every_compile_refusal_says_where`,
-  `author_names_the_reason_and_the_place_a_body_did_not_compile`,
-  `graph_names_the_reason_and_the_place_a_stage_did_not_compile`).
+  column 20` from `author`, and `error: decision 'route' did not compile (rule 1
+  when): …` from `graph`. `compile`, `compile-source` and `compile-stages` say
+  the same of a bare source: every refusal carries the byte it points at
+  (`CelcFault`).
 
 ## Aggregation
 
 The Aggregation artefact (deterministic event-time state) is authored via an
 `aggregation { … }` block that lowers to a sealed Aggregation artefact
-(`artefact_core.rs::seal_aggregation`).
-See [`examples/authoring/customer_totals.plan`](../../examples/authoring/customer_totals.plan).
+(`artefact_core.rs::seal_aggregation`):
 
 ```
 aggregation customer_totals(order: commerce.Order) -> commerce.CustomerTotal {
@@ -221,7 +238,7 @@ aggregation customer_totals(order: commerce.Order) -> commerce.CustomerTotal {
 ```
 
 `key`, `event_time`, and operator selectors are checked over the input parameter.
-The `emit` construction is checked over a synthesized **emit context** `ctx`:
+The `emit` construction is checked over a synthesised emit context, `ctx`:
 `ctx.key` (the partition key), `ctx.state.<operator>` (each operator's output, in
 declaration order), and `ctx.window.start` / `ctx.window.end`. Operator kinds:
 `count` (no selector), `sum`/`avg`/`min`/`max`/`distinct` `(<selector>)`, and
@@ -230,35 +247,38 @@ values summed, 1..=65535; `quantile`'s is a permille, 0..=1000. An aggregation
 takes at most one of `distinct`, `topk` and `quantile`: each window pane holds
 a single collection cell.
 
-## Connector wire edges — NOT a DSL block
+## Connector wire edges
 
-A dataplane's wire edges — the body of a request built from a record, the
-body of an answer parsed back into one — are [`ser` / `rd` byte
+A dataplane's wire edges (the body of a request built from a record, the
+body of an answer parsed back into one) are [`ser` / `rd` byte
 programs](wire-codec.md) supplied as a generic `pipeline` module's `encode` /
-`decode` / `reply_decode` params. The rest of an exchange — its id, method,
-target, status and content type — maps to record fields by the pipeline's field
+`decode` / `reply_decode` params. The rest of an exchange (its id, method,
+target, status and content type) maps to record fields by the pipeline's field
 map, so no program frames an exchange record.
 
-There is no `connector { … }` block in the DSL — writing one is a parse error.
+There is no `connector { … }` block in the language; writing one is a parse
+error.
 Wire edges are pipeline params rather than sealed canonical artefacts, which is
 also why they never appear in a Plan's artefact refs.
 
 Protocol I/O itself is not a Chronicle concern at all: a connector is a
-sibling-owned provider module composed as a graph node and resolved from the
-fluxor OCI store by pin — see [connectors.md](../architecture/connectors.md) and
-`graph_lower_core`'s `Connector`, which maps an effect's capability to the provider that
-realizes it.
+provider module that another project owns, composed as a graph node and
+resolved from the Fluxor OCI store by pin; see
+[connectors.md](../architecture/connectors.md) and `graph_lower_core`'s
+`Connector`, which maps an effect to the provider that realises it.
 
 ## Authoring on device
 
-The whole chain runs inside fluxor. `chronicle_cli` is a `.fmod`, so a node needs
-no cargo, no crates and no Linux build host to take a document to a runnable
-graph — which is the point of the DSL existing at all:
+The whole chain runs inside Fluxor. `chronicle_cli` is a module, so a node needs
+no Rust toolchain and no Linux build host to take a document to a runnable
+graph. From a checkout, `fluxor run chronicle -- <command>` runs it; once
+installed, `fluxor exec chronicle -- <command>` does
+([running.md](running.md)).
 
 | command | what it does |
 | --- | --- |
 | `chronicle parse <plan_hex>` | parse a document and summarise its declarations |
-| `chronicle author <plan_hex>` | compile and SEAL every artefact, printing `<name> <digest>` |
+| `chronicle author <plan_hex>` | compile and seal every artefact, printing `<name> <digest>` for each and `PLAN <digest>` last |
 | `chronicle graph <plan_hex> <pipeline> [target] [bindings]` | lower a pipeline to bootable graph YAML, binding each effect's resource from `[bindings]` (see [connectors.md](../architecture/connectors.md)) |
 | `chronicle compile-source <schema> <param> <type> <source>` | type-check source handed over at runtime → `ir` hex |
 | `chronicle compile-stages <schema> <param> <type> <src>…` | the same, as a chain → `ir_stages` hex |
@@ -266,39 +286,35 @@ graph — which is the point of the DSL existing at all:
 | `chronicle release-ctl add\|default\|remove <tag> [hex]` | hot-reload control message for a live instance |
 | `chronicle slot-verify <image_digest_hex> [abi_hex]` | stream-check a stored OTA slot image |
 
-`graph` defaults to the EMBEDDED profile — a node authoring a graph is normally
-authoring it for a node, and host `cli` bracketing would make the result
-un-embeddable. Pass `linux` for the host profile.
+`graph` defaults to the embedded profile for `bcm2712`: a node authoring a graph
+is normally authoring it for a node, and wiring the chain to a host's standard
+input and output would make the result impossible to embed. Pass `linux` for
+the host profile.
 
-Two things it deliberately refuses rather than guesses. An `effect` stage names a
+Two things it refuses rather than guesses. An `effect` stage names a
 resource whose endpoint and credentials appear nowhere in the document, so
 without a binding for it `graph` reports it instead of inventing one that would
 produce a graph pointing at nothing. And `compile-stages` rejects a stage that does not construct
 a message: the executor hands one stage's output frame to the next, so a scalar
-has nothing to pass on — it would pack into a well-formed container and fail
+has nothing to pass on: it would pack into a well-formed container and fail
 inside the VM at runtime.
 
-`compile-source` is the DYNAMIC path — "POST source, no build step" — as opposed
-to compiling a document. A node holds a schema and type-checks source it has
+`compile-source` is the dynamic path, for source handed over at run time rather
+than a document. A node holds a schema and type-checks source it has
 never seen, emitting the same shippable checked IR the modules lower at load. The
 target then proves it can run the result by lowering it.
 
-Driven end to end by [`tools/e2e/graph.sh`](../../tools/e2e/graph.sh),
-[`tools/e2e/dynamic-compile.sh`](../../tools/e2e/dynamic-compile.sh),
-[`tools/e2e/release.sh`](../../tools/e2e/release.sh) and
-[`tools/e2e/slot-verify.sh`](../../tools/e2e/slot-verify.sh).
-
 ## Scope
 
-The DSL covers the artefact kinds with a builder — Expression, Transformation,
-Decision, Aggregation, Pipeline (including its map stages) — plus the Plan
-wrapper. Schema artefacts
-(descriptor closures) are supplied out-of-band, referenced by the message closure
-declared inline. Connector wire edges are pipeline PARAMS, not a DSL block (see
-above).
+The language covers the artefact kinds with a builder (Expression, Transformation,
+Decision, Aggregation, Pipeline with its map stages) and the Plan that
+wraps them. A document's message types are checked inline and not sealed as a
+Schema artefact. Connector wire edges are pipeline params, not declarations
+(see above).
 
-## Related Documentation
+## Related documentation
 
-- [../architecture/model.md](../architecture/model.md) — the artefact model and identity
-- [../architecture/dataplane.md](../architecture/dataplane.md) — how authored artefacts run on device
-- [wire-codec.md](wire-codec.md) — the `ser`/`rd` byte-codec programs
+- [running.md](running.md): from a plan to a running graph
+- [../architecture/model.md](../architecture/model.md): the artefact model and identity
+- [../architecture/dataplane.md](../architecture/dataplane.md): how authored artefacts run on a device
+- [wire-codec.md](wire-codec.md): the `ser` and `rd` byte-codec programs

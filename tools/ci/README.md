@@ -64,15 +64,16 @@ Design rules that make this work:
   a bound that shapes what an artefact may hold or do belongs here, and one found
   in source but absent here is a defect. Without that sentence, "is this row
   missing or out of scope?" has no answer.
-- **Name foreign authority explicitly.** Where a constant mirrors another
-  project's (Chronicle's `SLOT_SIZE` mirrors Fluxor's `GRAPH_SLOT_SIZE`), the gate
-  can only prove the local copy matches the local source. Say so in the row, or a
-  reader will believe the gate is checking something it cannot see.
+- **Take foreign authority from its owner.** Where a value belongs to another
+  project, read it from that project's SDK rather than copying it (Chronicle's
+  `SLOT_HEADER_SIZE` is `fluxor_abi::wire::node_image::HEADER_SIZE`). A copy is a
+  number the gate can only prove against the local source, never against its
+  owner.
 
 ## Shape 2: a generated document with a freshness diff
 
 Used by `resource-summary.sh` (`docs/architecture/resource_summary.md`) and
-`hop-count.sh` (`docs/architecture/hop_register.md`).
+`hop-count.sh` (`tools/ci/hop_register.md`).
 
 Where a register is written by hand and checked against source, this shape
 derives the whole document from source — manifests, graph wiring — into a

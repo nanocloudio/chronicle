@@ -29,8 +29,8 @@ pub enum Value<'a> {
     Bytes(&'a [u8]),
     /// A (borrowed) protobuf message, addressed by field number.
     Msg(&'a Message<'a>),
-    /// A nested message held as its own record frame — frame type 3. A path
-    /// selects into it; a frame writes it back as type 3, so it stays a
+    /// A nested message held as its own record frame — frame type 2. A path
+    /// selects into it; a frame writes it back as type 2, so it stays a
     /// message across every stage and connector that passes it on.
     Frame(&'a [u8]),
     /// Bytes produced by a builtin into the caller's scratch arena
@@ -955,7 +955,7 @@ fn load_op<'a>(
             match pop!() {
                 Value::Msg(m) => push!(m.get(number)),
                 // A nested message crosses a frame boundary as its own FRAME,
-                // typed as one (3), so selecting into one reads the frame. A
+                // typed as one (2), so selecting into one reads the frame. A
                 // byte string is not a message, whatever its bytes look like.
                 Value::Frame(f) => match frame_get(f, number) {
                     Ok(v) => push!(v),
@@ -1269,7 +1269,7 @@ fn frame_get(f: &[u8], number: u32) -> Result<Value<'_>, EvalError> {
                     Err(_) => Err(EvalError::NotAMessage),
                 },
                 Some(0) => Ok(Value::Bytes(body)),
-                Some(3) => Ok(Value::Frame(body)),
+                Some(2) => Ok(Value::Frame(body)),
                 _ => Err(EvalError::NotAMessage),
             };
         }
@@ -1296,7 +1296,7 @@ fn frame_put(buf: &mut [u8], at: usize, src: &[u8]) -> Result<(), EvalError> {
 
 /// Encode `vals` under `nums` as a record frame in the scratch arena — the
 /// wire form a nested message takes, returned as a [`Value::ScratchFrame`].
-/// Absent values are left out; a nested message packs as type 3; a value with
+/// Absent values are left out; a nested message packs as type 2; a value with
 /// no frame representation (a decoded message) is a `TypeError`, and a `Uint`
 /// above `i64::MAX` (the frame's integer is an i64) is `Overflow`.
 fn frame_pack<'a>(
@@ -1330,10 +1330,10 @@ fn frame_pack<'a>(
             Value::Null => continue,
             Value::Int(_) | Value::Uint(_) | Value::Bool(_) => (1u8, 8usize),
             Value::Bytes(b) => (0, b.len()),
-            Value::Frame(b) => (3, b.len()),
+            Value::Frame(b) => (2, b.len()),
             Value::Str(s) => (0, s.len()),
             Value::Scratch { len, .. } => (0, len as usize),
-            Value::ScratchFrame { len, .. } => (3, len as usize),
+            Value::ScratchFrame { len, .. } => (2, len as usize),
             _ => return Err(EvalError::TypeError),
         };
         if len > u16::MAX as usize {

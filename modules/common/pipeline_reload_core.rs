@@ -67,8 +67,8 @@ pub fn pipeline_reload_kinded<F: Fn(&[u8]) -> bool>(
 }
 
 /// `version_apply_ir` with the stage kinds applied to the lowering
-/// (`lower_stages_kinded`). The entry layout and the same-tag replacement are
-/// `version_apply_ir`'s.
+/// (`lower_stages_kinded`). The entry layout and the tag rule (`admit_add`:
+/// a held tag must carry its own digest) are `version_apply_ir`'s.
 fn version_apply_ir_kinded(
     bin: &mut [u8],
     used: usize,
@@ -96,10 +96,9 @@ fn version_apply_ir_kinded(
     let ir_prog = body
         .get(ps + 2..ps + 2 + ir_len)
         .ok_or(VersionCtlError::BadMessage)?;
-    let used = match find_tag(&bin[..used], tag) {
-        Some(_) => remove_tag(bin, used, tag)?,
-        None => used,
-    };
+    if let Some(same) = admit_add(bin, used, tag, digest)? {
+        return Ok(same);
+    }
     if bin[0] as usize >= MAX_VERSIONS {
         return Err(VersionCtlError::TableFull);
     }

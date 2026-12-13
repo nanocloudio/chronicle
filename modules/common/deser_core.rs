@@ -66,20 +66,20 @@ pub mod rd {
     pub const HDR: u8 = 0x7F;
     /// Pop b, pop a — push a when it is non-empty, else b (a path's name, else
     /// the body's).
-    pub const COALESCE: u8 = 0x81;
+    pub const COALESCE: u8 = 0x80;
     /// `n:u8` — pop n values (bytes, text or an integer as decimal), push their
     /// concatenation, first-pushed first. Built in the caller's SCRATCH (see
     /// [`eval_decode_scratch`]); `ScratchOverflow` when it does not fit.
-    pub const CAT: u8 = 0x82;
+    pub const CAT: u8 = 0x81;
     /// Pop a value, push its bytes as lowercase hex (in scratch). An integer
     /// is hexed as its decimal text, the text `CAT` gives it.
-    pub const HEX: u8 = 0x83;
+    pub const HEX: u8 = 0x82;
     /// `n:u16 LE` — pop a value, push it without its first n bytes; EMPTY when
     /// shorter.
-    pub const DROP: u8 = 0x84;
+    pub const DROP: u8 = 0x83;
     /// Pop cond, pop value — push value when cond is non-empty, else EMPTY (a
     /// derived value that must vanish with the thing it was derived from).
-    pub const GATE: u8 = 0x85;
+    pub const GATE: u8 = 0x84;
 
     // ── record and document readers with operands from the stack ───────────
     /// `field:u8` — pop a Chronicle record frame (bytes), push that field's
@@ -87,7 +87,7 @@ pub mod rd {
     /// ABSENT (Null) when the frame does not carry it. The frame sibling of
     /// [`PBFIELD`], so a decode program can take a typed record in as a
     /// protocol unit — a connector's reply, a stage's output.
-    pub const FIELD: u8 = 0x86;
+    pub const FIELD: u8 = 0x85;
     /// Pop a path, pop a document — push the value at that dotted path (object
     /// keys; decimal array indices): a string's bytes between its quotes,
     /// escapes left as written (not unescaped), a number/bool/null as written,
@@ -95,25 +95,25 @@ pub mod rd {
     /// there, so a present empty string and a missing member stay distinct.
     /// The reader locates; it does not validate the document. The path is
     /// DATA: a policy read at run time names what to look for.
-    pub const JSONAT: u8 = 0x87;
+    pub const JSONAT: u8 = 0x86;
     /// Pop raw JSON, pop a path, pop a document — push the document with
     /// `"key":raw` inserted where the path has nothing: at the top level
     /// (`k`) or one object down (`parent.k`, the parent an object that
     /// exists). A present path, any deeper path, a key JSON would need
     /// escaped, or an empty raw leaves the document as it is. Built in the
     /// caller's SCRATCH; `ScratchOverflow` when it does not fit.
-    pub const JSONDEF: u8 = 0x88;
+    pub const JSONDEF: u8 = 0x87;
     /// Pop a value, push it URL-decoded as a query string is (`%XX` → the
     /// byte, `+` → space); a `%` not followed by two hex digits stays as
     /// written. Built in scratch.
-    pub const PCTDEC: u8 = 0x89;
+    pub const PCTDEC: u8 = 0x88;
     /// `delim:u8, open:u8, close:u8, index:u8` — as [`PART`], but a delimiter
     /// between `open` and `close` does not split. Distinct brackets nest (the
     /// parts of `a=b,c in (x,y)` on `,` with `(` `)` are `a=b` and
     /// `c in (x,y)`) and an unbalanced `close` counts as depth 0; equal ones
     /// toggle, as quotes do (`a,"b,c",d` with `"` `"` gives `"b,c"`, quotes
     /// kept). A `delim` equal to `open` or `close` is a bracket, never a split.
-    pub const PARTB: u8 = 0x8B;
+    pub const PARTB: u8 = 0x89;
     /// Pop a descriptor, pop a protobuf message — push the message as JSON,
     /// built in scratch, read by the descriptor (see [`pbk`]). Null when the
     /// message does not decode or the descriptor is malformed;
@@ -121,7 +121,7 @@ pub mod rd {
     /// JSON does not fit or nesting passes [`PBJ_MAX_FRAMES`]. Its work counts
     /// against the program's cost budget, and stops once that is spent
     /// (`CostExceeded`).
-    pub const PBJSON: u8 = 0x8C;
+    pub const PBJSON: u8 = 0x8A;
 }
 
 /// The descriptor [`rd::PBJSON`] reads a protobuf message by: a table of message
@@ -1220,7 +1220,7 @@ fn frame_field(f: &[u8], want: u8) -> Result<Value<'_>, EvalError> {
         if *num == want {
             return match ty {
                 0 => Ok(Value::Bytes(v)),
-                3 => Ok(Value::Frame(v)),
+                2 => Ok(Value::Frame(v)),
                 1 => {
                     let raw: [u8; 8] = v.try_into().map_err(|_| EvalError::TypeError)?;
                     Ok(Value::Int(i64::from_le_bytes(raw)))

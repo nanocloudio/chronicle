@@ -1,8 +1,9 @@
 // A pipeline whose compute run is SPLIT by a decision — the shape that produces
 // more than one node of the same kind.
 //
-// The VM cannot branch, so a decision is always its own node and always breaks
-// the surrounding compute run. That yields `pipeline`, `decision`, `pipeline2`,
+// The lowering gives every decision its own node (a stage table is too small
+// for most decision containers, and the decision module reports its own
+// audit), so a decision always breaks the surrounding compute run. That yields `pipeline`, `decision`, `pipeline2`,
 // and `pipeline2`'s instance name does not imply its module type: the node must
 // carry an explicit `type: pipeline`, or fluxor resolves a module named
 // `pipeline2` and refuses the graph. tools/e2e/graph.sh lowers this document and

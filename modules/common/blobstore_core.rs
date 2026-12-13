@@ -307,7 +307,7 @@ pub unsafe fn blob_get(
 /// Read a WINDOW of a stored object, starting at `offset`.
 ///
 /// The whole-object [`blob_get`] cannot serve an artefact larger than a module
-/// buffer — an OTA slot image is 512 KB — so anything that big is consumed a
+/// buffer (an OTA node image is as large as a board's slot), so anything that big is consumed a
 /// window at a time. No digest check happens here, and cannot: a window is not
 /// the content, so verifying the content address is the streaming caller's job
 /// once it has seen every byte. `WouldBlock`: ask the same window again,

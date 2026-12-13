@@ -29,14 +29,14 @@ grep -q 'stage_kinds: {hex: "0200"}' "$yaml" \
 records=$(python3 - <<'PY'
 import struct
 class Msg(bytes):
-    """A nested message: its own frame, written as type 3."""
+    """A nested message: its own frame, written as type 2."""
 def frame(fs):
     out = bytes([len(fs)])
     for n, v in fs:
         if isinstance(v, int):
             out += struct.pack('<BBH', n, 1, 8) + struct.pack('<q', v)
         else:
-            ty = 3 if isinstance(v, Msg) else 0
+            ty = 2 if isinstance(v, Msg) else 0
             out += struct.pack('<BBH', n, ty, len(v)) + v
     return out
 labels = {b"app": b"web", b"tier": b"fe"}

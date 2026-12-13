@@ -11,8 +11,9 @@
 # that writes a corrupt or wrong-ABI image over its working slot finds out at
 # boot, with nothing left to refuse with. The check has to happen first.
 #
-# The image is addressed by its store DIGEST rather than passed as bytes: a slot
-# is 512 KB, which fits neither argv nor a module buffer. The module streams it
+# The image is addressed by its store DIGEST rather than passed as bytes: an
+# image is as large as a board's slot, which fits neither argv nor a module
+# buffer. The module streams it
 # from `storage.object` in windows and hashes incrementally.
 #
 # SPLIT OF PROOF, because this script cannot carry all of it:

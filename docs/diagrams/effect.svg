@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="372" viewBox="0 0 920 372" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">An effect: the node before it asks a provider</title>
+  <desc id="d">A pipeline node that carries an effect is a requester. Its result becomes a request on request_out, wired to a provider module's request_in; the provider answers on response_out, wired back to the requester's response_in. The requester keeps the record's carry, field 254, beside the open exchange, at most WINDOW exchanges at once. Each answer becomes a record on result_out with the decoded body, the carry restored at field 254 and the status at field 253, and the next stage continues from there. The provider, owned by another project and pinned from the Fluxor OCI store, speaks the protocol to its backend. It hangs off its requester and is not a link in the record chain.</desc>
+
+  <style>
+    .band  { fill: #7d8590; font-size: 11px; letter-spacing: 2.2px; text-anchor: middle; }
+    .lab   { fill: #7d8590; font-size: 11px; letter-spacing: 2.2px; text-anchor: start; }
+    .name  { fill: #77808b; font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .sub   { fill: #7d8590; font-size: 11.5px; text-anchor: middle; }
+    .note  { fill: #7d8590; font-size: 12px; text-anchor: middle; }
+    .tag   { fill: #7d8590; font-size: 11px; text-anchor: middle; }
+    .tagl  { fill: #7d8590; font-size: 11px; text-anchor: start; }
+    .box   { fill: #8b949e; fill-opacity: .10; stroke: #8b949e; stroke-opacity: .5; }
+    .plat  { fill: none; stroke: #8b949e; stroke-opacity: .55; stroke-dasharray: 4 3; }
+    .wire  { stroke: #8b949e; stroke-opacity: .65; fill: none; stroke-width: 1.4; }
+    .live  { stroke: #5b8def; stroke-opacity: .75; fill: none; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { stroke: #8b949e; stroke-opacity: .65; fill: none; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { stroke: #8b949e; stroke-opacity: .28; }
+    .core  { fill: #5b8def; fill-opacity: .12; stroke: #5b8def; stroke-opacity: .55; }
+    .corename { fill: #4a7fc1; font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .mono  { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .head  { fill: #77808b; font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .cell  { fill: #7d8590; font-size: 12.5px; text-anchor: middle; }
+    .key   { fill: #7d8590; font-size: 12px; text-anchor: start; }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 1 L9 5 L0 9 z" fill="#8b949e" fill-opacity=".8"/></marker>
+    <marker id="as" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L9 5 L0 9 z" fill="#8b949e" fill-opacity=".8"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 1 L9 5 L0 9 z" fill="#5b8def" fill-opacity=".85"/></marker>
+  </defs>
+
+  <text class="band" x="312" y="38">CHRONICLE · THE RECORD CHAIN</text>
+  <line class="rule" x1="18" y1="50" x2="606" y2="50"/>
+  <text class="band" x="768" y="38">A PROVIDER · ANOTHER PROJECT</text>
+  <line class="rule" x1="634" y1="50" x2="902" y2="50"/>
+  <rect class="box" x="18" y="92" width="124" height="96" rx="6"/>
+  <text class="name" x="80" y="128">UPSTREAM</text>
+  <text class="sub" x="80" y="146">the stage</text>
+  <text class="sub" x="80" y="162">before</text>
+  <rect class="core" x="198" y="92" width="200" height="96" rx="6"/>
+  <text class="corename" x="298" y="120">REQUESTER</text>
+  <text class="sub" x="298" y="138">pipeline node</text>
+  <text class="sub" x="298" y="154">keeps the carry</text>
+  <text class="sub" x="298" y="170">≤ WINDOW open</text>
+  <rect class="box" x="482" y="92" width="124" height="96" rx="6"/>
+  <text class="name" x="544" y="128">NEXT STAGE</text>
+  <text class="sub" x="544" y="146">body + 253</text>
+  <text class="sub" x="544" y="162">+ carry 254</text>
+  <path class="wire" d="M142 140 L198 140" marker-end="url(#a)"/>
+  <path class="wire" d="M398 140 L482 140" marker-end="url(#a)"/>
+  <text class="tag mono" x="440" y="158">result_out</text>
+  <rect class="box" x="658" y="92" width="190" height="96" rx="6"/>
+  <text class="name" x="753" y="128">PROVIDER</text>
+  <text class="sub" x="753" y="146">pg_client · mqtt_sink</text>
+  <text class="sub" x="753" y="162">http · s3 · …</text>
+  <path class="wire" d="M380 92 L380 72 L740 72 L740 92" marker-end="url(#a)"/>
+  <text class="tag mono" x="560" y="66">request_out → request_in</text>
+  <path class="wire" d="M806 188 L806 228 L360 228 L360 188" marker-end="url(#a)"/>
+  <text class="tag mono" x="560" y="222">response_out → response_in</text>
+  <rect class="plat" x="658" y="270" width="190" height="58" rx="6"/>
+  <text class="name" x="753" y="295">BACKEND</text>
+  <text class="sub" x="753" y="313">a database, broker, origin</text>
+  <path class="wire" d="M712 188 L712 270" marker-end="url(#a)" marker-start="url(#as)"/>
+  <text class="note" x="290" y="290">An unbound resource is refused when the graph is lowered.</text>
+  <text class="note" x="290" y="310">Delivery is at least once: after a LINK UP, open exchanges are re-sent.</text>
+</svg>

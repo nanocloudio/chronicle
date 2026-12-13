@@ -46,14 +46,14 @@ read -r REC_HEX WANT_HEX EDGE_HEX EDGE_WANT_HEX BIG_HEX < <(python3 - <<'PY'
 import struct
 KEY_MAX = 512
 class Msg(bytes):
-    """A nested message: its own frame, written as type 3."""
+    """A nested message: its own frame, written as type 2."""
 def frame(fs):
     out = bytes([len(fs)])
     for n, v in fs:
         if isinstance(v, int):
             out += struct.pack('<BBH', n, 1, 8) + struct.pack('<q', v)
         else:
-            ty = 3 if isinstance(v, Msg) else 0
+            ty = 2 if isinstance(v, Msg) else 0
             out += struct.pack('<BBH', n, ty, len(v)) + v
     return out
 def carry(n):

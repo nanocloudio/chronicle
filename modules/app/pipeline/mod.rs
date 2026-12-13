@@ -75,46 +75,59 @@ const CT_BUF: usize = 64;
 /// The admitted record reached its one defined output.
 unsafe fn record_succeeded(s: &mut ModuleState, sys: &SyscallTable) {
     s.acct.input_succeeded();
-    resolve_request(s, sys, true);
+    resolve_request(s, sys, None);
 }
 
 /// The admitted record reached a terminal failure; see [`record_succeeded`].
 unsafe fn record_failed(s: &mut ModuleState, sys: &SyscallTable) {
     s.acct.input_failed();
-    resolve_request(s, sys, false);
+    resolve_request(s, sys, Some(status::INTERNAL_SERVER_ERROR));
 }
 
-/// The exchange whose record just resolved. A request whose record failed is
-/// answered here, 500, so its requester is never left waiting; so is the
-/// exchange an answering node's record names, when that record fails before
-/// its answer is written. Otherwise a
+/// The record names a version this instance does not hold. It fails closed —
+/// never run under another version — and is counted apart (`unavailable`, a
+/// split of `inputs_failed`). An exchange it belongs to is answered 503, the
+/// canonical status of the contract's BUSY outcome: not here, ask another
+/// instance. Nothing goes downstream.
+unsafe fn record_unavailable(s: &mut ModuleState, sys: &SyscallTable) {
+    s.unavailable = s.unavailable.wrapping_add(1);
+    s.acct.input_failed();
+    resolve_request(s, sys, Some(status::SERVICE_UNAVAILABLE));
+}
+
+/// The exchange whose record just resolved. `refused` is `None` for a record
+/// that succeeded, or the status a failed record's exchange is answered with
+/// (500, or 503 for a version this instance does not hold). A request whose
+/// record failed is answered here, so its requester is never left waiting; so
+/// is the exchange an answering node's record names, when that record fails
+/// before its answer is written. Otherwise a
 /// collected request is answered here with its status (`ack`), already
 /// answered by its own record (`answer`), or left for the node downstream that
 /// answers it; either way its slot is free.
-unsafe fn resolve_request(s: &mut ModuleState, sys: &SyscallTable, ok: bool) {
+unsafe fn resolve_request(s: &mut ModuleState, sys: &SyscallTable, refused: Option<u16>) {
     if s.owed_open {
         s.owed_open = false;
-        if !ok {
+        if let Some(st) = refused {
             s.requests_refused = s.requests_refused.wrapping_add(1);
             let id = s.owed_id;
-            respond_status(s, sys, &id, status::INTERNAL_SERVER_ERROR);
+            respond_status(s, sys, &id, st);
         }
     }
     if s.relay_open {
         s.relay_open = false;
-        if !ok {
+        if let Some(st) = refused {
             s.requests_refused = s.requests_refused.wrapping_add(1);
             let id = s.relay_id;
-            respond_status(s, sys, &id, status::INTERNAL_SERVER_ERROR);
+            respond_status(s, sys, &id, st);
         }
     }
     if s.in_slot < 0 {
         return;
     }
-    if !ok {
+    if let Some(st) = refused {
         s.requests_refused = s.requests_refused.wrapping_add(1);
         let id = s.in_id;
-        respond_status(s, sys, &id, status::INTERNAL_SERVER_ERROR);
+        respond_status(s, sys, &id, st);
     } else if s.ack && !s.in_answered {
         s.answered = s.answered.wrapping_add(1);
         let id = s.in_id;
@@ -892,7 +905,7 @@ struct ModuleState {
     ctrl_buf: [u8; CTRL_BUF],
     reloads: u32,
     rejected: u32,    // hot-reload control messages the table rejected
-    unavailable: u32, // records fail-closed because their version was not loaded
+    unavailable: u32, // records failed closed (a split of inputs_failed): their version is not held
     /// 1 = configuration fault at init/reload: the node refuses input
     /// (declared metric; the named reason was logged once at error level).
     faulted: u32,
@@ -929,9 +942,9 @@ struct ModuleState {
     /// from parts, an identity as hex); reused per record.
     dec_scratch: [u8; DEC_SCRATCH],
 
-    /// The common accounting taxonomy: a delivered output (a transformed record OR the fail-closed
-    /// VERSION_UNAVAILABLE marker) resolves its input as `inputs_succeeded`; a
-    /// terminal processing failure before any deliverable output is `inputs_failed`.
+    /// The common accounting taxonomy: a delivered output resolves its input as
+    /// `inputs_succeeded`; a terminal processing failure before any deliverable
+    /// output — a version this instance does not hold among them — is `inputs_failed`.
     /// `reloads`/`rejected` count CONTROL messages and stay outside this taxonomy.
     acct: Accounting,
     /// A string param overflowed its buffer during parsing (truncated) — a fault,
@@ -1347,9 +1360,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             acct_emit(sys, midx, t, 0, &s.acct);
             // ids 14..: pipeline's own instruments. module_mode, the init/reload
             // fault flag, the two reload-CONTROL counters (control-plane counters,
-            // not record dispositions), and version-unavailable (a refinement of
-            // which succeeded inputs were routed to the fail-closed marker rather
-            // than transformed).
+            // not record dispositions), and version-unavailable (a split of
+            // inputs_failed: records that named a version this instance does not
+            // hold, refused rather than run under another).
             let b = ACCT_METRIC_COUNT as u16;
             tlm_gauge(sys, midx, t, b, s.mode as u64);
             tlm_gauge(sys, midx, t, b + 1, s.faulted as u64);
@@ -1547,7 +1560,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
 
         // 4. Resolve the version for this record and thread it through that version's
-        //    stages, or emit the fail-closed VERSION_UNAVAILABLE frame.
+        //    stages, or fail it closed (`record_unavailable`).
         // Read the version selector straight from the raw frame — `run_stages`
         // decodes the frame again for stage 0, so a full pre-decode just to find
         // field 255 is duplicate hot-path work.
@@ -1621,11 +1634,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 }
             }
             None => {
-                // Fail closed: a record pinned to a version this instance does not hold
-                // gets a deterministic {1: "VERSION_UNAVAILABLE"} record (the LB retries
-                // another instance) — never the wrong version.
-                s.unavailable = s.unavailable.wrapping_add(1);
-                write_unavailable_frame(&mut s.out_buf)
+                // Fail closed: a record pinned to a version this instance does not
+                // hold is never run under another one. Its exchange, if any, is
+                // answered 503 so the requester can ask another instance.
+                record_unavailable(s, sys);
+                0
             }
         };
         if out_len == 0 {
@@ -1980,15 +1993,4 @@ unsafe fn encode_body(s: &mut ModuleState, out_len: usize) -> Option<usize> {
         fields: &fields[..nf],
     }];
     eval_bytes(enc, &params, &mut s.enc_out, 100_000).ok()
-}
-
-/// Build a fail-closed `{1: "VERSION_UNAVAILABLE"}` record frame into `buf` via the
-/// shared `encode_frame` (no hand-poked offsets — one frame encoder). Encoders
-/// render field 1, so it surfaces as text; raw consumers see a field-1 marker.
-fn write_unavailable_frame(buf: &mut [u8]) -> usize {
-    let fields = [Field {
-        number: 1,
-        value: Value::Bytes(b"VERSION_UNAVAILABLE"),
-    }];
-    encode_frame(&Message { fields: &fields }, buf).unwrap_or(0)
 }

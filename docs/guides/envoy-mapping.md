@@ -1,49 +1,54 @@
-# Envoy → Artefact Mapping
+# Mapping Envoy onto the artefacts
 
-Envoy's data-plane concepts map onto the seven processing artefacts + the
-Resource model. The scope is *semantics-first* — the artefact model and
-executable routing — not wire-level data-plane parity (xDS transport, SDS/SPIFFE,
-HTTP/2/3 load balancing, outlier detection).
+Envoy's data-plane concepts map onto Chronicle's artefacts and its Resource
+model. The mapping is about semantics: the artefact model and executable
+routing. It does not aim at wire-level parity with Envoy (xDS transport,
+SDS and SPIFFE, HTTP/2 and HTTP/3 load balancing, outlier detection).
+
+In the status column, *implemented* means a toolchain path produces it and an
+engine runs it. *Defined* means a proto carries the type, but no toolchain path
+produces it and no engine acts on it. *Not modelled* means no proto carries it.
 
 | Envoy concept | Chronicle artefact | Status |
 |---|---|---|
-| **Listener** | Resource contract (`RESOURCE_KIND_LISTENER`), bound to a Pipeline input | contract type ✓; binding model ✓ |
-| **Filter chain** | **Pipeline** | executable ✓ (the pipeline module) |
-| **Filter** | Pipeline **stage** (`call`) | ✓ |
-| **Route configuration** | **Decision** (selects the upstream cluster) | executable ✓ |
-| **Cluster** | Upstream **Resource** (`RESOURCE_KIND_UPSTREAM`), an effect target | effect ✓; binding `ENVOY_CLUSTER` ✓ |
-| **Endpoint discovery (EDS)** | Resource discovery binding | contract ✓; live discovery later |
-| **SDS** | Secret-provider Resource (`RESOURCE_KIND_SECRET`) | contract ✓; provider later |
-| **Health checks** | Resource lifecycle policy | modeled; runtime later |
-| **Retry** | Pipeline effect policy (`StagePolicy.max_retries`) | field ✓; retry belongs to the graph and the connector (see [conformance](../conformance.md#placement)) |
-| **Circuit breaker** | Resource operational policy | modeled; runtime later |
-| **Rate limiting** | Decision + Aggregation + Resource | Decision ✓; Aggregation ✓ |
-| **Access logging** | Telemetry Resource (`RESOURCE_KIND_TELEMETRY`) | contract ✓ |
-| **xDS** | Plan + Resource distribution binding | OCI Plan ✓; live xDS transport later |
+| Listener | a Resource (`RESOURCE_KIND_LISTENER`) bound to a pipeline's input | defined; a lowered graph wires a pipeline's input directly |
+| Filter chain | Pipeline | implemented (the pipeline module) |
+| Filter | a pipeline stage (`call`) | implemented |
+| Route configuration | Decision, selecting the upstream cluster | implemented |
+| Cluster | an upstream Resource (`RESOURCE_KIND_UPSTREAM`), an effect's target | effect implemented; `BINDING_KIND_ENVOY_CLUSTER` defined |
+| Endpoint discovery (EDS) | a discovery Resource (`RESOURCE_KIND_DISCOVERY`) | defined |
+| SDS | a secret-provider Resource (`RESOURCE_KIND_SECRET`) | defined |
+| Health checks | a Resource lifecycle policy | not modelled |
+| Retry | the provider that owns the effect | by design: a Pipeline carries no retry policy (see [where retries belong](../architecture/model.md#where-retries-belong)) |
+| Circuit breaker | a Resource operational policy | not modelled |
+| Rate limiting | Decision, Aggregation and Resource | Decision and Aggregation implemented |
+| Access logging | a telemetry Resource (`RESOURCE_KIND_TELEMETRY`) | defined |
+| xDS | Plan, with a Resource distribution binding | the OCI Plan implemented; no xDS transport |
 
-## Executable proof
+## A route
 
-The route-decision suite
-(`tests/harness/tests/decision_suites/decision.rs`) runs a request through a
-route Decision that picks a cluster, on the device core that executes it:
+A route is a Decision whose outcome names the cluster, and the cluster is the
+resource an effect targets:
+
+<p align="center">
+  <img src="../diagrams/envoy-route.svg"
+       alt="A request enters a route Decision: path_class == 1 chooses the API cluster, the default the web cluster. The outcome feeds the effect @clusters.dispatch(route), whose answer is the response naming the cluster that served it."
+       width="920">
+</p>
 
 ```text
-request ─▶ [route: Decision]  request.path_class == 1 ? CLUSTER_API : CLUSTER_WEB
-                │
-                └─▶ [response: effect @clusters.dispatch(route)] ─▶ Response{served_by: cluster}
+decision route(request: mesh.Request) -> mesh.Route {
+  when request.path_class == 1 -> mesh.Route { cluster: 10 };
+  default -> mesh.Route { cluster: 20 };
+}
 ```
 
-- `a_route_decision_selects_the_api_cluster_for_the_api_path_class` —
-  `path_class == 1` → cluster 10.
-- `a_route_decision_falls_through_to_the_web_cluster` — else → cluster 20.
-- `route_rules_are_first_hit_so_a_more_specific_route_must_come_first` — rule
-  order is the routing precedence.
+Rules are first-hit, so rule order is routing precedence and a more specific
+route comes first. The route, the filter chain and the upstream selection are
+the same artefacts used for any other processing; there is no separate proxy
+abstraction.
 
-The routing decision, the filter chain, and the upstream selection are all
-expressed as the same artefacts used for ordinary data processing — there is no
-separate "proxy" abstraction, which is the point of the mapping.
+## Related documentation
 
-## Related Documentation
-
-- [../architecture/model.md](../architecture/model.md) — the artefact model
-- [authoring.md](authoring.md) — authoring the mapped artefacts
+- [../architecture/model.md](../architecture/model.md): the artefact model and Resources
+- [authoring.md](authoring.md): writing the mapped artefacts

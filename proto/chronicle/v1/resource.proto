@@ -68,8 +68,9 @@ message SecurityRequirement {
 enum DeliveryGuarantee {
   DELIVERY_GUARANTEE_UNSPECIFIED = 0;
   DELIVERY_GUARANTEE_AT_MOST_ONCE = 1;
+  // A requester re-sends every exchange still open when its provider's link
+  // comes back, so an effect must be idempotent or keyed.
   DELIVERY_GUARANTEE_AT_LEAST_ONCE = 2;
-  DELIVERY_GUARANTEE_EXACTLY_ONCE = 3;
 }
 
 // A binding maps a contract to a concrete implementation. Deployment overlays

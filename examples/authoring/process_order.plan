@@ -1,7 +1,7 @@
 // The spec's commerce.process_order plan.
-// Compiles (deterministically) to sealed canonical Expression / Transformation /
-// Decision / Pipeline artefacts plus a Plan — the same digests the Rust
-// builder API produces for the identical logic.
+// Compiles deterministically to sealed canonical Expression / Transformation /
+// Decision / Pipeline artefacts plus a Plan; tools/e2e/author.sh pins their
+// digests.
 plan commerce.process_order {
 
   // ---- Type environment (message closure + enum constants) ----
@@ -56,7 +56,6 @@ plan commerce.process_order {
     call normalized = normalize(order);
     call routed = route(order);
     effect stored = @orders_store.put(normalized);
-    commit after stored;
     return normalized;
   }
 

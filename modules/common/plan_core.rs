@@ -32,7 +32,7 @@
 //   pipeline      := 'pipeline' IDENT '(' IDENT ':' type ')' '->' type '{' stage* '}'
 //   stage         := 'call' IDENT '=' QNAME '(' args ')' ';'
 //                  | 'effect' IDENT '=' '@' IDENT ['.' IDENT] '(' IDENT ')' ';'
-//                  | 'commit' 'after' IDENT ';' | 'return' IDENT ';'
+//                  | 'return' IDENT ';'
 //   aggregation   := 'aggregation' IDENT '(' IDENT ':' type ')' '->' type '{' aclause* '}'
 //   aclause       := 'key' EXPR ';' | 'event_time' EXPR ';'
 //                  | 'window' ('tumbling' INT | 'sliding' INT INT) ';'
@@ -191,8 +191,6 @@ pub struct PipelineDecl {
     pub output_type: Span,
     pub first_stage: u16,
     pub n_stages: u16,
-    /// Empty when there is no `commit after`.
-    pub commit_after: Span,
     pub return_stage: Span,
 }
 
@@ -1004,9 +1002,8 @@ fn parse_pipeline(
     p.expect_byte(b'{')?;
 
     let first = doc.n_stages;
-    let mut commit_after = Span::default();
     let mut return_stage = Span::default();
-    let (mut seen_commit, mut seen_return) = (false, false);
+    let mut seen_return = false;
     while !p.eat_byte(b'}') {
         if p.keyword(b"call") {
             let sname = p.ident()?;
@@ -1068,13 +1065,6 @@ fn parse_pipeline(
                     n_args: 0,
                 }
             );
-        } else if p.keyword(b"commit") {
-            p.once(&mut seen_commit)?;
-            if !p.keyword(b"after") {
-                return p.err(PlanErrorKind::UnknownDeclaration);
-            }
-            commit_after = p.ident()?;
-            p.expect_byte(b';')?;
         } else if p.keyword(b"return") {
             p.once(&mut seen_return)?;
             return_stage = p.ident()?;
@@ -1093,7 +1083,6 @@ fn parse_pipeline(
         output_type,
         first_stage: first as u16,
         n_stages: (doc.n_stages - first) as u16,
-        commit_after,
         return_stage,
     })
 }

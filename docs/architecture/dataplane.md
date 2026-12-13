@@ -2,225 +2,253 @@
 
 ## Overview
 
-Chronicle runs on Fluxor as four generic, param-driven engine `.fmod` modules, plus
-the `sensor_intake` adapter and the CLI applet. No engine bakes
-any specific logic: each is one binary that executes *whatever* bytecode arrives in
-its config params. A graph wires them together with typed channels; the compiler
-emits the params.
+Chronicle runs on Fluxor as four generic, param-driven engine modules, plus the
+`sensor_intake` adapter and the toolchain applet. No engine carries specific
+logic: each is one binary that runs whatever bytecode arrives in its params. A
+graph wires the engines together with typed channels, and the compiler emits
+the params.
 
-| Module | Role | Param(s) |
-|--------|------|----------|
-| `app/expression` | one checked-CEL Expression | `program`, `max_cost` |
-| `app/pipeline` | staged Transformations and Decisions + encode/decode + versioning + the exchange roles | `ir_stages` (or `versions`), `stage_kinds`, `encode`, `decode`, `decode_len`, `reply_decode`; exchange: `id_field`, `method_field`, `target_field`, `meta_field`, `status_field`, `content_type_field`, `op`, `method`, `content_type`, `answer`, `ack` |
-| `app/aggregation` | event-time stateful engine | `ir_def` |
-| `app/decision` | first-hit rule container | `decision` |
-| `app/sensor_intake` | `SensorSample` → typed record frame | — |
-| `app/chronicle_cli` | the toolchain CLI applet (`fluxor exec chronicle`) | — |
+| Module | Role | Params |
+|--------|------|--------|
+| `app/expression` | one checked-CEL Expression | `program` and `max_cost`, or `ir` |
+| `app/pipeline` | staged Transformations, Decisions and map stages, with wire codecs, versions and the exchange roles | `ir_stages` or `versions`, `stage_kinds`, `encode`, `decode`, `decode_len`, `reply_decode`; for exchanges `id_field`, `method_field`, `target_field`, `meta_field`, `status_field`, `content_type_field`, `op`, `method`, `content_type`, `answer`, `ack` |
+| `app/aggregation` | the event-time stateful engine | `def` or `ir_def`, `state`, `checkpoint_every`, `barrier` |
+| `app/decision` | a first-hit rule container | `decision` |
+| `app/sensor_intake` | a `SensorSample` to a typed record frame | none |
+| `app/chronicle_cli` | the toolchain applet (`fluxor exec chronicle`) | none |
 
-Protocol I/O is **not** here: connectors are provider `.fmod`s owned by the
-sibling projects and composed as graph nodes (see
-[connectors.md](connectors.md)).
+Protocol I/O is not here. Connectors are provider modules that other projects
+own, composed into the graph as nodes (see [connectors.md](connectors.md)).
 
-The shared execution cores (`vm_core.rs`, `pipeline_core.rs`, `agg_core.rs`,
-`ser_core.rs`, `deser_core.rs`, `version_core.rs`, `celc_core.rs`, …) live in
-`modules/common/` and are `include!`d verbatim by the `.fmod` modules and by the
-host test harness (`fluxor test`) — so a test and the device run identical code
-(see [model.md](model.md#one-implementation-one-oracle)).
+The execution cores (`vm_core.rs`, `pipeline_core.rs`, `agg_core.rs`,
+`ser_core.rs`, `deser_core.rs`, `version_core.rs`, `celc_core.rs` and the rest)
+live in `modules/common/`, and every module that uses one `include!`s it
+verbatim (see [model.md](model.md#one-implementation)).
 
 ## The typed record frame
 
-Every value crossing a channel between compute modules is a **typed record frame** —
-the on-device serialization of a message:
+Every value that crosses a channel between engines is a typed record frame, the
+on-device serialisation of a message:
 
-```
-[count:u8]  then count ×  [number:u8][type:u8][len:u16 LE][payload]
-```
+<p align="center">
+  <img src="../diagrams/record-frame.svg"
+       alt="A frame is a count byte followed by that many fields, each a field number, a type, a 16-bit little-endian length and the payload. Type 0 is a byte string, 1 an 8-byte little-endian integer, 2 a nested message whose payload is itself a frame. Field numbers 1 to 239 are data; 253 is the exchange status, 254 the carry and 255 the version selector."
+       width="920">
+</p>
 
-`type` is `0` (byte string), `1` (`i64`, 8 bytes LE) or `3` (a nested message,
-whose payload is its own frame); `2` is unassigned and refused. The field number is a `u8`, so field
-numbers are `1..=255`; the encoder rejects a wider number rather than truncate it.
+The type byte is `0` (a byte string), `1` (an `i64`, 8 bytes little-endian) or
+`2` (a nested message, whose payload is its own frame); any other type is
+refused (`BadFrame`). The field number is a `u8`, so field numbers are
+`1..=255`, and the encoder rejects a wider number rather than truncate it. A
+frame never carries an absent field: `encode_frame` leaves it out.
 
-The engines reserve `240..=255`. Three of those numbers have fixed meanings;
-`240..=252` are held unassigned:
+The engines own `240..=255`. Three of those numbers have fixed meanings, and
+the schema compiler refuses `240..=252` outright (`ReservedField`):
 
 | Number | Type | Meaning |
 |---|---|---|
-| `255` | string or bytes | the [version selector](versioning.md) |
-| `254` | message | the **carry** (`CARRY_FIELD`): the record's carried context, a nested message that comes back unchanged on the record made from an effect's answer, so a request built before an effect and the answer handled after it share no state but the record. On the [exchange surface](connectors.md#the-exchange-surface) the requester keeps it beside the open exchange; it never reaches the provider |
-| `253` | int | the **exchange status** (`EXCHANGE_STATUS_FIELD`) on a record made from a provider's answer: the HTTP status code it answered with (its detail, or its outcome's canonical status when it carries none). A body's own field 253 is replaced by it |
+| `255` | string or bytes | the [version selector](versioning.md). Whatever produces the record sets it. |
+| `254` | message | the carry (`CARRY_FIELD`): context that comes back unchanged on the record made from an effect's answer, so a request built before an effect and the answer handled after it share no state but the record. A requester keeps it beside the open exchange; it never reaches the provider. |
+| `253` | int | the exchange status (`EXCHANGE_STATUS_FIELD`) on a record made from a provider's answer, in HTTP's status vocabulary. |
 
-A field with one of these numbers has its reserved meaning whatever the schema
-calls it, so the schema compiler accepts a reserved number only as its fixed type
-and refuses `240..=252` outright (`ReservedField`). Data fields are numbered
-below 240.
+A field with one of these numbers has its fixed meaning whatever the schema
+calls it, so the schema compiler accepts one only as its fixed type. Data
+fields are numbered below 240.
 
-A frame never carries an absent field: `encode_frame` leaves it out. A **nested
-message** crosses a frame as its own frame, typed `3`: a construction that is
-another construction's field value packs into one (`FRAME_PACK`), a path through
-a message-typed field reads it (`GET_FIELD`), and passing it on keeps its type. A
-byte-string field is never read as a message, and a map stage's elements are
-messages. The carry is restored with its type byte. `encode_frame` / `decode_frame` in `pipeline_core.rs`
-are the single codec for this format.
+A nested message crosses a frame as its own frame, typed `2`. A construction
+that is another construction's field value packs into one (`FRAME_PACK`), a
+path through a message-typed field reads it (`GET_FIELD`), and passing it on
+keeps its type. A byte-string field is never read as a message, and the
+elements a map stage reads are messages. `encode_frame` and `decode_frame` in
+`pipeline_core.rs` are the only codec for this format.
 
 ## The pipeline module
 
-`app/pipeline` is the workhorse. Per record it runs, in order:
+`app/pipeline` runs, for each record:
 
-```
-input ─▶ [decode] ─▶ select version ─▶ stages ─▶ [encode] ─▶ output
-```
+<p align="center">
+  <img src="../diagrams/pipeline.svg"
+       alt="A record arrives on record_in or request_in. The optional decode program parses bytes into a frame. Field 255 selects one of up to eight loaded versions, or the default. The selected version's stages run in order, each a compute, decision or map stage. The optional encode program renders the result. An unknown version is refused and answered 503; a failing stage takes its failure route or fails, answered 500. A control port adds, flips and removes versions."
+       width="920">
+</p>
 
-- **decode** (optional `decode` param): a [byte-deserialization](../guides/wire-codec.md)
-  program that parses the bytes arriving — the next record of the raw byte
-  stream on `record_in`, or a collected request's body — into a record frame
-  before the stages. On `record_in` the program frames each record by what it
-  reads, or `decode_len` declares a fixed width; either way several records in
-  one read and a record split across reads decode the same
+- **Decode** (the optional `decode` param): a
+  [byte-deserialisation](../guides/wire-codec.md) program that parses the bytes
+  arriving into a record frame before the stages. The bytes are the next record
+  of the raw byte stream on `record_in`, or a collected request's body. On
+  `record_in` the program frames each record by what it reads, or `decode_len`
+  declares a fixed width; either way, several records in one read and a record
+  split across reads decode the same
   ([raw-stream framing](../guides/wire-codec.md#raw-stream-framing-record_in)).
   `reply_decode` does the same for a requester's answer bodies.
-- **version select**: the record's `X-Pipeline-Version` selector (field 255) resolves
-  to one of the loaded [versions](versioning.md); unknown ⇒ fail closed.
-- **stages**: an ordered chain of stage programs (see [stage kinds](#stage-kinds)).
-  Each stage's constructed message is *serialized* as the next stage's input
-  (serialize-at-the-boundary), so stages compose with no shared mutable state.
-- **encode** (optional `encode` param): a [byte-serialization](../guides/wire-codec.md)
-  program that renders the final record as wire bytes (e.g. a Redis `SET`).
+- **Select**: the record's version selector (field 255) resolves to one of the
+  loaded [versions](versioning.md). An unknown version fails closed: the record
+  is refused and counted, and its exchange, if it has one, is answered 503.
+- **Stages**: an ordered chain of stage programs (see [stage kinds](#stage-kinds)).
+  Each stage's constructed message is serialised as the next stage's input, so
+  stages share no mutable state.
+- **Encode** (the optional `encode` param): a
+  [byte-serialisation](../guides/wire-codec.md) program that renders the final
+  record as wire bytes.
 
-The stage table is a param container — `[nstages:u8]{[cost:u32][len:u16][code]}` —
-not baked, so one pipeline binary runs any pipeline. An `ir_stages` param lowers
-at load into a single default-version table; a `versions` param supplies a
-ready-made multi-version table.
+The stage table is a param container, not baked in, so one pipeline binary runs
+any pipeline:
+
+```text
+[nstages:u8] then nstages × [route:u8][max_cost:u32 LE][code_len:u16 LE][code]
+```
+
+`route` is the index of the stage a failure goes to, or `0xff` for none. A
+stage that fails with no route fails the record, which is counted, and its
+exchange is answered 500. A route walk is bounded, so a route cycle ends rather
+than hangs. An `ir_stages` param is checked IR that the module lowers at load
+into a single default-version table; a `versions` param supplies a ready-made
+multi-version table.
+
+Source: `modules/common/pipeline_core.rs` (`stage_at`, `ROUTE_NONE`).
 
 ### Stage kinds
 
 A stage's `code` is Transformation bytecode by default. The optional
-`stage_kinds` param — one byte per stage, parallel to the container, a `blob`
-like every program param (`stage_kinds: {hex: "0100"}`) —
-names a different executor for a stage:
+`stage_kinds` param, one byte per stage and parallel to the container
+(`stage_kinds: {hex: "0001"}`), names a different executor for a stage:
 
 | Kind | `code` is | Executor |
 |---|---|---|
 | `00` compute | Transformation bytecode | the expression evaluator |
 | `01` decision | a [Decision](model.md) container | the first-hit policy driver |
-| `02` map | a map container (`MAP_HEADER` + a predicate) | the bounded map driver |
-| `03` | reserved — refused at load | none |
+| `02` map | a map container (`MAP_HEADER` and a predicate) | the bounded map driver |
 
-Kind `03` is reserved: a container that names it, or any other kind this
-build does not run, fails the load whole (`stage_kind_known`) and is never run
-as compute. The value is never reassigned.
+Any other kind fails the load whole (`LowerError::BadKind`, the module's FAULT);
+a stage is never run as a kind it does not declare. The kinds travel beside the
+container rather than inside it, so a container read on its own is all compute.
+Each kind is checked at load by its own scanner: an unknown opcode fails a
+compute stage and a malformed container fails a decision stage. A stage whose
+kind is not declared is scanned as compute, so a decision body is never
+admitted unchecked.
 
-A Decision is one input, one output and the same decode/evaluate/encode step a
-compute stage is; only the program format differs. Running it as a stage makes
-a chain that routes mid-way a single node rather than
-`pipeline -> decision -> pipeline`, so the two channel hops either side of the
-decision are not paid — the saving the [hop register](hop_register.md) counts.
-
-The kinds ride *alongside* the container rather than inside it, so the stage
-format is unchanged and a container read on its own is all compute. Each kind
-is validated at load by its own scanner — an unknown opcode fails a compute
-stage, a malformed container fails a decision stage — and a stage whose kind is
-not declared is scanned as compute, so a decision body can never be admitted
-unchecked. A declared kind this build does not run (`03` among them) fails the
-load whole (`LowerError::BadKind`, the module's FAULT); it is never run as
-another kind.
+A Decision stage has one input and one output, and the same decode, evaluate
+and encode step a compute stage has; only the program format differs. It
+chooses an outcome value, not a path, so running it as a stage puts no control
+flow in the pipeline node ([bytecode_policy.md](../bytecode_policy.md), rule 4).
+A chain with a decision in the middle can be one node instead of
+`pipeline -> decision -> pipeline`, which saves the two channel hops either side
+of the decision: a channel write, a channel read and a scheduler dispatch each.
+A hand-built graph can do this. The `.plan` lowering still gives each decision
+its own node, because a stage table is bounded by `PROG_BUF` and
+`MAX_NODE_STAGES`, and because the decision module reports an audit that a
+stage does not; see
+[bytecode_policy.md](../bytecode_policy.md#how-capability-is-added-instead-constrained-artefact-kinds).
 
 A decision stage's body is copied through the lowering verbatim rather than
 transcoded, and its arms carry their own cost bounds; see `DECISION_STAGE_COST`
 in the [limit register](limit_register.md).
 
-A **map** stage applies one predicate to every element of a repeated field —
-a field number the frame carries more than once, each occurrence a nested
-message's frame — at most the declared `max` of them (more refuses the stage,
-`TooMany`). Whatever an element is judged against travels in the element — a
-producer pairs before the stage. The predicate reads `(element, record)` and
-answers true, false or unknown; the driver
-counts the three into declared int fields, so "every element holds" is
-`false == 0 && unknown == 0` in whatever follows. Authored as a `.plan`
-`map` (see `examples/map_stage/selector.plan`), sealed as an Expression plus
-the calling Stage's `MapSpec`, and lowered into the surrounding compute run's
-node — a map does not branch, so it is a stage, not a node. Its body is copied
+A map stage applies one predicate to every element of a repeated field (a field
+number the frame carries more than once, each occurrence a nested message), at
+most the declared `max` of them; more refuses the stage (`TooMany`). Whatever
+an element is judged against travels in the element, so a producer pairs before
+the stage. The predicate reads `(element, record)` and answers true, false or
+unknown, and the driver counts the three into declared int fields, so "every
+element holds" is `false == 0 && unknown == 0` in whatever follows. A map is
+authored as a `.plan` `map` declaration, sealed as an Expression plus the
+calling Stage's `MapSpec`, and lowered into the node of the compute run around
+it: a map does not branch, so it is a stage, not a node. Its body is copied
 verbatim like a decision's; see `MAP_STAGE_COST`.
 
-The pipeline also meets the exchange contract, in the role its wired ports
-choose: a provider (`request_in` + `response_out`) takes each request as a
-record and, with `ack`, answers it once that record's output is accepted
-downstream; an answering node (`response_out` with `answer`) makes its result
-the response, and answers 500 for a record that fails; a requester (`request_out` + `response_in`) makes its result a
-request and each answer a record; a relay passes an exchange on under its own
-id. The parts of an exchange other than its body map to data fields (see
-[connectors.md](connectors.md#the-pipeline-on-the-surface)).
+### Exchange roles
+
+The pipeline meets the exchange contract in the role its wired ports choose:
+
+- a provider (`request_in` and `response_out`) takes each request as a record
+  and, with `ack`, answers it once that record's output is accepted downstream;
+- an answering node (`response_out` with `answer`) makes its result the
+  response, and answers 500 for a record that fails;
+- a requester (`request_out` and `response_in`) makes its result a request and
+  each answer a record;
+- a relay passes an exchange on under its own id.
+
+The parts of an exchange other than its body map to data fields; see
+[connectors.md](connectors.md#the-pipeline-on-the-surface).
 
 ## The aggregation module
 
-`app/aggregation` is the on-device event-time engine
-(`agg_core.rs`), bounded and allocation-free:
+`app/aggregation` is the on-device event-time engine (`agg_core.rs`), bounded
+and allocation-free:
 
-- **Windows**: tumbling and sliding (pane-aligned by size + step). Multiple panes
-  are open per lane at once, so out-of-order events land in the correct window.
-- **Watermark**: `max_event_time − lateness`; a pane finalizes when its end falls at
-  or below the watermark.
-- **Lanes**: bounded keyed cardinality — a new key past the ceiling is dropped and
-  audited, deterministically.
-- **Monoids**: `Count`/`Sum`/`Min`/`Max`/`Avg` (fixed-size, all retractable).
-- **Corrections**: a late event within `correction_horizon` re-folds into its
-  finalized (still-retained) pane and re-emits; beyond the horizon it is dropped.
+- **Windows**: tumbling and sliding, panes aligned by size and step. Several
+  panes are open per lane at once, so an out-of-order event lands in the
+  correct window.
+- **Watermark**: `max_event_time − lateness`. A pane finalises when its end
+  falls at or below the watermark.
+- **Lanes**: bounded keyed cardinality. A new key past the ceiling is dropped
+  and counted, deterministically.
+- **Monoids**: `Count`, `Sum`, `Min`, `Max` and `Avg`, fixed-size and
+  retractable.
+- **Corrections**: a late event within `correction_horizon` folds into its
+  finalised, still-retained pane and re-emits it; beyond the horizon it is
+  dropped.
 - **Emit**: the finished state is projected through checked-CEL bytecode over a
-  synthesized `ctx = {key, state, window}` message.
+  synthesised `ctx = {key, state, window}` message.
 
-`Distinct`/`TopK`/`Quantile` are on device too, alongside the fixed-size monoids.
-They fold a bounded sorted cell drawn from a fixed pool indexed by a derived
-`(lane, pane)` slot, so they cost no state at all in a Sum-only deployment.
-TopK's `k` and Quantile's permille travel in the container with the operator.
-TopK stays exact past the cell ceiling — it evicts the smallest, which it would
-have discarded anyway — while a Distinct or Quantile cell that saturates has no
-exact answer: its value is emitted absent and the loss counted in
-`coll_overflows()`, never a lower bound passed off as exact. A Count, Sum or Avg
-that overflows i64 is emitted absent the same way, counted in
-`arith_overflows()`.
+`Distinct`, `TopK` and `Quantile` run on device too. They fold a bounded sorted
+cell drawn from a fixed pool indexed by a derived `(lane, pane)` slot, so they
+cost no state in a deployment that uses only the monoids. TopK's `k` and
+Quantile's permille travel in the container with the operator. TopK stays exact
+past the cell ceiling, because it evicts the smallest value, which it would
+have discarded anyway. A Distinct or Quantile cell that saturates has no exact
+answer: its value is emitted absent and the loss counted in `coll_overflows()`,
+never passed off as exact. A Count, Sum or Avg that overflows i64 is emitted
+absent the same way, counted in `arith_overflows()`.
 
-They are also NOT retractable: a late correction within the horizon folds the
-monoids but freezes a collection cell, and the refusal is counted in
-`non_retractable_drops()`. Silently folding late data into a Distinct would make
-the answer depend on arrival order.
+The collection operators are not retractable: a late correction within the
+horizon folds the monoids but freezes a collection cell, and the refusal is
+counted in `non_retractable_drops()`. Folding late data into a Distinct would
+make the answer depend on arrival order.
 
 ## Param-driven execution
 
-Because logic is a param, deployment is data, not code. The authoring compiler emits
-each artefact's bytecode; `pack_core` serializes the containers;
-`graph_core` renders the graph config. Changing the logic means a
-new param — no module rebuild — and, for pipelines, can be done on a running
-instance (see [versioning.md](versioning.md)).
+Because logic is a param, deployment is data. The compiler emits each
+artefact's bytecode, `pack_core` packs the containers, and `graph_core` renders
+the graph config. Changing the logic means a new param and no module rebuild,
+and for a pipeline the change can be made on a running instance (see
+[versioning.md](versioning.md)).
 
 ## Record lifecycle and accounting
 
 The steady-state modules share one framed-admission and pending-delivery
-discipline (`io_core.rs`): a whole typed frame is admitted non-destructively via
-peek, at most one record is in flight per step, and a blocked output is retained
-and re-driven — never dropped. Each module's step logic is a safe, host-testable
-core (`expression_step_core.rs`, `decision_step_core.rs`); the `.fmod`
-`module_step` is a thin ABI adapter over it.
+discipline (`io_core.rs`): a whole typed frame is admitted without consuming it
+until it is complete, at most one record is in flight per step, and a blocked
+output is retained and driven again, never dropped. Each module's step logic is
+a host-buildable core (`expression_step_core.rs`, `decision_step_core.rs`), and
+the module's `module_step` is a thin ABI adapter over it.
 
-Every observed record is classified into exactly one disposition by a common
-accounting taxonomy (`accounting_core.rs`) whose invariants —
-`observed = admitted + rejected`, `admitted = succeeded + dropped + failed +
-in_flight` — hold by construction. The 14 baseline instruments plus each
-module's own (an operating-mode gauge, failure-reason splits, work units) are
-published over fluxor telemetry; every bound that shapes what a module admits is
-recorded in the [limit register](limit_register.md), and the per-module port and
-instrument surface in the [resource summary](resource_summary.md).
+Every record a module observes is classified into exactly one disposition by a
+common accounting taxonomy (`accounting_core.rs`), and its identities hold by
+construction:
+
+```text
+observed = admitted + rejected
+admitted = succeeded + dropped + failed + in_flight
+```
+
+The 14 baseline instruments, plus each module's own (an operating-mode gauge,
+failure-reason splits, work units), are published over Fluxor telemetry. Every
+bound that shapes what a module admits is in the [limit register](limit_register.md),
+and each module's ports and instruments are in the
+[resource summary](resource_summary.md).
 
 ## Safety
 
-The modules are `no_std` and must never panic on malformed input — a panic crashes
-the `.fmod`. Every core uses checked slice access, `checked_*`/`wrapping_*`
-arithmetic, and hand-rolled loops that avoid the formatted-panic paths a
-freestanding module cannot link. This is proven by deterministic-fuzz property
-tests (`tests/harness/tests/aggregation_suites/robustness.rs`) that hammer every
-VM with random bytecode and inputs.
+The modules are `no_std` and never panic on malformed input; a panic would take
+the module down. Every core uses checked slice access, `checked_*` and
+`wrapping_*` arithmetic, and plain loops that avoid the formatting panic paths a
+freestanding module cannot link. Malformed bytecode, frames, containers and
+control messages return a structured error.
 
-## Related Documentation
+## Related documentation
 
-- [model.md](model.md) — the artefact model and the shared cores
-- [../guides/wire-codec.md](../guides/wire-codec.md) — the encode/decode byte VMs
-- [connectors.md](connectors.md) — the provider modules and the exchange surface
-- [versioning.md](versioning.md) — multi-version pipelines and hot reload
+- [model.md](model.md): the artefact model
+- [../guides/wire-codec.md](../guides/wire-codec.md): the encode and decode byte VMs
+- [connectors.md](connectors.md): provider modules and the exchange contract
+- [versioning.md](versioning.md): multi-version pipelines and hot reload

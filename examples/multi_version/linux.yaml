@@ -11,7 +11,7 @@
 # Selection (no control message) — `fluxor run` works directly:
 #   printf '\x01\x02\x01\x08\x00\x0a\x00\x00\x00\x00\x00\x00\x00' | fluxor run examples/multi_version/linux.yaml   # -> 10 (default v1)
 #   printf '\x02\x02\x01\x08\x00\x0a\x00\x00\x00\x00\x00\x00\x00\xff\x00\x02\x00v2' | fluxor run … # -> 20 (pinned v2)
-#   printf '…\xff\x00\x02\x00v9' | fluxor run …                                                    # -> VERSION_UNAVAILABLE
+#   printf '…\xff\x00\x02\x00v9' | fluxor run …                                                    # -> nothing: refused, counted `unavailable`
 #
 # Blue-green flip (hot reload): a control message on the `control` port flips the
 # default. In production the release controller sends the ReleaseManifest control

@@ -28,9 +28,6 @@ pub const PROVENANCE_PUBLISHED: i32 = 2;
 
 /// `Cardinality::ONE` — one input, one output; every chronicle Transformation.
 pub const CARDINALITY_ONE: i32 = 1;
-/// `HitPolicy::FIRST` — first matching rule wins, the only policy chronicle
-/// compiles (see `decision_core`'s first-hit driver).
-pub const HIT_POLICY_FIRST: i32 = 1;
 
 /// `NumericProfile::INTEGER` / `TextProfile::UNICODE_NFC` — the deterministic
 /// environment every chronicle expression is checked and run under.
@@ -248,7 +245,6 @@ pub fn seal_transformation(
 #[derive(Clone, Copy)]
 pub struct RuleSpec<'a> {
     pub name: &'a [u8],
-    pub priority: i32,
     pub when_source: &'a [u8],
     pub when_code: &'a [u8],
     pub when_cost: u64,
@@ -257,14 +253,13 @@ pub struct RuleSpec<'a> {
     pub outcome_cost: u64,
 }
 
-/// `Rule { name = 1, priority = 2, when = 3, outcome = 4 }`, where
+/// `Rule { name = 1, when = 2, outcome = 3 }`, where
 /// `Outcome { return_value = 1 }`.
 pub fn pb_rule(w: &mut Pb, field: u32, r: &RuleSpec) -> Result<(), PbError> {
     let m = w.open(field)?;
     w.bytes_field(1, r.name)?;
-    w.i32_field(2, r.priority)?;
-    pb_compiled(w, 3, r.when_source, r.when_code, r.when_cost)?;
-    let o = w.open(4)?;
+    pb_compiled(w, 2, r.when_source, r.when_code, r.when_cost)?;
+    let o = w.open(3)?;
     pb_compiled(w, 1, r.outcome_source, r.outcome_code, r.outcome_cost)?;
     w.close(o)?;
     w.close(m)
@@ -281,8 +276,8 @@ pub struct DecisionSpec<'a> {
     pub explain: bool,
 }
 
-/// `Decision { header = 1, input = 2, output = 3, hit_policy = 4, rules = 5,
-/// default = 6, explain = 7 }` with the `first` hit policy.
+/// `Decision { header = 1, input = 2, output = 3, rules = 4, default = 5,
+/// explain = 6 }`: the first rule whose `when` holds wins.
 pub fn encode_decision(
     out: &mut [u8],
     header: &HeaderSpec,
@@ -294,11 +289,10 @@ pub fn encode_decision(
     pb_header(&mut w, 1, header, digest)?;
     pb_type_ref(&mut w, 2, spec.input_type)?;
     pb_type_ref(&mut w, 3, spec.output_type)?;
-    w.i32_field(4, HIT_POLICY_FIRST)?;
     for r in rules {
-        pb_rule(&mut w, 5, r)?;
+        pb_rule(&mut w, 4, r)?;
     }
-    let d = w.open(6)?;
+    let d = w.open(5)?;
     pb_compiled(
         &mut w,
         1,
@@ -307,7 +301,7 @@ pub fn encode_decision(
         spec.default_cost,
     )?;
     w.close(d)?;
-    w.bool_field(7, spec.explain)?;
+    w.bool_field(6, spec.explain)?;
     Ok(w.len())
 }
 
@@ -410,7 +404,7 @@ pub struct PlanSpec<'a> {
     pub provenance_class: i32,
 }
 
-/// `Plan { header = 1, <contained refs> = 2..7, capabilities = 11,
+/// `Plan { header = 1, <contained refs> = 2..7, binding requirements = 9,
 /// entry_points = 12, provenance = 13, signatures = 14 }`.
 ///
 /// Refs MUST arrive grouped by kind in ascending field order (schemas first,
@@ -672,13 +666,13 @@ pub struct StageSpec<'a> {
     /// Single `Binding { name = 1, value_ref = 2 }`, both set to this value.
     pub argument: &'a [u8],
     /// A MAP stage: the Call's expression is applied to every element of a
-    /// repeated field (`Stage.map = 7`). `None` for every other stage, whose
+    /// repeated field (`Stage.map = 6`). `None` for every other stage, whose
     /// encoding is then unchanged.
     pub map: Option<MapStageSpec<'a>>,
 }
 
-/// `MapSpec { over = 1, max = 2, count_true = 6, count_false = 7,
-/// count_unknown = 8 }` — the declared, bounded iteration a map stage runs
+/// `MapSpec { over = 1, max = 2, count_true = 3, count_false = 4,
+/// count_unknown = 5 }` — the declared, bounded iteration a map stage runs
 /// (field names, and the element cap).
 #[derive(Clone, Copy)]
 pub struct MapStageSpec<'a> {
@@ -690,12 +684,11 @@ pub struct MapStageSpec<'a> {
 }
 
 /// `Pipeline { header = 1, inputs = 2, outputs = 3, sources = 4, stages = 5,
-/// commit_after = 6, return_stage = 7 }`, with one input and one output port.
+/// return_stage = 6 }`, with one input and one output port.
 pub struct PipelineSpec<'a> {
     pub input_port: &'a [u8],
     pub input_type: &'a [u8],
     pub output_type: &'a [u8],
-    pub commit_after: &'a [u8],
     pub return_stage: &'a [u8],
 }
 
@@ -753,19 +746,18 @@ pub fn encode_pipeline(
         w.bytes_field(2, st.argument)?;
         w.close(b)?;
         if let Some(mp) = st.map {
-            let ms = w.open(7)?;
+            let ms = w.open(6)?;
             w.bytes_field(1, mp.over)?;
             w.u64_field(2, mp.max)?;
-            w.bytes_field(6, mp.count_true)?;
-            w.bytes_field(7, mp.count_false)?;
-            w.bytes_field(8, mp.count_unknown)?;
+            w.bytes_field(3, mp.count_true)?;
+            w.bytes_field(4, mp.count_false)?;
+            w.bytes_field(5, mp.count_unknown)?;
             w.close(ms)?;
         }
         w.close(m)?;
     }
 
-    w.bytes_field(6, spec.commit_after)?;
-    w.bytes_field(7, spec.return_stage)?;
+    w.bytes_field(6, spec.return_stage)?;
     Ok(w.len())
 }
 

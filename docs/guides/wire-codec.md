@@ -1,41 +1,52 @@
-# The byte-codec VMs (`ser` / `rd`)
+# The byte-codec VMs: `ser` and `rd`
 
-Chronicle carries two byte-level VMs beside the expression evaluator: **`ser`**
-builds a byte string from a record, and **`rd`** parses bytes back into a record.
-They run inside the generic `pipeline` module as its `encode` / `decode` params —
-bytecode in a `blob` param (`encode: {hex: "…"}` in a graph), like every other
-program param — so a record↔wire framing is data, not a build.
+Chronicle carries two byte-level VMs beside the expression evaluator: `ser`
+builds a byte string from a record, and `rd` parses bytes back into a record.
+They run inside the generic `pipeline` module as its `encode`, `decode` and
+`reply_decode` params. Each is bytecode in a `blob` param (`encode: {hex: "…"}`
+in a graph), like every other program param, so framing between a record and
+the wire is data, not a build.
 
-Sources, `include!`d verbatim by both the host harness and the `.fmod`:
-[`modules/common/ser_core.rs`](../../modules/common/ser_core.rs) and
-[`deser_core.rs`](../../modules/common/deser_core.rs).
+Source: [`modules/common/ser_core.rs`](../../modules/common/ser_core.rs) and
+[`modules/common/deser_core.rs`](../../modules/common/deser_core.rs).
 
 ## Scope: framing, not protocols
 
-These VMs frame a *message*. They do **not** speak a *protocol* — no handshake,
-no reply-dependent state, no round trips. That distinction is load-bearing and
-[`bytecode_policy.md`](../bytecode_policy.md) fixes it: protocol logic is
-permanently out of scope for the VM and lives in compiled per-protocol `.fmod`
-modules owned by the domain project (wave for HTTP/WS/RTP/SIP/SMTP/S3, quantum for
-MQTT/Kafka/AMQP/NATS, lattice for the databases). Chronicle composes
-those as graph nodes.
+These VMs frame a message. They do not speak a protocol: no handshake, no state
+that depends on a reply, no round trips. [bytecode_policy.md](../bytecode_policy.md)
+keeps protocol logic out of the VM; it lives in compiled per-protocol modules
+owned by the project that owns the protocol (wave for HTTP, S3 and SMTP, quantum
+for the brokers, lattice for the databases), and Chronicle composes those as
+graph nodes.
 
 ## Authoring a program
 
-There is no template language. `encode` / `decode` programs are assembled from
-the opcode constants below and written into the param as its hex (`{hex: "…"}`;
-the packer hands the module the bytes) — see
-[`tests/harness/tests/pipeline_suites/ser.rs`](../../tests/harness/tests/pipeline_suites/ser.rs)
-and [`deser.rs`](../../tests/harness/tests/pipeline_suites/deser.rs) for worked
-programs. In service, `examples/http_exchange/linux.yaml` carries both
-directions: its `encode` writes a record's body field as the body of an
-exchange request, and its `reply_decode` reads the answer's body back into a
-field. `examples/wire_frame/linux.yaml` nests the region kinds in one `encode`
-— a u32 length around a CRC-32C around a varint-length header — and turns each
-record into a binary envelope; a richer envelope is the same params with more
-opcodes, and nothing in the engine changes.
+There is no template language. An `encode` or `decode` program is assembled
+from the opcode constants below and written into its param as hex
+(`{hex: "…"}`); the packer hands the module the bytes. A requester that sends a
+record's body field as the body of an exchange request has an `encode` program,
+and one that reads the answer's body back into a field has a `reply_decode`
+program. Regions nest, so one `encode` can put a u32 length around a CRC-32C
+around a varint-length header and turn each record into a binary envelope; a
+richer envelope is the same params with more opcodes, and nothing in the engine
+changes.
 
-## `ser` — record → bytes
+For example, this `ser` program writes a 4-byte big-endian length, then field 1
+of the record (a string) as raw bytes. Given a record whose field 1 is `ord-1`,
+it writes `00 00 00 05 6f 72 64 2d 31`:
+
+```text
+65              RGN_BEGIN
+01 00           LOAD_PARAM 0      the record
+02 01 00 00 00  GET_FIELD 1
+61              VAL
+67 04 00 00     RGN_LEN           width 4, big-endian (0), delta 0
+6a              FINISH
+```
+
+As a param it is `encode: {hex: "650100020100000061670400006a"}`.
+
+## `ser`: record to bytes
 
 A program is terminated by `ser::FINISH`.
 
@@ -60,7 +71,7 @@ Values reach the stack the same way the expression VM loads them
 (`LOAD_PARAM`/`GET_FIELD`), so a codec inherits the evaluator's field access
 without a second mechanism.
 
-## `rd` — bytes → record
+## `rd`: bytes to record
 
 A program is terminated by `op::FINISH_MSG`.
 
@@ -92,7 +103,7 @@ A program is terminated by `op::FINISH_MSG`.
 | `DROP` | `n:u16` | pop a value, push it without its first n bytes |
 | `GATE` | — | pop cond, pop value, push value if cond is non-empty else empty |
 | `PARTB` | `delim:u8`, `open:u8`, `close:u8`, `index:u8` | as `PART`, but a delimiter between `open` and `close` does not split; distinct brackets nest, equal ones toggle as quotes do |
-| `PBJSON` | — | pop a descriptor, pop a protobuf message, push the message as JSON built in scratch: fields named and typed by the descriptor (`pbk` kinds — string, integer, bool, bytes as base64, message, map, timestamp, wrapper, tagged union — with repeated and omit-when-default flags), unknown fields skipped, absent ones left out; null when it does not decode, nests past `PBJ_MAX_FRAMES` or does not fit |
+| `PBJSON` | — | pop a descriptor, pop a protobuf message, push the message as JSON built in scratch, with fields named and typed by the descriptor; null when the message does not decode or the descriptor is malformed |
 | `SET_FIELD` | `n:u32` | pop a value into a record field |
 | `FINISH_MSG` | — | terminate |
 
@@ -132,12 +143,19 @@ Resynchronising is only as good as what the program checks: a codec that
 starts each record with a literal (a magic, a version byte) finds the next
 record after garbage; a bare length prefix reads garbage as a length.
 
-Both VMs are bounded and never-panic: malformed input returns a structured error,
-proven by the deterministic fuzzing in
-[`robustness.rs`](../../tests/harness/tests/aggregation_suites/robustness.rs).
+`PBJSON` reads the descriptor's `pbk` kinds (string, integer, bool, bytes as
+base64, message, map, timestamp, wrapper and tagged union, each with repeated
+and omit-when-default flags), skips unknown fields and leaves absent ones out.
+A document that does not fit the scratch arena, or nests deeper than
+`PBJ_MAX_FRAMES` (16), is `ScratchOverflow`, never null and never a truncated
+document, and the work it does counts against the program's cost bound
+(`CostExceeded`).
+
+Both VMs are bounded and never panic: malformed input returns a structured
+error.
 
 ## Related documentation
 
-- [`../bytecode_policy.md`](../bytecode_policy.md) — what the VM may and may not become
-- [`../architecture/connectors.md`](../architecture/connectors.md) — how effects bind to sibling-owned provider modules
-- [`authoring.md`](authoring.md) — the `.plan` document and the compute artefacts
+- [../bytecode_policy.md](../bytecode_policy.md): what the VM may and may not become
+- [../architecture/connectors.md](../architecture/connectors.md): how effects bind to provider modules
+- [authoring.md](authoring.md): the `.plan` document and the compute artefacts

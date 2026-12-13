@@ -16,7 +16,7 @@
 //   [count:u8] then count × [number:u8][type:u8][len:u16 LE][payload]
 //   type 0 = byte string (payload = raw bytes)
 //   type 1 = i64        (payload = 8 bytes little-endian)
-//   type 3 = message    (payload = the nested message's own frame)
+//   type 2 = message    (payload = the nested message's own frame)
 
 /// Maximum fields a pipeline record frame may carry: the builder's bound, so
 /// any record a stage can construct, the next stage can decode. A frame
@@ -52,7 +52,7 @@ pub const MAX_CONTAINER_BIN: usize = 6144;
 const TY_BYTES: u8 = 0;
 const TY_I64: u8 = 1;
 /// A nested message: its payload is the message's own frame.
-const TY_MSG: u8 = 3;
+const TY_MSG: u8 = 2;
 
 /// One pipeline stage: an artefact's bytecode and its static cost ceiling.
 #[derive(Debug, Clone, Copy)]
@@ -93,10 +93,6 @@ pub const STAGE_KIND_DECISION: u8 = 1;
 /// the per-element logic is ordinary expression bytecode (bytecode_policy.md,
 /// "constrained artefact kinds").
 pub const STAGE_KIND_MAP: u8 = 2;
-/// RESERVED, never reassigned: no stage runs as kind 3. A container that
-/// names it is refused at load like every kind this build does not run
-/// ([`stage_kind_known`]); it is never run as another kind.
-pub const STAGE_KIND_TRAFFIC: u8 = 3;
 
 /// Whether this build runs stages of `kind`. A stage whose kind is not
 /// declared is compute; a declared kind outside these is refused at load
@@ -642,8 +638,8 @@ pub fn run_map_stage(
 /// buffers (ping-ponged between stages) so the executor allocates nothing — on
 /// device they live in module state. Returns the final frame length.
 ///
-/// Stages are also subject to per-stage FAILURE ROUTING, which is deliberately
-/// narrower on device than on the host. Of the spec's four policy knobs:
+/// Stages are also subject to per-stage FAILURE ROUTING, and to nothing else
+/// from the policy knobs a process engine usually offers:
 ///
 /// * **failure routing** — implemented here. A stage that fails evaluation, or
 ///   a map stage over its declared maximum, continues from its `on_failure`
@@ -655,7 +651,9 @@ pub fn run_map_stage(
 ///   transiently.
 /// * **compensation** — NOT implemented, for the same reason: there is no effect
 ///   to undo.
-/// * **timeouts** — not enforceable in a synchronous executor.
+/// * **timeouts** — not enforceable in a synchronous executor. A requester's
+///   wait is bounded by its provider, which answers TIMEOUT (504) for a
+///   backend that does not answer; the requester holds no clock of its own.
 ///
 /// That is not a gap so much as a placement. On device an effect IS a separate
 /// connector `.fmod` wired into the graph, not an action inside this VM — so

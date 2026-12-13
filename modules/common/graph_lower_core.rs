@@ -9,8 +9,12 @@
 //     `pipeline` node whose `ir_stages` param runs them as a bytecode chain
 //     (a `stage_kinds` param names the maps), so pure compute never touches a
 //     channel;
-//   * a DECISION becomes its own node (the VM cannot branch), which also breaks
-//     the surrounding compute run;
+//   * a DECISION becomes its own node, which also breaks the surrounding
+//     compute run. Not for control flow — a decision chooses a value, and the
+//     pipeline runtime can run one as a stage — but because a stage table is
+//     bounded by PROG_BUF and MAX_NODE_STAGES while a decision container is
+//     not, and the decision module reports an audit a stage does not
+//     (docs/bytecode_policy.md, rule 4);
 //   * each EFFECT becomes a genuine connector node — the provider module its
 //     binding names — wired into the transport;
 //   * dataflow is threaded in stage order, `cli_in -> ... -> cli_out` on a host

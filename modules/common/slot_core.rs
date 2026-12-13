@@ -1,4 +1,4 @@
-// Reading and verifying a `graph_slot` OTA slot image, on device.
+// Reading and verifying a node image (an OTA slot image), on device.
 //
 // BUILDING a slot image is fluxor's job and stays there: it compiles the graph's
 // modules and self-supplies the ABI-surface pin, which only the target fluxor
@@ -14,6 +14,8 @@
 // Three things are checked, and they fail for different reasons:
 //
 //   * the header is well-formed and its blob extents lie inside the image;
+//     the header layout is fluxor's (`fluxor_abi::wire::node_image`), whose
+//     constants are used here rather than copied;
 //   * SHA-256 over `modules ++ config` matches what the header records — the
 //     same gate the device applies at activate time, so a failure here is a
 //     failure there;
@@ -26,16 +28,21 @@
 //
 // Requires the fluxor SDK `sha256`.
 
-/// Slot magic — ASCII "FXSL" (`GRAPH_SLOT_MAGIC`).
-pub const SLOT_MAGIC: u32 = 0x4C53_5846;
-/// Slot format version (`GRAPH_SLOT_VERSION`).
-pub const SLOT_VERSION: u8 = 1;
-/// Header size (`GRAPH_SLOT_HEADER_SIZE`).
-pub const SLOT_HEADER_SIZE: usize = 256;
-/// Offset of the ABI-surface digest pin (`GRAPH_SLOT_ABI_SURFACE_OFFSET`).
-pub const ABI_SURFACE_OFFSET: usize = 64;
-/// Total slot capacity (`GRAPH_SLOT_SIZE`, 512 KB).
-pub const SLOT_SIZE: usize = 0x0008_0000;
+/// Node-image magic, ASCII "FXSL".
+pub const SLOT_MAGIC: u32 = fluxor_abi::wire::node_image::MAGIC;
+/// Node-image format version.
+pub const SLOT_VERSION: u8 = fluxor_abi::wire::node_image::VERSION;
+/// Header size: the payload starts at or after it.
+pub const SLOT_HEADER_SIZE: usize = fluxor_abi::wire::node_image::HEADER_SIZE;
+/// Offset of the ABI-surface digest pin.
+pub const ABI_SURFACE_OFFSET: usize = fluxor_abi::wire::node_image::ABI_PIN_AT;
+/// Offset of the payload's SHA-256.
+const DIGEST_AT: usize = fluxor_abi::wire::node_image::DIGEST_AT;
+
+// There is no slot capacity here. Fluxor sizes a board's slot from its flash
+// layout, and a combined or process-host image has no fixed slot at all, so
+// only the writer that knows the board can refuse an image as too large. The
+// reader checks that every extent lies inside the image it was given.
 
 /// Why a slot image was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,8 +55,6 @@ pub enum SlotError {
     BadVersion,
     /// A blob's offset or size falls outside the image.
     BadExtent,
-    /// Larger than the slot it is meant to be written into.
-    TooLarge,
     /// The recorded SHA-256 does not match the payload: the image is corrupt.
     ShaMismatch,
     /// Built against a different fluxor ABI surface than this runtime exposes.
@@ -58,8 +63,8 @@ pub enum SlotError {
 
 /// A decoded slot image: what it contains and what it was built for.
 ///
-/// The blobs are SPANS into the caller's image rather than copies — a slot is up
-/// to 512 KB and a device has nowhere to put a second one.
+/// The blobs are SPANS into the caller's image rather than copies: an image is
+/// as large as a board's slot, and a device has nowhere to put a second one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotImage<'a> {
     /// Monotonic OTA epoch: which generation this image belongs to.
@@ -134,7 +139,9 @@ pub fn slot_decode(bytes: &[u8]) -> Result<SlotImage<'_>, SlotError> {
 /// written over a working slot.
 pub fn slot_sha_ok(bytes: &[u8]) -> Result<bool, SlotError> {
     let img = slot_decode(bytes)?;
-    let recorded = bytes.get(32..64).ok_or(SlotError::TooShort)?;
+    let recorded = bytes
+        .get(DIGEST_AT..DIGEST_AT + 32)
+        .ok_or(SlotError::TooShort)?;
     // sha256 over `modules ++ config`. The SDK hashes one contiguous slice, and
     // the two blobs are adjacent in every image fluxor emits — but that is not
     // guaranteed by the format, so the concatenation is verified rather than
@@ -154,8 +161,8 @@ pub fn slot_sha_ok(bytes: &[u8]) -> Result<bool, SlotError> {
 
 /// Streaming verification, for images too large to hold.
 ///
-/// A slot is 512 KB. It does not fit in a module's state, it does not fit
-/// through argv, and a device that has just received one over the network has it
+/// An image is as large as a board's slot. It does not fit in a module's state,
+/// it does not fit through argv, and a device that has just received one over the network has it
 /// in the object store, not in memory. So the payload is verified in CHUNKS: the
 /// header is read once, then the caller feeds the bytes that follow it in order
 /// and finalizes.
@@ -201,19 +208,21 @@ impl SlotVerifier {
             return Err(SlotError::BadExtent);
         }
         let total = ms.checked_add(cs).ok_or(SlotError::BadExtent)?;
-        if mo.checked_add(total).ok_or(SlotError::BadExtent)? > SLOT_SIZE {
-            return Err(SlotError::TooLarge);
-        }
+        mo.checked_add(total).ok_or(SlotError::BadExtent)?;
 
         let mut recorded = [0u8; 32];
-        recorded.copy_from_slice(header.get(32..64).ok_or(SlotError::TooShort)?);
+        recorded.copy_from_slice(
+            header
+                .get(DIGEST_AT..DIGEST_AT + 32)
+                .ok_or(SlotError::TooShort)?,
+        );
         let mut abi = [0u8; 32];
         abi.copy_from_slice(
             header
                 .get(ABI_SURFACE_OFFSET..ABI_SURFACE_OFFSET + 32)
                 .ok_or(SlotError::TooShort)?,
         );
-        // Checked here, not at finalize: hashing half a megabyte to then reject
+        // Checked here, not at finalize: hashing the whole payload to then reject
         // the image for a reason known up front is wasted work on a device.
         if *abi_surface != [0u8; 32] && abi != *abi_surface {
             return Err(SlotError::AbiMismatch);
@@ -297,9 +306,6 @@ pub fn slot_verify<'a>(
     abi_surface: &[u8; 32],
 ) -> Result<SlotImage<'a>, SlotError> {
     let img = slot_decode(bytes)?;
-    if bytes.len() > SLOT_SIZE {
-        return Err(SlotError::TooLarge);
-    }
     if !slot_sha_ok(bytes)? {
         return Err(SlotError::ShaMismatch);
     }

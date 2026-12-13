@@ -189,7 +189,6 @@ pub fn append_slot_reason(out: &mut [u8], at: usize, e: SlotError) -> usize {
         SlotError::BadMagic => append(out, at, b"not a slot image"),
         SlotError::BadVersion => append(out, at, b"unknown slot format version"),
         SlotError::BadExtent => append(out, at, b"a blob extent falls outside the image"),
-        SlotError::TooLarge => append(out, at, b"larger than the slot"),
         SlotError::ShaMismatch => append(out, at, b"payload does not match its recorded sha256"),
         SlotError::AbiMismatch => append(out, at, b"built for a different fluxor ABI surface"),
     }
@@ -211,6 +210,9 @@ pub fn append_release_reason(out: &mut [u8], at: usize, e: ReleaseError) -> usiz
         ReleaseError::UnknownDefaultTag => append(out, at, b"the default tag names no version"),
         ReleaseError::BadDigestLen => append(out, at, b"a digest is the wrong width"),
         ReleaseError::TooLarge => append(out, at, b"the output does not fit"),
+        ReleaseError::TagRebound => {
+            append(out, at, b"a tag is already bound to a different digest")
+        }
     }
 }
 
@@ -1182,7 +1184,6 @@ pub fn author_document(
         }
         let mut rules = [RuleSpec {
             name: b"",
-            priority: 0,
             when_source: b"",
             when_code: b"",
             when_cost: 0,
@@ -1190,9 +1191,8 @@ pub fn author_document(
             outcome_code: b"",
             outcome_cost: 0,
         }; MAX_RULE];
-        // Rules are named `rule_<i>` and priced `count - i` — earlier rules bind
-        // tighter, which the `first` hit policy honours by order anyway. Both are
-        // sealed into the artefact, so both are part of its identity.
+        // Rules are named `rule_<i>` in declaration order, which is also their
+        // precedence: the first whose `when` holds wins.
         let mut rname = [[0u8; 16]; MAX_RULE];
         let mut rnlen = [0usize; MAX_RULE];
         for k in 0..d.n_rules as usize {
@@ -1200,12 +1200,10 @@ pub fn author_document(
             q = append_u32(&mut rname[k], q, k as u32);
             rnlen[k] = q;
         }
-        let count = d.n_rules as i32;
         for k in 0..d.n_rules as usize {
             let r = arena.rules[d.first_rule as usize + k];
             rules[k] = RuleSpec {
                 name: &rname[k][..rnlen[k]],
-                priority: count - k as i32,
                 when_source: r.when.of(src),
                 when_code: &wcode[k][..wlen[k]],
                 when_cost: wcost[k],
@@ -1355,7 +1353,6 @@ pub fn author_document(
                 input_port: pl.port_name.of(src),
                 input_type: pl.input_type.of(src),
                 output_type: pl.output_type.of(src),
-                commit_after: pl.commit_after.of(src),
                 return_stage: pl.return_stage.of(src),
             },
             &stages[..pl.n_stages as usize],

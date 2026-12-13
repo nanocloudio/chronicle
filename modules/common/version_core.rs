@@ -2,18 +2,19 @@
 // `include!`d by the pipeline module and the test harness — one source of
 // truth. Lets one pipeline instance hold several versions of its program at once
 // (blue/green, canary) and pick one PER RECORD, so a fleet can run mixed versions
-// without separate deployments: a request pins a version by tag (the
-// `X-Pipeline-Version` header, threaded into a reserved record field), or gets the
-// default. An unknown/unloaded version fails CLOSED (never silently runs the wrong
-// one). The table is mutable at runtime (hot reload) via `version_apply`.
+// without separate deployments: a record pins a version by tag in reserved
+// field 255 (an HTTP ingress would fill it from an `X-Pipeline-Version`
+// header), or gets the default. An unknown/unloaded version fails CLOSED (never
+// silently runs the wrong one). The table is mutable at runtime (hot reload) via `version_apply`.
 //
 // Each entry also carries a content DIGEST (a sha256 prefix of the program,
-// computed by the host control plane). The device resolves by TAG and does not
-// verify the digest on the fast path: the digest is the version's content
-// identity for the CONTROL PLANE (the release manifest and its fleet
-// propagation), where "same tag -> same digest -> same bytecode on every
-// instance" is what makes a mixed-version fleet consistent. See
-// `release_core`.
+// computed by the control plane). The device resolves by TAG on the fast path;
+// what makes a tag mean one program everywhere is that a tag is IMMUTABLE once
+// bound: an add naming a held tag with a different digest is refused
+// (`TagRebound`), the same tag and digest again is a no-op, and changed code
+// ships under a new tag. `release_core` refuses the same rebinding before it
+// is ever sent, so "same tag -> same digest -> same bytecode on every
+// instance" holds by enforcement, not convention.
 
 /// Maximum versions held at once (bounded state).
 pub const MAX_VERSIONS: usize = 8;
@@ -223,9 +224,9 @@ pub fn version_selector_from_frame(frame: &[u8]) -> &[u8] {
 /// the module's `ctrl_input` port). Non-disruptive: in-flight records keep the
 /// version they already resolved; only the table changes.
 pub mod vctl {
-    pub const ADD_VERSION: u8 = 0x01; // [digest:8][tag_len:u8][tag][prog_len:u16 LE][prog] — append (or replace same-tag)
+    pub const ADD_VERSION: u8 = 0x01; // [digest:8][tag_len:u8][tag][prog_len:u16 LE][prog] — append; a held tag must carry its own digest
     pub const SET_DEFAULT: u8 = 0x02; // [tag_len:u8][tag] — repoint the default to this tag (blue-green flip)
-    pub const REMOVE_VERSION: u8 = 0x03; // [tag_len:u8][tag] — drop a version (reclaim a slot)
+    pub const REMOVE_VERSION: u8 = 0x03; // [tag_len:u8][tag] — drop a drained version (reclaim a slot); never the default
                                          // Same as ADD_VERSION, but the program is an IR-stages container the target
                                          // LOWERS at apply-time (`version_apply_ir`), so a running instance re-derives
                                          // the bytecode itself instead of trusting a pre-lowered program — the same
@@ -240,6 +241,61 @@ pub enum VersionCtlError {
     TableFull,
     UnknownTag,
     Overflow,
+    /// An add named a tag this table already holds under a different digest.
+    /// A tag is bound once: changed code ships under a new tag, so a pinned
+    /// tag never means two programs on two instances.
+    TagRebound,
+    /// A remove named the default version. Flip the default first; removing
+    /// it would leave unselected traffic on whichever entry came first.
+    RemovesDefault,
+}
+
+/// What an add finds when it looks for its tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagAdmit {
+    /// The tag is new: append the entry.
+    New,
+    /// The tag is held with this digest already: the add is a no-op, and the
+    /// table — its default included — is left exactly as it was.
+    Held,
+}
+
+/// The one rule every add path applies (`ADD_VERSION`, `ADD_VERSION_IR` and
+/// the kinded reload): a held tag must arrive with the digest it holds.
+fn admit_tag(bin: &[u8], tag: &[u8], digest: &[u8]) -> Result<TagAdmit, VersionCtlError> {
+    let Some(table) = parse_version_table(bin) else {
+        return Err(VersionCtlError::BadMessage);
+    };
+    let mut i = 0;
+    while i < table.n {
+        if table.entries[i].tag == tag {
+            return if table.entries[i].digest == digest {
+                Ok(TagAdmit::Held)
+            } else {
+                Err(VersionCtlError::TagRebound)
+            };
+        }
+        i += 1;
+    }
+    Ok(TagAdmit::New)
+}
+
+/// [`admit_tag`] for the add paths: `Ok(None)` to go on and append, or
+/// `Ok(Some(used))` when the tag is already held and nothing changes.
+fn admit_add(
+    bin: &[u8],
+    used: usize,
+    tag: &[u8],
+    digest: &[u8],
+) -> Result<Option<usize>, VersionCtlError> {
+    match admit_tag(
+        bin.get(..used).ok_or(VersionCtlError::BadMessage)?,
+        tag,
+        digest,
+    )? {
+        TagAdmit::Held => Ok(Some(used)),
+        TagAdmit::New => Ok(None),
+    }
 }
 
 /// Find the entry index whose tag matches `tag`, scanning `bin` in place.
@@ -286,12 +342,9 @@ pub fn version_apply(
                 .get(ps + 2..ps + 2 + prog_len)
                 .ok_or(VersionCtlError::BadMessage)?;
 
-            // Replace an existing same-tag entry by dropping it first (so a
-            // redeploy of a tag swaps its program rather than duplicating).
-            let used = match find_tag(&bin[..used], tag) {
-                Some(_) => remove_tag(bin, used, tag)?,
-                None => used,
-            };
+            if let Some(same) = admit_add(bin, used, tag, digest)? {
+                return Ok(same);
+            }
 
             if bin[0] as usize >= MAX_VERSIONS {
                 return Err(VersionCtlError::TableFull);
@@ -312,6 +365,10 @@ pub fn version_apply(
         vctl::REMOVE_VERSION => {
             let tag_len = *msg.get(1).ok_or(VersionCtlError::BadMessage)? as usize;
             let tag = msg.get(2..2 + tag_len).ok_or(VersionCtlError::BadMessage)?;
+            let idx = find_tag(&bin[..used], tag).ok_or(VersionCtlError::UnknownTag)?;
+            if idx == bin[1] as usize {
+                return Err(VersionCtlError::RemovesDefault);
+            }
             remove_tag(bin, used, tag)
         }
         _ => Err(VersionCtlError::BadMessage),
@@ -354,11 +411,9 @@ pub fn version_apply_ir(
         .get(ps + 2..ps + 2 + ir_len)
         .ok_or(VersionCtlError::BadMessage)?;
 
-    // Replace an existing same-tag entry first (redeploy swaps, not duplicates).
-    let used = match find_tag(&bin[..used], tag) {
-        Some(_) => remove_tag(bin, used, tag)?,
-        None => used,
-    };
+    if let Some(same) = admit_add(bin, used, tag, digest)? {
+        return Ok(same);
+    }
     if bin[0] as usize >= MAX_VERSIONS {
         return Err(VersionCtlError::TableFull);
     }
@@ -426,8 +481,9 @@ fn remove_tag(bin: &mut [u8], used: usize, tag: &[u8]) -> Result<usize, VersionC
         k += 1;
     }
     bin[0] = (nvers - 1) as u8;
-    // Fix the default pointer: unchanged if before, shift down if after, and
-    // clamp to 0 if it pointed at the removed entry.
+    // Fix the default pointer: unchanged if before, shift down if after. The
+    // default itself is never removed (`RemovesDefault`); the clamp below only
+    // keeps the table parseable should a caller ever get here with it.
     let def = bin[1] as usize;
     bin[1] = if def == idx {
         0
@@ -461,9 +517,9 @@ pub struct VersionSpec<'a> {
 /// cannot decide what they are, which leaves the release model dependent on a
 /// build host.
 ///
-/// `default_tag` selects which version unselected traffic gets; an unknown tag
-/// falls back to index 0, matching the host rather than failing a deployment
-/// over a typo in a default.
+/// `default_tag` selects which version unselected traffic gets; a tag naming
+/// no version is refused (`None`), as `ManifestRef::validate` refuses it,
+/// rather than quietly serving whichever version is listed first.
 pub fn build_versions_param(
     versions: &[VersionSpec],
     default_tag: &[u8],
@@ -472,13 +528,14 @@ pub fn build_versions_param(
     if versions.is_empty() || versions.len() > u8::MAX as usize {
         return None;
     }
-    let mut default_idx = 0usize;
+    let mut default_idx = None;
     for (i, v) in versions.iter().enumerate() {
         if v.tag == default_tag {
-            default_idx = i;
+            default_idx = Some(i);
             break;
         }
     }
+    let default_idx = default_idx?;
     if out.len() < 2 {
         return None;
     }

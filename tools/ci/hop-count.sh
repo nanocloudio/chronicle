@@ -25,7 +25,7 @@ set -u
 here="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$here"
 mode="${1:---check}"
-DOC="docs/architecture/hop_register.md"
+DOC="tools/ci/hop_register.md"
 
 gen() {
   echo "# Channel-hop register"

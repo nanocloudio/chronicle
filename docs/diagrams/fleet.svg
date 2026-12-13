@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="400" viewBox="0 0 920 400" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+  <title id="t">A release reaching a fleet</title>
+  <desc id="d">A controller validates a release manifest against its predecessor and commits it once to a replicated key/value store at a monotonically increasing revision. Every instance fetches the snapshot. Its reconciler diffs the snapshot against the version table it has applied and emits control messages: the versions it lacks, then the default flip, ordered by an activation barrier at the revision. The control messages reach the pipeline module's control port. A tag is bound to one digest, so every instance runs the same bytecode for the same tag.</desc>
+
+  <style>
+    .band  { fill: #7d8590; font-size: 11px; letter-spacing: 2.2px; text-anchor: middle; }
+    .lab   { fill: #7d8590; font-size: 11px; letter-spacing: 2.2px; text-anchor: start; }
+    .name  { fill: #77808b; font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .sub   { fill: #7d8590; font-size: 11.5px; text-anchor: middle; }
+    .note  { fill: #7d8590; font-size: 12px; text-anchor: middle; }
+    .tag   { fill: #7d8590; font-size: 11px; text-anchor: middle; }
+    .tagl  { fill: #7d8590; font-size: 11px; text-anchor: start; }
+    .box   { fill: #8b949e; fill-opacity: .10; stroke: #8b949e; stroke-opacity: .5; }
+    .plat  { fill: none; stroke: #8b949e; stroke-opacity: .55; stroke-dasharray: 4 3; }
+    .wire  { stroke: #8b949e; stroke-opacity: .65; fill: none; stroke-width: 1.4; }
+    .live  { stroke: #5b8def; stroke-opacity: .75; fill: none; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { stroke: #8b949e; stroke-opacity: .65; fill: none; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { stroke: #8b949e; stroke-opacity: .28; }
+    .core  { fill: #5b8def; fill-opacity: .12; stroke: #5b8def; stroke-opacity: .55; }
+    .corename { fill: #4a7fc1; font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .mono  { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .head  { fill: #77808b; font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .cell  { fill: #7d8590; font-size: 12.5px; text-anchor: middle; }
+    .key   { fill: #7d8590; font-size: 12px; text-anchor: start; }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 1 L9 5 L0 9 z" fill="#8b949e" fill-opacity=".8"/></marker>
+    <marker id="as" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L9 5 L0 9 z" fill="#8b949e" fill-opacity=".8"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 1 L9 5 L0 9 z" fill="#5b8def" fill-opacity=".85"/></marker>
+  </defs>
+
+  <rect class="box" x="18" y="150" width="150" height="86" rx="6"/>
+  <text class="name" x="93" y="181">CONTROLLER</text>
+  <text class="sub" x="93" y="199">validates against</text>
+  <text class="sub" x="93" y="215">the last release</text>
+  <rect class="core" x="262" y="150" width="180" height="86" rx="6"/>
+  <text class="corename" x="352" y="181">REPLICATED STORE</text>
+  <text class="sub" x="352" y="199">the release,</text>
+  <text class="sub" x="352" y="215">at a revision</text>
+  <path class="wire" d="M168 193 L262 193" marker-end="url(#a)"/>
+  <text class="tag" x="215" y="185">commit</text>
+  <text class="band" x="230" y="38">THE DEPLOYING PLATFORM</text>
+  <line class="rule" x1="18" y1="50" x2="442" y2="50"/>
+  <text class="band" x="716" y="38">EVERY INSTANCE</text>
+  <line class="rule" x1="530" y1="50" x2="902" y2="50"/>
+  <rect class="box" x="530" y="70" width="150" height="72" rx="6"/>
+  <text class="name" x="605" y="102">RECONCILER</text>
+  <text class="sub" x="605" y="120">diff, then converge</text>
+  <rect class="box" x="752" y="70" width="150" height="72" rx="6"/>
+  <text class="name" x="827" y="94">PIPELINE</text>
+  <text class="sub" x="827" y="112">control port</text>
+  <text class="sub" x="827" y="128">version table</text>
+  <path class="wire" d="M680 106 L752 106" marker-end="url(#a)"/>
+  <path class="wire" d="M442 173 L530 106" marker-end="url(#a)"/>
+  <rect class="box" x="530" y="168" width="150" height="72" rx="6"/>
+  <text class="name" x="605" y="200">RECONCILER</text>
+  <text class="sub" x="605" y="218">diff, then converge</text>
+  <rect class="box" x="752" y="168" width="150" height="72" rx="6"/>
+  <text class="name" x="827" y="192">PIPELINE</text>
+  <text class="sub" x="827" y="210">control port</text>
+  <text class="sub" x="827" y="226">version table</text>
+  <path class="wire" d="M680 204 L752 204" marker-end="url(#a)"/>
+  <path class="wire" d="M442 193 L530 204" marker-end="url(#a)"/>
+  <rect class="box" x="530" y="266" width="150" height="72" rx="6"/>
+  <text class="name" x="605" y="298">RECONCILER</text>
+  <text class="sub" x="605" y="316">diff, then converge</text>
+  <rect class="box" x="752" y="266" width="150" height="72" rx="6"/>
+  <text class="name" x="827" y="290">PIPELINE</text>
+  <text class="sub" x="827" y="308">control port</text>
+  <text class="sub" x="827" y="324">version table</text>
+  <path class="wire" d="M680 302 L752 302" marker-end="url(#a)"/>
+  <path class="wire" d="M442 213 L530 302" marker-end="url(#a)"/>
+  <text class="tag" x="486" y="108">fetch</text>
+  <text class="tag" x="716" y="98">add, then flip</text>
+  <text class="note" x="460" y="370">A pinned tag resolves to one digest everywhere. An instance that has not caught up answers 503 for it.</text>
+</svg>

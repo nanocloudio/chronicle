@@ -91,7 +91,7 @@ fi
 # from `chronicle author <plan_hex>` and review the difference before pinning.
 PINNED_IS_LARGE=e3d22a05ad69b7499282c461cabac4b090b342da76910361d998dedec53a0bea
 PINNED_NORMALIZE=0d3d0186abf2c3e0e3627a836f0b56d14a6879fdc1e26179620ba5e0068aa020
-PINNED_ROUTE=b27737f28f24177c561f05d62714465db8644bce50521006e72dbb4442a9112d
+PINNED_ROUTE=0e2fdd68e4089fd50fc71e55c3b291d4d10e367cdadd43b3ec250681e9c726fb
 
 dev_all=$(cli author "$DOC" 2>/dev/null)
 dev_is_large=$(echo "$dev_all" | awk '$1=="is_large"{print $2}')
@@ -114,7 +114,7 @@ fi
   || no author "decision: dev=$dev_route want=$PINNED_ROUTE"
 
 dev_process=$(echo "$dev_all" | awk '$1=="process"{print $2}')
-PINNED_PROCESS_D=49b9d6c69a1c6ae6ee4fa3a7b3877c90692bf64fef1bed989ab5199f487aa08b
+PINNED_PROCESS_D=46dd62f40bbced6cdafd120c2ade821005d2f0bf8ae91c4f1704f35f2ba2af45
 [ "$dev_process" = "$PINNED_PROCESS_D" ] \
   && ok "the pipeline digest matches its pinned digest" \
   || no author "pipeline: dev=$dev_process want=$PINNED_PROCESS_D"
@@ -123,7 +123,7 @@ PINNED_PROCESS_D=49b9d6c69a1c6ae6ee4fa3a7b3877c90692bf64fef1bed989ab5199f487aa08
 # resource bindings the deployment must satisfy, and the entry points. Pinning
 # it means one document always seals to one plan, so a registry reference to
 # that plan stays valid.
-PINNED_PLAN=0cbf93128cbba6727388112f30017ea09b5b7c33ba515374d6b19f4e6733bb06
+PINNED_PLAN=f6be1b659382544f9270d6689d087c259877085a61caf3326cfdcbaf2d1bc517
 dev_plan=$(echo "$dev_all" | awk '$1=="PLAN"{print $2}')
 [ "$dev_plan" = "$PINNED_PLAN" ] \
   && ok "the sealed PLAN digest matches its pinned digest" \

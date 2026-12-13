@@ -19,12 +19,8 @@ message Pipeline {
 
   repeated Stage stages = 5;
 
-  // Commit point (spec: `commit after <stage>`): stages up to and including the
-  // named stage are committed atomically before the pipeline returns.
-  string commit_after = 6;
-
   // Which stage output is returned.
-  string return_stage = 7;
+  string return_stage = 6;
 }
 
 message Port {
@@ -45,13 +41,15 @@ message Stage {
   // Inputs to this stage, by name, referencing earlier stage outputs or ports.
   repeated Binding arguments = 4;
 
-  StagePolicy policy = 5;    // retries/timeouts/backpressure/compensation
-  string on_failure = 6;     // stage name to route to on failure (failure routing)
+  // The stage to continue from when this one fails (failure routing). The
+  // pipeline runtime honours it — the stage table's route byte — but `.plan`
+  // authoring does not yet produce it, so a sealed Pipeline never carries it.
+  string on_failure = 5;
 
   // A MAP stage: the Call's Expression (params: element, record; bool result)
   // is applied to every element of a repeated field. The iteration is
   // declarative and bounded here, never in the expression.
-  MapSpec map = 7;
+  MapSpec map = 6;
 }
 
 // The bounded iteration of a map stage (bytecode_policy.md, "constrained
@@ -59,11 +57,9 @@ message Stage {
 message MapSpec {
   string over = 1;           // the repeated field whose elements are mapped
   uint64 max = 2;            // declared element cap; more refuses the stage
-  reserved 3, 4, 5;
-  reserved "lookup", "element_key", "lookup_key";
-  string count_true = 6;     // where the verdict counts land (int fields)
-  string count_false = 7;
-  string count_unknown = 8;
+  string count_true = 3;     // where the verdict counts land (int fields)
+  string count_false = 4;
+  string count_unknown = 5;
 }
 
 message Call {
@@ -82,18 +78,3 @@ message Binding {
   string value_ref = 2;      // "order", "normalized", "route", ...
 }
 
-message StagePolicy {
-  uint32 max_retries = 1;
-  uint64 timeout_ms = 2;
-  uint32 max_concurrency = 3;    // fan-out concurrency
-  bool cancellable = 4;
-  ArtefactRef compensation = 5;  // @pipeline/@transformation to run on rollback
-  RetryBackoff backoff = 6;
-}
-
-message RetryBackoff {
-  uint64 initial_ms = 1;
-  double multiplier = 2;
-  uint64 max_ms = 3;
-  // Time source is monotonic-only; wall-clock backoff is forbidden (determinism).
-}
