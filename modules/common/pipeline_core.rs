@@ -49,6 +49,87 @@ pub const MAX_CONTAINER_BIN_FULL: usize = 16384;
 /// The same bound on a 64 KiB-arena target (RP2040 class).
 pub const MAX_CONTAINER_BIN: usize = 6144;
 
+// ── Target classes ──────────────────────────────────────────────────────────
+//
+// A module sizes its buffers by the class of the target it is compiled for
+// (`abi::config::TARGET_CLASS`). The toolchain builds a graph for any target
+// from one host, so it needs the same numbers BY TARGET: what each class
+// holds is defined once here, and both the modules (by their own class) and
+// `chronicle graph` (by the target it lowers for) read it.
+
+/// The coarse memory classes, numbered as fluxor's `abi::config::target_class`
+/// numbers them; each mounting module asserts the two agree.
+pub const CLASS_TINY: u8 = 0;
+pub const CLASS_SMALL: u8 = 1;
+pub const CLASS_HOST: u8 = 2;
+
+/// The class of the fluxor target named `target`: RP2040 is tiny, RP2350
+/// small, and every other target (bcm2712, linux, wasm) a host.
+pub fn target_class_of(target: &[u8]) -> u8 {
+    match target {
+        b"rp2040" => CLASS_TINY,
+        b"rp2350" => CLASS_SMALL,
+        _ => CLASS_HOST,
+    }
+}
+
+/// `tiny`, `small` or `host`, by `class`.
+pub const fn by_class(class: u8, tiny: usize, small: usize, host: usize) -> usize {
+    if class == CLASS_TINY {
+        tiny
+    } else if class == CLASS_SMALL {
+        small
+    } else {
+        host
+    }
+}
+
+/// Aggregation lanes (keys held at once) an instance holds.
+pub const fn agg_lanes_for(class: u8) -> usize {
+    by_class(class, 4, 16, 16)
+}
+/// Window panes one lane holds.
+pub const fn agg_panes_for(class: u8) -> usize {
+    by_class(class, 4, 8, 8)
+}
+/// Operators one aggregation holds.
+pub const fn agg_ops_for(class: u8) -> usize {
+    by_class(class, 4, 8, 8)
+}
+/// Values one collection operator's cell holds.
+pub const fn agg_coll_for(class: u8) -> usize {
+    by_class(class, 4, 16, 16)
+}
+/// The aggregation definition an instance loads, as its `ir` param and as the
+/// bytecode it lowers to.
+pub const fn agg_cont_buf_for(class: u8) -> usize {
+    by_class(class, 1024, 2048, 4096)
+}
+/// The container a decision instance loads.
+pub const fn decision_cont_buf_for(class: u8) -> usize {
+    by_class(
+        class,
+        MAX_CONTAINER_BIN,
+        MAX_CONTAINER_BIN_FULL,
+        MAX_CONTAINER_BIN_FULL,
+    )
+}
+/// A pipeline instance's `ir` param, on every class.
+pub const PIPE_PROG_BUF: usize = 2048;
+
+/// Window panes one key of an aggregation needs at once: the windows still
+/// open under the lateness allowance, `(size + lateness) / step`, and the
+/// closed ones kept for corrections, `horizon / step`, rounded up together.
+/// Every window a lane holds starts within that span, so a lane with this
+/// many panes never runs out. `step` is the window size for a tumbling window.
+pub fn agg_panes_needed(size: i64, step: i64, lateness: i64, horizon: i64) -> i64 {
+    let span = size.saturating_add(lateness).saturating_add(horizon);
+    match (span.checked_div(step), span.checked_rem(step)) {
+        (Some(q), Some(r)) => q.saturating_add((r != 0) as i64),
+        _ => i64::MAX,
+    }
+}
+
 const TY_BYTES: u8 = 0;
 const TY_I64: u8 = 1;
 /// A nested message: its payload is the message's own frame.
@@ -93,12 +174,21 @@ pub const STAGE_KIND_DECISION: u8 = 1;
 /// the per-element logic is ordinary expression bytecode (bytecode_policy.md,
 /// "constrained artefact kinds").
 pub const STAGE_KIND_MAP: u8 = 2;
+/// The stage's `code` is a GUARD: a bool program over the record. True passes
+/// the record on unchanged; false or unknown fails the stage
+/// ([`PipeError::GuardFailed`]), which takes its failure route. A
+/// transformation's `requires` and `ensures` lower to guards either side of
+/// its compute stage.
+pub const STAGE_KIND_GUARD: u8 = 3;
 
 /// Whether this build runs stages of `kind`. A stage whose kind is not
 /// declared is compute; a declared kind outside these is refused at load
 /// (`lower_stages_kinded`, the pipeline module's scan), never run as compute.
 pub fn stage_kind_known(kind: u8) -> bool {
-    kind == STAGE_KIND_COMPUTE || kind == STAGE_KIND_DECISION || kind == STAGE_KIND_MAP
+    kind == STAGE_KIND_COMPUTE
+        || kind == STAGE_KIND_DECISION
+        || kind == STAGE_KIND_MAP
+        || kind == STAGE_KIND_GUARD
 }
 
 /// Stages one pipeline instance runs: the stage table it builds per record holds
@@ -152,6 +242,9 @@ impl StageEval for ComputeOnly {
         if stage.kind == STAGE_KIND_MAP {
             return run_map_stage(stage.code, src, dst, spent);
         }
+        if stage.kind == STAGE_KIND_GUARD {
+            return run_guard_stage(stage, src, dst, spent);
+        }
         run_stage_metered(stage, src, dst, spent)
     }
 }
@@ -179,6 +272,9 @@ pub enum PipeError {
     /// A frame claims more fields than this target's field table holds
     /// (`MAX_PIPE_FIELDS`). Well formed, but not representable here.
     TooManyFields,
+    /// A guard stage's condition was false or unknown. Routable: the
+    /// condition is the author's, so a failure route can answer it.
+    GuardFailed,
 }
 
 impl PipeError {
@@ -526,6 +622,45 @@ pub fn run_stage_metered(
     }
 }
 
+/// Run one GUARD stage: evaluate its bool program over the record `src` and,
+/// when it holds, pass `src` on unchanged. False and unknown fail the stage
+/// with [`PipeError::GuardFailed`]; a value that is not a bool is a type
+/// error. Never inlined, for the reason [`run_stage_metered`] gives.
+#[inline(never)]
+pub fn run_guard_stage(
+    stage: &Stage,
+    src: &[u8],
+    dst: &mut [u8],
+    spent: &mut u64,
+) -> Result<usize, PipeError> {
+    let mut fields = [Field {
+        number: 0,
+        value: Value::Null,
+    }; MAX_PIPE_FIELDS];
+    let nf = decode_frame(src, &mut fields)?;
+    let params = [Message {
+        fields: &fields[..nf],
+    }];
+    let mut sbuf = [0u8; STAGE_SCRATCH_CAP];
+    let mut scratch = Scratch::new(&mut sbuf);
+    let mut w = 0u64;
+    let v = eval_scratch_metered(stage.code, &params, &mut scratch, stage.max_cost, &mut w);
+    *spent += w;
+    match v.map_err(PipeError::StageEval)? {
+        Value::Bool(true) => {}
+        Value::Bool(false) | Value::Null => return Err(PipeError::GuardFailed),
+        _ => return Err(PipeError::StageEval(EvalError::TypeError)),
+    }
+    if src.len() > dst.len() {
+        return Err(PipeError::Encode);
+    }
+    // Element by element, for the reason `run_stages_with` gives.
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = *s;
+    }
+    Ok(src.len())
+}
+
 /// Check a map container's shape at load: header, one program the VM
 /// accepts, nothing after it.
 pub fn scan_map_container(c: &[u8]) -> Result<(), PipeError> {
@@ -750,14 +885,17 @@ pub fn run_stages_with<E: StageEval>(
             }
             Err(e) => {
                 // Only a failure the author could anticipate is routable: an
-                // evaluation failure, or a map stage exceeding the maximum it
-                // declared. A structural fault (a truncated frame, an
+                // evaluation failure, a map stage exceeding the maximum it
+                // declared, or a guard that did not hold. A structural fault (a truncated frame, an
                 // undersized buffer, a record too wide for this target) is a
                 // defect in the deployment, and the stage routed to would read
                 // the same bytes, so it propagates whatever the policy says.
                 let routable = matches!(
                     e,
-                    PipeError::StageEval(_) | PipeError::NotConstructed | PipeError::TooMany
+                    PipeError::StageEval(_)
+                        | PipeError::NotConstructed
+                        | PipeError::TooMany
+                        | PipeError::GuardFailed
                 );
                 match stage.on_failure {
                     Some(target) if routable && (target as usize) < stages.len() => {

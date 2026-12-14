@@ -41,34 +41,32 @@ message Window {
   oneof kind {
     SlidingWindow sliding = 1;
     TumblingWindow tumbling = 2;
-    SessionWindow session = 3;
   }
-  // When panes fire.
-  Trigger trigger = 10;
-  // Allowed lateness before a pane is finalised.
-  uint64 allowed_lateness_ms = 11;
+  // Early firing. Unset, a pane emits once: when the watermark closes it.
+  Trigger trigger = 3;
 }
 
 message SlidingWindow { uint64 size_ms = 1; uint64 step_ms = 2; }
 message TumblingWindow { uint64 size_ms = 1; }
-message SessionWindow  { uint64 gap_ms = 1; }
 
-// When a pane emits.
+// Early firing, on top of the final emission every pane makes when the
+// watermark closes it. Counts are of events, never of wall-clock time, so the
+// emissions a stream produces are a function of the stream.
 message Trigger {
   oneof kind {
-    bool on_watermark = 1;        // fire when watermark passes window end
-    uint64 every_count = 2;       // fire every N events (early firing)
-    uint64 every_processing_ms = 3; // periodic early firing
+    bool continuous = 1;      // a pane's running partial after every event folded into it
+    uint64 every_count = 2;   // a pane's running partial every N events folded into it
+    uint64 every_events = 3;  // every live pane's partial every N events the aggregation takes in
   }
-  bool fire_on_close = 10;        // always fire a final pane at close
-  bool emit_retractions = 11;     // emit corrections for late data (retractable ops only)
 }
 
 message Watermark {
-  uint64 lateness_allowance_ms = 1; // the plan's `lateness`; 0 when omitted
-  uint64 guard_ms = 2;              // the plan's `guard`, a monotone floor; 0 when omitted
-  // Per-metric override of lateness allowance, keyed by operator name.
-  map<string, uint64> overrides = 3;
+  // The plan's `lateness`: how far the watermark trails the latest event time
+  // seen. 0 when omitted.
+  uint64 lateness_allowance_ms = 1;
+  // The plan's `horizon`: how far behind the watermark a late event may still
+  // correct a closed pane. Older events are dropped and counted. 0 when omitted.
+  uint64 correction_horizon_ms = 2;
 }
 
 // An aggregation operator over a keyed lane. Each is a monoid with declared
@@ -78,15 +76,13 @@ message Operator {
   OperatorKind kind = 2;
   // Value selector: checked CEL over the input yielding the measured value.
   CompiledExpression selector = 3;
-  // Optional filter predicate: only fold events where this is true.
+  // Filter: checked CEL over the input. The operator folds only events for
+  // which it is true; false or unknown (an absent value read) skips the event.
   CompiledExpression predicate = 4;
-  // Correction horizon: late events older than watermark - this are dropped
-  // (non-retractable) or applied (retractable).
-  uint64 correction_horizon_ms = 5;
   // Operator parameter, captured in canonical identity: TOPK -> k;
   // QUANTILE -> permille (0..=1000, e.g. 500 = median, 990 = p99). Zero for
   // parameterless operators (SUM/COUNT/AVG/MIN/MAX/DISTINCT).
-  uint64 parameter = 6;
+  uint64 parameter = 5;
 }
 
 enum OperatorKind {

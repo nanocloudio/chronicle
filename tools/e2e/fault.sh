@@ -41,9 +41,9 @@ check_fault expression examples/expression/linux.yaml \
 check_fault pipeline   examples/pipeline/linux.yaml \
   's|ir: {hex: "[0-9a-f]*"}|ir: {hex: "ff"}|' "[pipeline] FAULT"
 # A sound container whose second stage names a kind this build does not run —
-# kind 3, reserved — fails the load; it is never run as compute.
+# kind 4, past guard (3) — fails the load; it is never run as compute.
 check_fault pipeline-kind examples/pipeline/linux.yaml \
-  's|^\(      ir: {hex: "[0-9a-f]*"}\)$|\1\n      stage_kinds: {hex: "0003"}|' \
+  's|^\(      ir: {hex: "[0-9a-f]*"}\)$|\1\n      stage_kinds: {hex: "0004"}|' \
   "[pipeline] FAULT: stage IR container failed to lower"
 
 finish

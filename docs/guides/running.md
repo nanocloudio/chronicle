@@ -57,9 +57,9 @@ fluxor run chronicle -- author "$PLAN" 2>/dev/null
 ```
 
 ```text
-charge 055437eb5979dc6f3df9f76fcf5e3753c24300e0bc704618cb11353ed4577592
+charge f4fef83f38b27594113079d0e72ccf3d24fb46eb68088ae961232e0862f19e39
 process 8a0e4b6c6a7c2eaf3231b87b784dd48165351e47e4eac8c933fd8f981af4d727
-PLAN 5a4cf2fe01aa50729cdffd6804a0f9bcb1f10f22f74d2317d1379cc60dab5f78
+PLAN 08a3844010143bfcaf775684e6a9f58aba21c715b0b2d787b847221fc6047e47
 ```
 
 The digests are a function of the document alone: the same source seals to the

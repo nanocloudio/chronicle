@@ -61,25 +61,31 @@ open when its provider's link drops), so make effects idempotent or keyed.
 document      := 'plan' QNAME '{' decl* '}'
 decl          := message | enumconst | expression | transformation
                | decision | aggregation | map | resource | pipeline | entry
-               | provenance
+               | import | provenance
 message       := 'message' QNAME '{' field* '}'
 field         := IDENT ':' type '=' INT ';'
 enumconst     := 'enum' IDENT '=' INT ';'
 expression    := 'expression' IDENT '(' IDENT ':' type ')' '->' type '{' EXPR '}'
-transformation:= 'transformation' IDENT '(' IDENT ':' type ')' '->' type '{' EXPR '}'
+transformation:= 'transformation' IDENT '(' IDENT ':' type ')' '->' type
+                 ['requires' IDENT (',' IDENT)*] ['ensures' IDENT (',' IDENT)*]
+                 '{' EXPR '}'
 decision      := 'decision' IDENT '(' IDENT ':' type ')' '->' type '{' rule* '}'
 rule          := 'when' EXPR '->' EXPR ';' | 'default' '->' EXPR ';'
-resource      := 'resource' QNAME ['required'] ';'
+resource      := 'resource' QNAME ['required'] (';' | '{' rclause* '}')
+rclause       := 'kind' IDENT ';'
+               | 'operation' IDENT IDENT type '->' type ';'
+import        := 'import' QNAME '@' 'sha256:' HEX64 ';'
 pipeline      := 'pipeline' IDENT '(' IDENT ':' type ')' '->' type '{' stage* '}'
-stage         := 'call' IDENT '=' QNAME '(' [IDENT (',' IDENT)*] ')' ';'
+stage         := 'call' IDENT '=' QNAME '(' [IDENT (',' IDENT)*] ')' ['else' IDENT] ';'
                | 'effect' IDENT '=' '@' IDENT ['.' IDENT] '(' IDENT ')' ';'
                | 'return' IDENT ';'
 entry         := 'entry' IDENT '=' IDENT ';'
 aggregation   := 'aggregation' IDENT '(' IDENT ':' type ')' '->' type '{' aclause* '}'
 aclause       := 'key' EXPR ';' | 'event_time' EXPR ';'
                | 'window' ('tumbling' INT | 'sliding' INT INT) ';'
-               | 'lateness' INT ';' | 'guard' INT ';' | 'lanes' INT ';'
-               | 'operator' IDENT '=' opkind ';' | 'emit' EXPR ';'
+               | 'lateness' INT ';' | 'horizon' INT ';' | 'lanes' INT ';'
+               | 'trigger' ('continuous' | 'count' INT | 'events' INT) ';'
+               | 'operator' IDENT '=' opkind ['where' EXPR] ';' | 'emit' EXPR ';'
 opkind        := 'count' | ('sum'|'avg'|'min'|'max'|'distinct') '(' EXPR ')'
                | ('topk'|'quantile') '(' INT ',' EXPR ')'
 map           := 'map' IDENT '(' IDENT ':' type ')' '->' type '{' mclause* '}'
@@ -98,18 +104,50 @@ inside one is a parse error.
 The grammar does not show how often a clause may appear. The parser requires:
 
 - exactly one `default` in a decision, and exactly one `return` in a pipeline;
-- `window`, `key`, `event_time` and `emit` in an aggregation, each at most once,
-  and every other aggregation clause except `operator` at most once;
+- `window`, `key`, `event_time`, `lanes` and `emit` in an aggregation, each at
+  most once, and every other aggregation clause except `operator` at most once;
+- a `kind` and at least one `operation` in a resource body;
 - exactly one each of `over`, `count` and `when` in a map;
 - at most one `provenance`.
 
 `author` and `graph` then refuse two shapes the grammar admits: a `call` with
 more than one argument (`a call takes exactly one argument`), and a `call` to an
-`expression`, since a stage calls a transformation, map or decision.
+`expression`, since a stage calls a transformation, map, decision or aggregation.
+An `effect` names a resource the document declares (`effect 's' names resource
+'r', which the document does not declare` otherwise).
 
-A missing clause is `MissingClause`. The types `double` and `float` are refused
-(`UnsupportedType`), and a declaration the grammar does not name is
-`unknown declaration` at its line and column.
+They also check what flows through a pipeline, stage by stage:
+
+- a stage's argument names the pipeline's parameter or an earlier stage
+  (`stage 'd' reads 'x', which is neither the pipeline's parameter nor an
+  earlier stage`);
+- it is the type the stage reads: a call's target's input type, or the request
+  type of an effect's contract operation (`stage 'o' reads a t.Other, and 'd'
+  is a t.In`);
+- `return` names the parameter or a stage of the pipeline's result type
+  (`pipeline 'process' yields a t.In, and returns 'n', a t.Other`).
+
+A stage yields its target's output type, and an effect its operation's
+response type. An effect on a resource without a contract says neither, so
+nothing that flows into or out of it is compared.
+
+A resource `kind` is one of `listener`, `subscription`, `stream`, `upstream`,
+`publisher`, `database`, `state_backend`, `discovery`, `identity`, `secret` or
+`telemetry` (`unknown resource kind` otherwise). An operation's second word is
+the exchange method it asks: `PUBLISH`, or an HTTP method that asks a call
+(`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`; `CONNECT` opens
+a session and is refused). An import's digest
+is 64 lowercase hex digits (`expected `sha256:` and 64 lowercase hex digits`
+otherwise).
+
+A sliding window's step is at most its size, so no instant lies outside every
+window (`a sliding window's step is at most its size`). How many steps a
+window may span is the pane budget below, checked for the target.
+
+A missing clause is `a required clause is missing`. The types `double` and
+`float` are refused (`unsupported type (no double/float scalar)`), and a
+declaration the grammar does not name is `unknown declaration` at its line and
+column.
 
 A decision's rules take precedence in declaration order: the first whose `when`
 holds wins.
@@ -216,24 +254,115 @@ Running out is a named fault, never a clipped string:
   the same of a bare source: every refusal carries the byte it points at
   (`CelcFault`).
 
+## Failure routes and guards
+
+A `call` may name a later stage to continue from when it fails:
+
+```
+transformation price(o: t.Order) -> t.Order requires in_range {
+  t.Order { id: o.id, amount: o.amount, tier: 1 }
+}
+pipeline process(o: t.Order) -> t.Order {
+  call priced = price(o) else reviewed;
+  call reviewed = review(priced);
+  return reviewed;
+}
+```
+
+A stage fails when its program faults, when a map stage meets more elements
+than its maximum, or when a guard does not hold. With an `else`, the pipeline
+continues at the stage it names, which is handed what the failed stage read,
+and runs on from there; without one, the record fails. A route is sealed with
+the pipeline (`Stage.on_failure`), and `author` and `graph` refuse one that
+cannot hold:
+
+- only a transformation or map stage takes one; a decision, an aggregation and
+  an effect are each an instance of their own;
+- it names a later stage, so a route never loops;
+- no decision, aggregation or effect lies between the two, since a route is an
+  index into one instance's stage table;
+- the stage routed to reads the type the failed stage read;
+- a transformation with `ensures` guards routes only where it yields the type
+  it reads, since a failing `ensures` hands the route what it read: the
+  transformation's output.
+
+`requires` and `ensures` name `expression`s of the same document that yield a
+bool: each `requires` takes the transformation's input type, each `ensures` its
+output type. They are sealed as references to those Expressions, and lower to
+guard stages (kind `03`) before and after the transformation's stage, in its
+compute run. A guard that is false or unknown fails the call it guards, so it
+takes the call's route. examples/authoring/guarded_route.plan is the example
+above, and tools/e2e/guarded-route.sh runs it.
+
+## Resource contracts and imports
+
+A resource with a body is a contract: what kind of resource it is, and the
+operations an effect may ask of it, each with its exchange method and the
+types it carries. A body states its `kind` and at least one `operation`.
+
+```
+import t.base @ sha256:5f0c7a3e1d2b4968a7c3e5f1d9b2a4c6e8f0a1b3c5d7e9f2a4b6c8d0e1f3a5b7;
+
+resource orders_store required {
+  kind upstream;
+  operation put PUT t.Order -> t.Order;
+}
+pipeline process(o: t.Order) -> t.Order {
+  call stamped = stamp(o);
+  effect stored = @orders_store.put(stamped);
+  return stamped;
+}
+```
+
+`author` seals the contract as a `ResourceContract` artefact, prints its
+digest beside the others, and the Plan references it. It refuses an effect that
+names no operation of the contract, an operation whose method is neither
+`PUBLISH` nor an HTTP method asking a call, and an operation declared twice;
+`graph` refuses the same. A resource without
+a body has no contract, and an effect on it may name any operation.
+
+When `graph` binds the effect, a binding that leaves its method field empty
+takes the operation's method, and one that states a different method is
+refused. Without a contract the binding must state its method.
+
+An operation's request and response types are messages the document declares
+(`resource 'store' operation 'put' carries t.Nope, which the document does not
+declare` otherwise), and an effect hands its operation the request type (see
+the pipeline checks above).
+
+An `import` pins another plan by digest. The Plan records it in
+`dependencies`, and activation refuses the plan on a node that does not hold
+the plan it pins.
+examples/authoring/contract_store.plan is the example above, and
+tools/e2e/resource-contract.sh runs it.
+
 ## Aggregation
 
 The Aggregation artefact (deterministic event-time state) is authored via an
-`aggregation { … }` block that lowers to a sealed Aggregation artefact
-(`artefact_core.rs::seal_aggregation`):
+`aggregation { … }` block. `author` seals it as an Aggregation artefact
+(`artefact_core.rs::encode_aggregation`); a pipeline stage that calls it
+(`call t = customer_totals(order);`) becomes an `aggregation` instance in the
+graph `graph` lowers, carrying the IR container the module loads
+(`author_core.rs::agg_ir_container`):
 
 ```
 aggregation customer_totals(order: commerce.Order) -> commerce.CustomerTotal {
   key order.customer_id;
   event_time order.created_at;
   window tumbling 100;          // or: window sliding <size> <step>;
-  lateness 2000;                // watermark lateness allowance (ms)
-  guard 200;                    // watermark guard floor (ms)
-  lanes 16;                     // lane ceiling, capped at the engine's MAX_LANES
-                                // (16; 4 on rp2040); a key past it is counted
-                                // in lane_overflows
+  lateness 200;                 // watermark lateness allowance (ms)
+  horizon 300;                  // correction horizon (ms): a late event within
+                                // it re-folds into its closed window, which
+                                // emits a correction
+  lanes 16;                     // keys held at once, at most the target's
+                                // (16; 4 on rp2040); a key that finds every
+                                // lane held is answered absent
+  trigger count 10;             // also emit the running partial every 10th
+                                // event of a pane; omitted, a window emits
+                                // once, at close
   operator order_count = count;
   operator gross_total = sum(order.total.units);
+  operator big_orders = count where order.total.units >= 1000;
   // operator p90 = quantile(900, order.total.units);   // topk(k, …) likewise
   emit commerce.CustomerTotal { customer_id: ctx.key,
     order_count: ctx.state.order_count, gross_total: ctx.state.gross_total,
@@ -250,6 +379,38 @@ declaration order), and `ctx.window.start` / `ctx.window.end`. Operator kinds:
 values summed, 1..=65535; `quantile`'s is a permille, 0..=1000. An aggregation
 takes at most one of `distinct`, `topk` and `quantile`: each window pane holds
 a single collection cell.
+
+An operator's `where` filter is a bool over the input parameter: the operator
+folds an event only when it is true. False and unknown (it read an absent
+field) skip that operator alone; the others still fold the event. A `min`,
+`max` or `avg` that took no event in a window is null in `ctx.state`. Without
+a `horizon`, an event whose window has already closed is dropped and counted.
+
+Each lane holds a fixed number of window panes (8; 4 on rp2040). A lane needs
+`ceil((size + lateness + horizon) / step)` of them at once (a tumbling
+window's step is its size): the windows an event falls in, those still open
+under the lateness allowance, and the closed ones kept for corrections. The
+example needs 6. A definition that needs more is refused: by `chronicle
+author` and `chronicle graph` for the target they compile for (`aggregation
+'totals' needs 9 window panes a key, (size + lateness + horizon) / step, and a
+lane holds at most 8`, or `on rp2040 holds 4`), and by the engine when it
+loads one. Within the budget no event is ever short of a pane.
+
+A lane belongs to a key while any window holding one of the key's events is
+open or kept for corrections, and is released once they have all closed. A
+key that finds every lane held is counted in `lane_overflows` and answered all
+the same: each window its event falls in emits with every `ctx.state` field
+absent, so a consumer can tell an aggregate that was not kept from one that
+was. A lane the key takes later answers absent for every window that may hold
+an event it never folded. Read an aggregate with `has(...)` where a missing
+one must not pass, as in `when !has(w.n) -> …`.
+
+`trigger` adds early emissions to the close emission, which always fires:
+`continuous` emits the running partial of every window an event touches,
+`count N` a pane's partial once N events have folded into it since its last
+emission, and `events N` every live pane's partial on every Nth event the
+instance ingests. All three count events, never wall-clock time, so the
+emissions are the same on every replay.
 
 ## Connector wire edges
 
@@ -311,8 +472,8 @@ target then proves it can run the result by lowering it.
 ## Scope
 
 The language covers the artefact kinds with a builder (Expression, Transformation,
-Decision, Aggregation, Pipeline with its map stages) and the Plan that
-wraps them. A document's message types are checked inline and not sealed as a
+Decision, Aggregation, Pipeline with its map stages), resource contracts, and
+the Plan that wraps them. A document's message types are checked inline and not sealed as a
 Schema artefact. Connector wire edges are pipeline params, not declarations
 (see above).
 

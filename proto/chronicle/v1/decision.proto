@@ -20,9 +20,6 @@ message Decision {
 
   // The result when no rule matches.
   DecisionResult default = 5;
-
-  // Whether to emit a structured explanation of which rule fired and why.
-  bool explain = 6;
 }
 
 message Rule {

@@ -67,14 +67,8 @@ message CapabilityRequirement {
   bool optional = 2;
 }
 
-// Compatibility metadata for semantic and structural diffing: semver plus an
-// optional predecessor digest establishing a lineage.
-message CompatibilityMetadata {
-  string semantic_version = 1;         // e.g. "1.4.0"
-  Digest predecessor = 2;              // prior version's content digest, if any
-  CompatibilityLevel level = 3;        // relationship to predecessor
-}
-
+// The verdict of comparing a new version of a Plan or Schema with the one it
+// would replace (modules/common/compat_core.rs).
 enum CompatibilityLevel {
   COMPATIBILITY_LEVEL_UNSPECIFIED = 0;
   COMPATIBILITY_LEVEL_IDENTICAL = 1;   // same canonical bytes
@@ -105,32 +99,19 @@ message ArtefactHeader {
   Documentation documentation = 3;
   repeated Annotation annotations = 4;
   repeated CapabilityRequirement capabilities = 5;
-  CompatibilityMetadata compatibility = 6;
   // Digest over the enclosing artefact's canonical representation with this
   // field cleared. MUST be recomputable byte-for-byte from the artefact.
-  Digest content_digest = 7;
-}
-
-// A structured, deterministic error surface reused across artefacts. Errors are
-// values, never panics: Transformation, Decision, Aggregation and Pipeline
-// report failure through this shape.
-message StructuredError {
-  string code = 1;                 // stable machine code, e.g. "TYPE_MISMATCH"
-  string message = 2;              // human-readable, deterministic
-  repeated Annotation details = 3; // structured context
+  Digest content_digest = 6;
 }
 
 // A pure expression in its canonical, load-time-checked, execution-ready form.
 // Normative basis is Checked CEL; this message is what the runtime actually
 // consumes. `bytecode` is the bounded, no-alloc form the evaluator executes;
 // `source` is the non-normative authoring text kept for diagnostics/round-trip.
-// `checked_cel_ast` would carry a cel.expr.CheckedExpr; the compiler lowers CEL
-// straight to bytecode and never writes it, and the runtime never reads it.
 // Reused by Expression, Transformation, Decision and the CEL slots of
 // Aggregation.
 message CompiledExpression {
   string source = 1;           // non-normative CEL authoring text
   bytes bytecode = 2;          // bounded bytecode executed by the runtime
   uint64 max_cost = 3;         // static execution-cost ceiling
-  bytes checked_cel_ast = 4;   // unused: a serialised cel.expr.CheckedExpr
 }

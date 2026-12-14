@@ -624,9 +624,10 @@ pub mod pipe {
 ///
 /// Returns true when any stage is bad. A compute stage is scanned for unknown
 /// opcodes and truncation; a decision stage is scanned as a decision
-/// container. Skipping either would admit a program this build cannot run.
-/// A declared kind this build does not run (`stage_kind_known`; kind 3 is
-/// reserved) is bad outright, never scanned as compute.
+/// container, a map stage as a map container, and a guard as the bool program
+/// it is. Skipping any would admit a program this build cannot run. A
+/// declared kind this build does not run (`stage_kind_known`) is bad outright,
+/// never scanned as compute.
 fn scan_kinded_versions(vbin: &[u8], kinds: &[u8]) -> bool {
     let Some(vt) = parse_version_table(vbin) else {
         return true;
@@ -641,7 +642,7 @@ fn scan_kinded_versions(vbin: &[u8], kinds: &[u8]) -> bool {
                 return true;
             };
             let bad = match kinds.get(i).copied().unwrap_or(STAGE_KIND_COMPUTE) {
-                STAGE_KIND_COMPUTE => scan_stage_code(st.code).is_err(),
+                STAGE_KIND_COMPUTE | STAGE_KIND_GUARD => scan_stage_code(st.code).is_err(),
                 STAGE_KIND_DECISION => scan_decision_container(st.code).is_err(),
                 STAGE_KIND_MAP => scan_map_container(st.code).is_err(),
                 _ => true,
@@ -677,6 +678,7 @@ impl StageEval for KindedEval {
             STAGE_KIND_COMPUTE => run_stage_metered(stage, src, dst, spent),
             STAGE_KIND_DECISION => run_decision_stage(stage, src, dst, spent),
             STAGE_KIND_MAP => run_map_stage(stage.code, src, dst, spent),
+            STAGE_KIND_GUARD => run_guard_stage(stage, src, dst, spent),
             // Refused at load (`scan_kinded_versions`, `lower_stages_kinded`);
             // the fail-closed answer should one reach a record anyway.
             other => Err(PipeError::StageEval(EvalError::BadOpcode(other))),
@@ -719,19 +721,19 @@ use pipe::{
     admit_frame, decode_frame, drain_all, encode_frame, encode_frame_scratch, eval_bytes,
     eval_decode_scratch, frame_len, is_data_field, lower_stages_kinded, parse_version_table,
     pipeline_reload_kinded, rd_frame, record_id, request_fields, request_head, response_fields,
-    response_head, run_decision_metered, run_map_stage, run_stage_metered, run_stages_with,
-    scan_decision_container, scan_map_container, scan_stage_code, scan_version_table, stage_at,
-    stage_count, version_selector_from_frame, Accounting, Admit, Answer, BlobIn, Builder,
-    EvalError, Field, FieldMap, Inflight, Message, Mode, Pending, PipeError, RdFrame, Scratch,
-    Stage, StageEval, Staged, SysChan, Value, ACCT_IS_GAUGE, ACCT_METRIC_COUNT, CARRY_FIELD,
-    EXCHANGE_STATUS_FIELD, MAX_INSTANCE_STAGES, MAX_PIPE_FIELDS, STAGE_KIND_COMPUTE,
-    STAGE_KIND_DECISION, STAGE_KIND_MAP, STAGE_SCRATCH_CAP,
+    response_head, run_decision_metered, run_guard_stage, run_map_stage, run_stage_metered,
+    run_stages_with, scan_decision_container, scan_map_container, scan_stage_code,
+    scan_version_table, stage_at, stage_count, version_selector_from_frame, Accounting, Admit,
+    Answer, BlobIn, Builder, EvalError, Field, FieldMap, Inflight, Message, Mode, Pending,
+    PipeError, RdFrame, Scratch, Stage, StageEval, Staged, SysChan, Value, ACCT_IS_GAUGE,
+    ACCT_METRIC_COUNT, CARRY_FIELD, EXCHANGE_STATUS_FIELD, MAX_INSTANCE_STAGES, MAX_PIPE_FIELDS,
+    STAGE_KIND_COMPUTE, STAGE_KIND_DECISION, STAGE_KIND_GUARD, STAGE_KIND_MAP, STAGE_SCRATCH_CAP,
 };
 
 // Telemetry emit helpers — crate root, after the SDK runtime so its primitives are in scope.
 include!("../../common/telemetry_core.rs");
 
-const PROG_BUF: usize = 2048;
+const PROG_BUF: usize = pipe::PIPE_PROG_BUF;
 /// The trailing encoder's output and the ingress decoder's frame: one record,
 /// keyed on the target class with it. An encoded body becomes an exchange record's body or is
 /// copied into `out_buf` for delivery, and a decoded frame is a stage input.

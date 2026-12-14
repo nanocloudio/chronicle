@@ -29,13 +29,45 @@ pub const KIND_RESOURCE: i32 = 8;
 pub const PROVENANCE_LOCAL_BUILD: i32 = 1;
 pub const PROVENANCE_PUBLISHED: i32 = 2;
 
-/// `Cardinality::ONE` — one input, one output; every chronicle Transformation.
-pub const CARDINALITY_ONE: i32 = 1;
+/// The capability an artefact of `kind` requires of the runtime: the one its
+/// header records, and the set a Plan's `capabilities` collects (see
+/// [`plan_capabilities`]). Empty for a kind that requires none.
+pub fn capability_for_kind(kind: i32) -> &'static [u8] {
+    match kind {
+        KIND_EXPRESSION => b"expression.cel.strict.v1",
+        KIND_TRANSFORMATION => b"transformation.cel.v1",
+        KIND_DECISION => b"decision.hit-policy.first.v1",
+        KIND_AGGREGATION => b"aggregation.event-time.sliding.v1",
+        KIND_PIPELINE => b"pipeline.effects.v1",
+        _ => b"",
+    }
+}
 
-/// `NumericProfile::INTEGER` / `TextProfile::UNICODE_NFC` — the deterministic
-/// environment every chronicle expression is checked and run under.
-pub const NUMERIC_INTEGER: i32 = 1;
-pub const TEXT_UNICODE_NFC: i32 = 1;
+/// Every capability [`capability_for_kind`] names, in ascending byte order: the
+/// order a Plan lists them in.
+const CAPABILITY_ORDER: [i32; 5] = [
+    KIND_AGGREGATION,
+    KIND_DECISION,
+    KIND_EXPRESSION,
+    KIND_PIPELINE,
+    KIND_TRANSFORMATION,
+];
+
+/// The capabilities a Plan requires: one per kind among `refs`, ascending by
+/// name, each once. Returns the filled prefix of `out`.
+pub fn plan_capabilities<'o>(
+    refs: &[PlanEntry],
+    out: &'o mut [&'static [u8]; 5],
+) -> &'o [&'static [u8]] {
+    let mut n = 0;
+    for kind in CAPABILITY_ORDER {
+        if refs.iter().any(|r| r.kind == kind) {
+            out[n] = capability_for_kind(kind);
+            n += 1;
+        }
+    }
+    &out[..n]
+}
 
 /// `QualifiedName { package = 1, symbol = 2 }` as a nested field.
 pub fn pb_qualified_name(
@@ -84,7 +116,7 @@ pub struct HeaderSpec<'a> {
 }
 
 /// `ArtefactHeader { name = 1, kind = 2, …, capabilities = 5, …,
-/// content_digest = 7 }`. `digest` is `None` while computing identity — the
+/// content_digest = 6 }`. `digest` is `None` while computing identity — the
 /// rule that makes a digest recomputable from the artefact itself.
 pub fn pb_header(
     w: &mut Pb,
@@ -101,7 +133,7 @@ pub fn pb_header(
         w.close(c)?;
     }
     if let Some(d) = digest {
-        pb_digest(w, 7, b"sha256", d)?;
+        pb_digest(w, 6, b"sha256", d)?;
     }
     w.close(m)
 }
@@ -121,10 +153,10 @@ pub struct ExpressionSpec<'a> {
 }
 
 /// `Expression { header = 1, parameters = 2, result = 3, compiled = 4,
-/// environment = 5, max_cost = 6 }`.
+/// max_cost = 5 }`.
 ///
-/// The first parameter, then any `more_params`, the strict-CEL capability, and
-/// the deterministic integer/NFC environment.
+/// The first parameter, then any `more_params`, under the strict-CEL capability
+/// the header names.
 pub fn encode_expression(
     out: &mut [u8],
     header: &HeaderSpec,
@@ -155,13 +187,7 @@ pub fn encode_expression(
     w.u64_field(3, spec.max_cost)?;
     w.close(c)?;
 
-    // CelEnvironment environment = 5 { …, numeric = 3; text = 4; }
-    let e = w.open(5)?;
-    w.i32_field(3, NUMERIC_INTEGER)?;
-    w.i32_field(4, TEXT_UNICODE_NFC)?;
-    w.close(e)?;
-
-    w.u64_field(6, spec.max_cost)?;
+    w.u64_field(5, spec.max_cost)?;
     Ok(w.len())
 }
 
@@ -201,17 +227,31 @@ pub fn pb_compiled(
     w.close(m)
 }
 
-/// A Transformation's payload: a construction whose result is a message.
+/// A guard a Transformation names: an Expression of the same plan, by name and
+/// digest (`ArtefactRef { name, kind = EXPRESSION, pinned }`).
+#[derive(Clone, Copy)]
+pub struct GuardRef<'a> {
+    pub package: &'a [u8],
+    pub symbol: &'a [u8],
+    pub digest: &'a [u8],
+}
+
+/// A Transformation's payload: a construction whose result is a message, and
+/// the guards around it.
 pub struct TransformationSpec<'a> {
     pub input_type: &'a [u8],
     pub output_type: &'a [u8],
     pub source: &'a [u8],
     pub bytecode: &'a [u8],
     pub max_cost: u64,
+    /// Guards over the input, run before the construction.
+    pub requires: &'a [GuardRef<'a>],
+    /// Guards over the output, run after it.
+    pub ensures: &'a [GuardRef<'a>],
 }
 
-/// `Transformation { header = 1, input = 2, output = 3, cardinality = 4,
-/// compiled = 5 (oneof construction), max_cost = 8 }`.
+/// `Transformation { header = 1, input = 2, output = 3, compiled = 4,
+/// requires = 5, ensures = 6, max_cost = 7 }`.
 pub fn encode_transformation(
     out: &mut [u8],
     header: &HeaderSpec,
@@ -222,10 +262,14 @@ pub fn encode_transformation(
     pb_header(&mut w, 1, header, digest)?;
     pb_type_ref(&mut w, 2, spec.input_type)?;
     pb_type_ref(&mut w, 3, spec.output_type)?;
-    w.i32_field(4, CARDINALITY_ONE)?;
-    // `construction` is a oneof; the compiled arm is field 5.
-    pb_compiled(&mut w, 5, spec.source, spec.bytecode, spec.max_cost)?;
-    w.u64_field(8, spec.max_cost)?;
+    pb_compiled(&mut w, 4, spec.source, spec.bytecode, spec.max_cost)?;
+    for g in spec.requires {
+        pb_artefact_ref(&mut w, 5, g.package, g.symbol, KIND_EXPRESSION, g.digest)?;
+    }
+    for g in spec.ensures {
+        pb_artefact_ref(&mut w, 6, g.package, g.symbol, KIND_EXPRESSION, g.digest)?;
+    }
+    w.u64_field(7, spec.max_cost)?;
     Ok(w.len())
 }
 
@@ -276,11 +320,10 @@ pub struct DecisionSpec<'a> {
     pub default_source: &'a [u8],
     pub default_code: &'a [u8],
     pub default_cost: u64,
-    pub explain: bool,
 }
 
-/// `Decision { header = 1, input = 2, output = 3, rules = 4, default = 5,
-/// explain = 6 }`: the first rule whose `when` holds wins.
+/// `Decision { header = 1, input = 2, output = 3, rules = 4, default = 5 }`:
+/// the first rule whose `when` holds wins.
 pub fn encode_decision(
     out: &mut [u8],
     header: &HeaderSpec,
@@ -304,7 +347,6 @@ pub fn encode_decision(
         spec.default_cost,
     )?;
     w.close(d)?;
-    w.bool_field(6, spec.explain)?;
     Ok(w.len())
 }
 
@@ -360,7 +402,7 @@ pub struct PlanEntry<'a> {
 
 /// The Plan field number a contained artefact of `kind` is listed under.
 /// Schemas=2, expressions=3, transformations=4, decisions=5, aggregations=6,
-/// pipelines=7.
+/// pipelines=7, resource contracts=8.
 pub fn plan_field_for_kind(kind: i32) -> Option<u32> {
     match kind {
         KIND_SCHEMA => Some(2),
@@ -369,8 +411,62 @@ pub fn plan_field_for_kind(kind: i32) -> Option<u32> {
         KIND_DECISION => Some(5),
         KIND_AGGREGATION => Some(6),
         KIND_PIPELINE => Some(7),
+        KIND_RESOURCE => Some(8),
         _ => None,
     }
+}
+
+/// One typed operation of a resource contract: `ResourceOperation { name = 1,
+/// direction = 2, request = 3, response = 4, method = 5 }`. Every operation an
+/// effect can name is a target.
+#[derive(Clone, Copy)]
+pub struct ResourceOpSpec<'a> {
+    pub name: &'a [u8],
+    pub method: &'a [u8],
+    pub request: &'a [u8],
+    pub response: &'a [u8],
+}
+
+/// `RESOURCE_DIRECTION_TARGET`: used by a Pipeline effect.
+pub const DIRECTION_TARGET: i32 = 2;
+
+/// `ResourceContract { header = 1, kind = 2, operations = 3 }`. The protocol,
+/// security, delivery and capability requirements (4..7) are a deployment's
+/// to meet, not a document's to state, so none is written.
+pub fn encode_resource_contract(
+    out: &mut [u8],
+    header: &HeaderSpec,
+    kind: i32,
+    ops: &[ResourceOpSpec],
+    digest: Option<&[u8]>,
+) -> Result<usize, PbError> {
+    let mut w = Pb::new(out);
+    pb_header(&mut w, 1, header, digest)?;
+    w.i32_field(2, kind)?;
+    for op in ops {
+        let m = w.open(3)?;
+        w.bytes_field(1, op.name)?;
+        w.i32_field(2, DIRECTION_TARGET)?;
+        pb_type_ref(&mut w, 3, op.request)?;
+        pb_type_ref(&mut w, 4, op.response)?;
+        w.bytes_field(5, op.method)?;
+        w.close(m)?;
+    }
+    Ok(w.len())
+}
+
+/// Seal a ResourceContract: its digest, then the contract with it.
+pub fn seal_resource_contract(
+    out: &mut [u8],
+    scratch: &mut [u8],
+    header: &HeaderSpec,
+    kind: i32,
+    ops: &[ResourceOpSpec],
+) -> Result<(usize, [u8; 32]), PbError> {
+    let n = encode_resource_contract(scratch, header, kind, ops, None)?;
+    let digest = sha256(&scratch[..n]);
+    let sealed = encode_resource_contract(out, header, kind, ops, Some(&digest))?;
+    Ok((sealed, digest))
 }
 
 /// A resource a plan REQUIRES the deployment to bind. `required` is the
@@ -400,15 +496,22 @@ pub struct SignatureSpec<'a> {
     pub signer: &'a [u8],
 }
 
-/// A Plan's non-repeated payload.
+/// A Plan's non-repeated payload, and the capabilities it requires.
 pub struct PlanSpec<'a> {
     pub source_revision: &'a [u8],
     pub build_toolchain: &'a [u8],
     pub provenance_class: i32,
+    /// `CapabilityRequirement`s, all required, ascending and each once (as
+    /// [`plan_capabilities`] builds them). Empty writes none.
+    pub capabilities: &'a [&'a [u8]],
+    /// The Plans this one depends on, each pinned by digest (`dependencies =
+    /// 10`, kind PLAN).
+    pub dependencies: &'a [PlanEntry<'a>],
 }
 
-/// `Plan { header = 1, <contained refs> = 2..7, binding requirements = 9,
-/// entry_points = 12, provenance = 13, signatures = 14 }`.
+/// `Plan { header = 1, <contained refs> = 2..8, binding requirements = 9,
+/// dependencies = 10, capabilities = 11, entry_points = 12, provenance = 13,
+/// signatures = 14 }`.
 ///
 /// Refs MUST arrive grouped by kind in ascending field order (schemas first,
 /// then expressions, …): prost writes repeated fields contiguously in tag
@@ -434,7 +537,7 @@ pub fn encode_plan(
     // Contained artefacts, grouped by their destination field so the wire
     // order matches prost's field-by-field emission.
     let mut field = 2u32;
-    while field <= 7 {
+    while field <= 8 {
         for r in refs {
             if plan_field_for_kind(r.kind) == Some(field) {
                 pb_artefact_ref(&mut w, field, r.package, r.symbol, r.kind, r.digest)?;
@@ -448,6 +551,19 @@ pub fn encode_plan(
         let m = w.open(9)?;
         pb_qualified_name(&mut w, 1, b.package, b.symbol)?;
         w.bool_field(2, b.required)?;
+        w.close(m)?;
+    }
+
+    // ArtefactRef dependencies = 10, each a Plan pinned by digest.
+    for d in spec.dependencies {
+        pb_artefact_ref(&mut w, 10, d.package, d.symbol, KIND_PLAN, d.digest)?;
+    }
+
+    // CapabilityRequirement = 11 { capability = 1 }, required (optional = 2
+    // false, so omitted).
+    for c in spec.capabilities {
+        let m = w.open(11)?;
+        w.bytes_field(1, c)?;
         w.close(m)?;
     }
 
@@ -533,7 +649,12 @@ pub struct OperatorSpec<'a> {
     pub selector_source: &'a [u8],
     pub selector_code: &'a [u8],
     pub selector_cost: u64,
-    /// `Operator.parameter = 6`: TOPK's k, QUANTILE's permille; 0 (omitted)
+    /// The filter (`Operator.predicate = 4`); empty for an operator that folds
+    /// every event.
+    pub predicate_source: &'a [u8],
+    pub predicate_code: &'a [u8],
+    pub predicate_cost: u64,
+    /// `Operator.parameter = 5`: TOPK's k, QUANTILE's permille; 0 (omitted)
     /// for every parameterless operator.
     pub parameter: u64,
 }
@@ -552,8 +673,13 @@ pub struct AggregationSpec<'a> {
     pub time_cost: u64,
     pub window_size_ms: u64,
     pub window_step_ms: u64,
+    /// Early firing, in the engine's terms (`agg_core::EmitTrigger`): 0 none
+    /// (on close only), 1 continuous, 2 every `trigger_count` events folded
+    /// into a pane, 3 every `trigger_count` events taken in.
+    pub trigger_kind: u8,
+    pub trigger_count: u32,
     pub lateness_ms: u64,
-    pub guard_ms: u64,
+    pub horizon_ms: u64,
     pub emit_source: &'a [u8],
     pub emit_code: &'a [u8],
     pub emit_cost: u64,
@@ -581,7 +707,7 @@ pub fn encode_aggregation(
     pb_compiled(&mut w, 6, spec.time_source, spec.time_code, spec.time_cost)?;
 
     // Window window = 7 { oneof kind { sliding = 1, tumbling = 2 },
-    //                     trigger = 10, allowed_lateness_ms = 11 }
+    //                     trigger = 3 }
     let win = w.open(7)?;
     if spec.window_step_ms == 0 {
         let tum = w.open(2)?;
@@ -593,25 +719,28 @@ pub fn encode_aggregation(
         w.u64_field(2, spec.window_step_ms)?;
         w.close(sld)?;
     }
-    // Trigger { on_watermark = 1, fire_on_close = 10, emit_retractions = 11 } —
-    // the fixed policy chronicle compiles: fire on watermark, always close a
-    // final pane, emit corrections for retractable operators.
-    let trg = w.open(10)?;
-    w.bool_field(1, true)?;
-    w.bool_field(10, true)?;
-    w.bool_field(11, true)?;
-    w.close(trg)?;
-    w.u64_field(11, spec.lateness_ms)?;
+    // Trigger { oneof kind { continuous = 1, every_count = 2, every_events = 3 } },
+    // absent when a pane emits on close only.
+    if spec.trigger_kind != 0 {
+        let trg = w.open(3)?;
+        match spec.trigger_kind {
+            1 => w.bool_field(1, true)?,
+            2 => w.u64_field(2, u64::from(spec.trigger_count))?,
+            _ => w.u64_field(3, u64::from(spec.trigger_count))?,
+        }
+        w.close(trg)?;
+    }
     w.close(win)?;
 
-    // Watermark watermark = 8 { lateness_allowance_ms = 1, guard_ms = 2 }
+    // Watermark watermark = 8 { lateness_allowance_ms = 1,
+    //                           correction_horizon_ms = 2 }
     let wm = w.open(8)?;
     w.u64_field(1, spec.lateness_ms)?;
-    w.u64_field(2, spec.guard_ms)?;
+    w.u64_field(2, spec.horizon_ms)?;
     w.close(wm)?;
 
     // repeated Operator operators = 9 { name = 1, kind = 2, selector = 3,
-    //                                   parameter = 6 }
+    //                                   predicate = 4, parameter = 5 }
     for op in operators {
         let m = w.open(9)?;
         w.bytes_field(1, op.name)?;
@@ -625,7 +754,16 @@ pub fn encode_aggregation(
                 op.selector_cost,
             )?;
         }
-        w.u64_field(6, op.parameter)?;
+        if !op.predicate_code.is_empty() {
+            pb_compiled(
+                &mut w,
+                4,
+                op.predicate_source,
+                op.predicate_code,
+                op.predicate_cost,
+            )?;
+        }
+        w.u64_field(5, op.parameter)?;
         w.close(m)?;
     }
 
@@ -672,6 +810,9 @@ pub struct StageSpec<'a> {
     /// repeated field (`Stage.map = 6`). `None` for every other stage, whose
     /// encoding is then unchanged.
     pub map: Option<MapStageSpec<'a>>,
+    /// The name of the stage this one continues from when it fails
+    /// (`Stage.on_failure = 5`); empty for none.
+    pub on_failure: &'a [u8],
 }
 
 /// `MapSpec { over = 1, max = 2, count_true = 3, count_false = 4,
@@ -716,7 +857,7 @@ pub fn encode_pipeline(
     w.close(o)?;
 
     // repeated Stage stages = 5 { name = 1, action oneof {Call=2, Effect=3},
-    //                             arguments = 4 }
+    //                             arguments = 4, on_failure = 5, map = 6 }
     for st in stages {
         let m = w.open(5)?;
         w.bytes_field(1, st.name)?;
@@ -750,6 +891,7 @@ pub fn encode_pipeline(
         w.bytes_field(1, st.argument)?;
         w.bytes_field(2, st.argument)?;
         w.close(b)?;
+        w.bytes_field(5, st.on_failure)?;
         if let Some(mp) = st.map {
             let ms = w.open(6)?;
             w.bytes_field(1, mp.over)?;
@@ -782,7 +924,7 @@ pub fn seal_pipeline(
 
 // ---- Schema ---------------------------------------------------------------
 
-/// `Schema { header = 1, closure = 2, descriptor_digest = 3, constraints = 4 }`.
+/// `Schema { header = 1, closure = 2, descriptor_digest = 3 }`.
 ///
 /// The closure is an arbitrary `FileDescriptorSet`, so it is taken as
 /// ALREADY-ENCODED BYTES rather than a typed structure: a device receives a

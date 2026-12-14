@@ -25,19 +25,23 @@
 //   field         := IDENT ':' type '=' INT ';'
 //   enumconst     := 'enum' IDENT '=' INT ';'
 //   expression    := 'expression' IDENT '(' IDENT ':' type ')' '->' type BODY
-//   transformation:= 'transformation' IDENT '(' IDENT ':' type ')' '->' type BODY
+//   transformation:= 'transformation' IDENT '(' IDENT ':' type ')' '->' type
+//                    ['requires' IDENT (',' IDENT)*] ['ensures' IDENT (',' IDENT)*] BODY
 //   decision      := 'decision' IDENT '(' IDENT ':' type ')' '->' type '{' rule* '}'
 //   rule          := 'when' EXPR '->' EXPR ';' | 'default' '->' EXPR ';'
-//   resource      := 'resource' QNAME ['required'] ';'
+//   resource      := 'resource' IDENT ['required'] (';' | '{' rclause+ '}')
+//   rclause       := 'kind' IDENT ';' | 'operation' IDENT IDENT type '->' type ';'
+//   import        := 'import' QNAME '@' 'sha256:' HEX64 ';'
 //   pipeline      := 'pipeline' IDENT '(' IDENT ':' type ')' '->' type '{' stage* '}'
-//   stage         := 'call' IDENT '=' QNAME '(' args ')' ';'
+//   stage         := 'call' IDENT '=' QNAME '(' args ')' ['else' IDENT] ';'
 //                  | 'effect' IDENT '=' '@' IDENT ['.' IDENT] '(' IDENT ')' ';'
 //                  | 'return' IDENT ';'
 //   aggregation   := 'aggregation' IDENT '(' IDENT ':' type ')' '->' type '{' aclause* '}'
 //   aclause       := 'key' EXPR ';' | 'event_time' EXPR ';'
 //                  | 'window' ('tumbling' INT | 'sliding' INT INT) ';'
-//                  | 'lateness' INT ';' | 'guard' INT ';' | 'lanes' INT ';'
-//                  | 'operator' IDENT '=' opkind ';' | 'emit' EXPR ';'
+//                  | 'lateness' INT ';' | 'horizon' INT ';' | 'lanes' INT ';'
+//                  | 'trigger' ('continuous' | 'count' INT | 'events' INT) ';'
+//                  | 'operator' IDENT '=' opkind ['where' EXPR] ';' | 'emit' EXPR ';'
 //   opkind        := 'count' | ('sum'|'avg'|'min'|'max'|'distinct') '(' EXPR ')'
 //                  | ('topk'|'quantile') '(' INT ',' EXPR ')'
 //   map           := 'map' IDENT '(' IDENT ':' type ')' '->' type '{' mclause* '}'
@@ -113,6 +117,12 @@ pub enum PlanErrorKind {
     /// aggregation. A pane holds one collection cell, so the engine would
     /// refuse the definition at load; it is refused here instead.
     TooManyCollections,
+    /// An `import` whose pin is not `sha256:` and 64 lowercase hex digits.
+    ExpectedDigest,
+    /// A resource `kind` the contract vocabulary does not name.
+    UnknownResourceKind,
+    /// A sliding window whose step passes its size.
+    WindowShape,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -138,6 +148,12 @@ pub struct FnDecl {
     pub param_type: Span,
     pub result_type: Span,
     pub body: Span,
+    /// A transformation's guards, in the arena's `args`: `n_requires`
+    /// expression names from `first_guard`, then `n_ensures` more. None for
+    /// an expression.
+    pub first_guard: u16,
+    pub n_requires: u16,
+    pub n_ensures: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -161,6 +177,52 @@ pub struct DecisionDecl {
 pub struct ResourceDecl {
     pub name: Span,
     pub required: bool,
+    /// The contract's `kind` (`RESOURCE_KIND_*`, 0 when not stated).
+    pub kind: u8,
+    /// The contract's operations, in the arena's `resource_ops`. A resource
+    /// declared without a body has none, and seals no contract.
+    pub first_op: u16,
+    pub n_ops: u16,
+    /// Whether it was declared with a `{ … }` body: a contract.
+    pub contract: bool,
+}
+
+/// `operation NAME METHOD REQUEST -> RESPONSE;` in a resource's contract: an
+/// effect `@resource.NAME(x)` asks METHOD (an HTTP method token, or
+/// `PUBLISH`) with a REQUEST and is answered a RESPONSE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ResourceOpDecl {
+    pub name: Span,
+    pub method: Span,
+    pub request: Span,
+    pub response: Span,
+}
+
+/// `import QNAME @ sha256:HEX;`: a Plan this one depends on, pinned by
+/// digest. `digest` spans the 64 hex digits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ImportDecl {
+    pub name: Span,
+    pub digest: Span,
+}
+
+/// The `ResourceKind` number a contract's `kind` word names. A `match` on
+/// the word rather than a table of names: a module holds no pointer tables.
+pub fn resource_kind(word: &[u8]) -> Option<u8> {
+    Some(match word {
+        b"listener" => 1,
+        b"subscription" => 2,
+        b"stream" => 3,
+        b"upstream" => 4,
+        b"publisher" => 5,
+        b"database" => 6,
+        b"state_backend" => 7,
+        b"discovery" => 8,
+        b"identity" => 9,
+        b"secret" => 10,
+        b"telemetry" => 11,
+        _ => return None,
+    })
 }
 
 /// Stage kinds. `Call` uses `artefact` + the arg range; `Effect` uses
@@ -181,6 +243,9 @@ pub struct StageDecl {
     /// Call only: range into the arena's `args`.
     pub first_arg: u16,
     pub n_args: u16,
+    /// Call only: the stage `else` names, which the pipeline continues from
+    /// when this one fails; empty for none.
+    pub on_failure: Span,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -213,10 +278,19 @@ pub struct OperatorDecl {
     pub param: u32,
     /// Value selector (empty for Count).
     pub selector: Span,
+    /// `where` filter (empty: the operator folds every event).
+    pub filter: Span,
 }
 
 pub const WINDOW_TUMBLING: u8 = 0;
 pub const WINDOW_SLIDING: u8 = 1;
+
+/// `trigger` kinds, in the engine's numbering (`agg_core::EmitTrigger`). No
+/// `trigger` clause is on close only.
+pub const TRIGGER_CLOSE: u8 = 0;
+pub const TRIGGER_CONTINUOUS: u8 = 1;
+pub const TRIGGER_COUNT: u8 = 2;
+pub const TRIGGER_EVENTS: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AggregationDecl {
@@ -230,7 +304,10 @@ pub struct AggregationDecl {
     pub window_size_ms: i64,
     pub window_step_ms: i64,
     pub lateness_ms: i64,
-    pub guard_ms: i64,
+    pub horizon_ms: i64,
+    pub trigger_kind: u8,
+    /// The trigger's event count; 0 for close and continuous.
+    pub trigger_count: u32,
     pub max_lanes: u32,
     pub first_op: u16,
     pub n_ops: u16,
@@ -287,6 +364,8 @@ pub struct PlanArena<'a> {
     pub operators: &'a mut [OperatorDecl],
     pub entries: &'a mut [EntryDecl],
     pub maps: &'a mut [MapDecl],
+    pub resource_ops: &'a mut [ResourceOpDecl],
+    pub imports: &'a mut [ImportDecl],
 }
 
 /// How much of each arena array the parse filled.
@@ -308,6 +387,8 @@ pub struct Doc {
     pub n_operators: usize,
     pub n_entries: usize,
     pub n_maps: usize,
+    pub n_resource_ops: usize,
+    pub n_imports: usize,
     /// `provenance revision "..." toolchain "..."`; empty when absent.
     pub provenance_revision: Span,
     pub provenance_toolchain: Span,
@@ -416,6 +497,33 @@ impl<'a> P<'a> {
         Ok(Span {
             start: start as u32,
             len: (self.i - start) as u32,
+        })
+    }
+
+    /// `sha256:` and 64 lowercase hex digits; the span covers the digits.
+    fn sha256_pin(&mut self) -> Result<Span, PlanError> {
+        self.ws();
+        let at = self.i;
+        if !self.s[self.i..].starts_with(b"sha256:") {
+            return self.err(PlanErrorKind::ExpectedDigest);
+        }
+        let start = self.i + 7;
+        let hex = self.s.get(start..start + 64);
+        let ok = hex.is_some_and(|h| {
+            h.iter()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+        }) && self
+            .s
+            .get(start + 64)
+            .is_none_or(|c| !is_ident_continue(*c));
+        if !ok {
+            self.i = at;
+            return self.err(PlanErrorKind::ExpectedDigest);
+        }
+        self.i = start + 64;
+        Ok(Span {
+            start: start as u32,
+            len: 64,
         })
     }
 
@@ -743,10 +851,10 @@ pub fn plan_parse(src: &[u8], arena: &mut PlanArena) -> Result<Doc, PlanError> {
             p.expect_byte(b';')?;
             push!(p, arena.enums, doc.n_enums, EnumDecl { name, value });
         } else if p.keyword(b"expression") {
-            let d = parse_fn(&mut p)?;
+            let d = parse_fn(&mut p, None)?;
             push!(p, arena.expressions, doc.n_expressions, d);
         } else if p.keyword(b"transformation") {
-            let d = parse_fn(&mut p)?;
+            let d = parse_fn(&mut p, Some((&mut *arena, &mut doc)))?;
             push!(p, arena.transformations, doc.n_transformations, d);
         } else if p.keyword(b"decision") {
             let name = p.ident()?;
@@ -795,15 +903,14 @@ pub fn plan_parse(src: &[u8], arena: &mut PlanArena) -> Result<Doc, PlanError> {
                 }
             );
         } else if p.keyword(b"resource") {
+            let d = parse_resource(&mut p, arena, &mut doc)?;
+            push!(p, arena.resources, doc.n_resources, d);
+        } else if p.keyword(b"import") {
             let name = p.qname()?;
-            let required = p.keyword(b"required");
+            p.expect_byte(b'@')?;
+            let digest = p.sha256_pin()?;
             p.expect_byte(b';')?;
-            push!(
-                p,
-                arena.resources,
-                doc.n_resources,
-                ResourceDecl { name, required }
-            );
+            push!(p, arena.imports, doc.n_imports, ImportDecl { name, digest });
         } else if p.keyword(b"pipeline") {
             let d = parse_pipeline(&mut p, arena, &mut doc)?;
             push!(p, arena.pipelines, doc.n_pipelines, d);
@@ -967,7 +1074,10 @@ fn parse_map(p: &mut P) -> Result<MapDecl, PlanError> {
 }
 
 /// `NAME '(' PARAM ':' TYPE ')' '->' TYPE BODY` — expression and transformation.
-fn parse_fn(p: &mut P) -> Result<FnDecl, PlanError> {
+/// An expression or transformation. `guards` is the arena a transformation's
+/// `requires` and `ensures` names are pushed to; `None` for an expression,
+/// which takes neither.
+fn parse_fn(p: &mut P, guards: Option<(&mut PlanArena, &mut Doc)>) -> Result<FnDecl, PlanError> {
     let name = p.ident()?;
     p.expect_byte(b'(')?;
     let param_name = p.ident()?;
@@ -976,6 +1086,26 @@ fn parse_fn(p: &mut P) -> Result<FnDecl, PlanError> {
     p.expect_byte(b')')?;
     p.arrow()?;
     let result_type = p.ty()?;
+    let (mut first_guard, mut n_requires, mut n_ensures) = (0u16, 0u16, 0u16);
+    if let Some((arena, doc)) = guards {
+        first_guard = doc.n_args as u16;
+        for (word, n) in [
+            (b"requires".as_slice(), &mut n_requires),
+            (b"ensures", &mut n_ensures),
+        ] {
+            if !p.keyword(word) {
+                continue;
+            }
+            loop {
+                let g = p.ident()?;
+                push!(p, arena.args, doc.n_args, g);
+                *n += 1;
+                if !p.eat_byte(b',') {
+                    break;
+                }
+            }
+        }
+    }
     let body = p.body()?;
     Ok(FnDecl {
         name,
@@ -983,7 +1113,74 @@ fn parse_fn(p: &mut P) -> Result<FnDecl, PlanError> {
         param_type,
         result_type,
         body,
+        first_guard,
+        n_requires,
+        n_ensures,
     })
+}
+
+/// `resource NAME [required] ;` or `resource NAME [required] { rclause* }`.
+fn parse_resource(
+    p: &mut P,
+    arena: &mut PlanArena,
+    doc: &mut Doc,
+) -> Result<ResourceDecl, PlanError> {
+    // An IDENT, as an effect names it (`@name.operation`).
+    let name = p.ident()?;
+    let required = p.keyword(b"required");
+    let mut d = ResourceDecl {
+        name,
+        required,
+        first_op: doc.n_resource_ops as u16,
+        ..ResourceDecl::default()
+    };
+    if p.eat_byte(b';') {
+        return Ok(d);
+    }
+    p.expect_byte(b'{')?;
+    d.contract = true;
+    let mut seen_kind = false;
+    while !p.eat_byte(b'}') {
+        if p.keyword(b"kind") {
+            p.once(&mut seen_kind)?;
+            let w = p.ident()?;
+            let word = w.of(p.s);
+            d.kind = match resource_kind(word) {
+                Some(n) => n,
+                None => {
+                    p.i = w.start as usize;
+                    return p.err(PlanErrorKind::UnknownResourceKind);
+                }
+            };
+            p.expect_byte(b';')?;
+        } else if p.keyword(b"operation") {
+            let name = p.ident()?;
+            let method = p.ident()?;
+            let request = p.ty()?;
+            p.arrow()?;
+            let response = p.ty()?;
+            p.expect_byte(b';')?;
+            push!(
+                p,
+                arena.resource_ops,
+                doc.n_resource_ops,
+                ResourceOpDecl {
+                    name,
+                    method,
+                    request,
+                    response,
+                }
+            );
+            d.n_ops += 1;
+        } else {
+            return p.err(PlanErrorKind::UnknownDeclaration);
+        }
+    }
+    // A contract states what the resource is and at least one operation.
+    if !seen_kind || d.n_ops == 0 {
+        return p.err(PlanErrorKind::MissingClause);
+    }
+    Ok(d)
 }
 
 fn parse_pipeline(
@@ -1022,6 +1219,11 @@ fn parse_pipeline(
                     break;
                 }
             }
+            let on_failure = if p.keyword(b"else") {
+                p.ident()?
+            } else {
+                Span::default()
+            };
             p.expect_byte(b';')?;
             push!(
                 p,
@@ -1035,6 +1237,7 @@ fn parse_pipeline(
                     arg0: Span::default(),
                     first_arg: arg_first as u16,
                     n_args: (doc.n_args - arg_first) as u16,
+                    on_failure,
                 }
             );
         } else if p.keyword(b"effect") {
@@ -1063,6 +1266,7 @@ fn parse_pipeline(
                     arg0: arg,
                     first_arg: 0,
                     n_args: 0,
+                    on_failure: Span::default(),
                 }
             );
         } else if p.keyword(b"return") {
@@ -1112,8 +1316,8 @@ fn parse_aggregation(
         ..Default::default()
     };
     // One flag per clause that may appear once: key, event_time, window,
-    // lateness, guard, lanes, emit.
-    let mut seen = [false; 7];
+    // lateness, horizon, lanes, emit, trigger.
+    let mut seen = [false; 8];
     // A pane holds one collection cell: see `TooManyCollections`.
     let mut has_collection = false;
     while !p.eat_byte(b'}') {
@@ -1133,7 +1337,13 @@ fn parse_aggregation(
             } else if p.keyword(b"sliding") {
                 d.window_kind = WINDOW_SLIDING;
                 d.window_size_ms = p.int_in(1, i64::MAX)?;
+                let at = p.i;
                 d.window_step_ms = p.int_in(1, i64::MAX)?;
+                // Every instant in some window.
+                if d.window_step_ms > d.window_size_ms {
+                    p.i = at;
+                    return p.err(PlanErrorKind::WindowShape);
+                }
             } else {
                 return p.err(PlanErrorKind::UnknownDeclaration);
             }
@@ -1142,9 +1352,23 @@ fn parse_aggregation(
             p.once(&mut seen[3])?;
             d.lateness_ms = p.int_in(0, i64::MAX)?;
             p.expect_byte(b';')?;
-        } else if p.keyword(b"guard") {
+        } else if p.keyword(b"horizon") {
             p.once(&mut seen[4])?;
-            d.guard_ms = p.int_in(0, i64::MAX)?;
+            d.horizon_ms = p.int_in(0, i64::MAX)?;
+            p.expect_byte(b';')?;
+        } else if p.keyword(b"trigger") {
+            p.once(&mut seen[7])?;
+            if p.keyword(b"continuous") {
+                d.trigger_kind = TRIGGER_CONTINUOUS;
+            } else if p.keyword(b"count") {
+                d.trigger_kind = TRIGGER_COUNT;
+                d.trigger_count = p.int_in(1, u32::MAX as i64)? as u32;
+            } else if p.keyword(b"events") {
+                d.trigger_kind = TRIGGER_EVENTS;
+                d.trigger_count = p.int_in(1, u32::MAX as i64)? as u32;
+            } else {
+                return p.err(PlanErrorKind::UnknownDeclaration);
+            }
             p.expect_byte(b';')?;
         } else if p.keyword(b"lanes") {
             p.once(&mut seen[5])?;
@@ -1160,6 +1384,11 @@ fn parse_aggregation(
                 }
                 has_collection = true;
             }
+            let filter = if p.keyword(b"where") {
+                p.expr_until(b';')?
+            } else {
+                Span::default()
+            };
             p.expect_byte(b';')?;
             push!(
                 p,
@@ -1170,6 +1399,7 @@ fn parse_aggregation(
                     kind: op.0,
                     param: op.1,
                     selector: op.2,
+                    filter,
                 }
             );
         } else if p.keyword(b"emit") {
@@ -1180,7 +1410,7 @@ fn parse_aggregation(
             return p.err(PlanErrorKind::UnknownDeclaration);
         }
     }
-    if !seen[2] || d.key.is_empty() || d.event_time.is_empty() || d.emit.is_empty() {
+    if !seen[2] || !seen[5] || d.key.is_empty() || d.event_time.is_empty() || d.emit.is_empty() {
         return p.err(PlanErrorKind::MissingClause);
     }
     d.n_ops = (doc.n_operators - first) as u16;

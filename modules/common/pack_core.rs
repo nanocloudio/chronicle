@@ -31,6 +31,9 @@ pub enum PackError {
     /// `k` below 1, Quantile's permille above 1000, or any parameter on a kind
     /// that takes none.
     BadParameter,
+    /// An early-firing trigger outside the engine's vocabulary: an unknown
+    /// kind, or a count of 0 on a counted one.
+    BadTrigger,
 }
 
 /// One bytecode program as the containers carry it: a `max_cost` budget paired
@@ -43,13 +46,51 @@ pub struct Prog<'a> {
 
 /// One aggregation operator: its kind byte (0=Count, 1=Sum, 2=Min, 3=Max,
 /// 4=Avg, 5=Distinct, 6=TopK, 7=Quantile), its parameter (TopK's `k`,
-/// Quantile's permille; 0 for every other kind) and selector program (empty for
-/// Count).
+/// Quantile's permille; 0 for every other kind), its selector program (empty
+/// for Count) and its filter program (empty for an operator that takes every
+/// event).
 #[derive(Clone, Copy)]
 pub struct PackedOp<'a> {
     pub kind: u8,
     pub param: u16,
     pub selector: Prog<'a>,
+    pub predicate: Prog<'a>,
+}
+
+/// The same operator in the IR container: its programs as flat checked IR.
+#[derive(Clone, Copy)]
+pub struct PackedIrOp<'a> {
+    pub kind: u8,
+    pub param: u16,
+    pub selector: &'a [u8],
+    pub predicate: &'a [u8],
+}
+
+/// When an aggregation fires early (`agg_core::EmitTrigger`): `kind` 0 on close
+/// only, 1 continuous, 2 every `count` events folded into a pane, 3 every
+/// `count` events taken in. Written after the operators; on close only writes
+/// nothing.
+#[derive(Clone, Copy)]
+pub struct AggTrigger {
+    pub kind: u8,
+    pub count: u32,
+}
+
+impl AggTrigger {
+    pub const ON_CLOSE: AggTrigger = AggTrigger { kind: 0, count: 0 };
+}
+
+/// The trailing trigger bytes `agg_core::EmitTrigger::decode` reads.
+pub fn pk_trigger(out: &mut [u8], p: usize, t: AggTrigger) -> Result<usize, PackError> {
+    match t.kind {
+        0 => Ok(p),
+        1 => pk_u8(out, p, 1),
+        2 | 3 if t.count >= 1 => {
+            let p = pk_u8(out, p, t.kind)?;
+            pk_u32(out, p, t.count)
+        }
+        _ => Err(PackError::BadTrigger),
+    }
 }
 
 /// The five scalar fields every aggregation definition container opens with.
@@ -184,8 +225,14 @@ pub fn pack_decision(
 /// ```text
 ///   [window:i64][lateness:i64][max_lanes:u32][window_step:i64][correction_horizon:i64]
 ///   [key prog][time prog][emit prog]
-///   [nops:u8] then per op [kind:u8][param:u16, TopK and Quantile only][selector prog]
+///   [nops:u8] then per op
+///     [kind:u8][param:u16, TopK and Quantile only][selector prog][predicate prog]
+///   [trigger: none | 1 | 2 count:u32 | 3 count:u32]
 /// ```
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one parameter per section of the lowered definition, in container order"
+)]
 pub fn pack_agg_def(
     out: &mut [u8],
     hdr: &AggHeader,
@@ -193,6 +240,7 @@ pub fn pack_agg_def(
     time: &Prog,
     emit: &Prog,
     ops: &[PackedOp],
+    trigger: AggTrigger,
 ) -> Result<usize, PackError> {
     let mut p = pk_agg_header(out, hdr)?;
     p = pk_prog(out, p, key)?;
@@ -202,33 +250,41 @@ pub fn pack_agg_def(
     for op in ops {
         p = pack_op_head(out, p, op.kind, op.param)?;
         p = pk_prog(out, p, &op.selector)?;
+        p = pk_prog(out, p, &op.predicate)?;
     }
-    Ok(p)
+    pk_trigger(out, p, trigger)
 }
 
 /// The aggregation IR container — the IR analogue of [`pack_agg_def`].
 ///
-/// Same 36-byte header; each program is a flat checked IR instead of pre-lowered
-/// bytecode, which the aggregation module transcodes at load. "It lowered" means
-/// "it can run it", and the cost bound comes from the IR rather than a param.
+/// Same 36-byte header, operator layout and trigger; each program is a flat
+/// checked IR instead of pre-lowered bytecode, which the aggregation module
+/// transcodes at load. "It lowered" means "it can run it", and the cost bound
+/// comes from the IR rather than a param.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one parameter per section of the IR container, which `lower_def` reads in this order"
+)]
 pub fn pack_agg_ir_def(
     out: &mut [u8],
     hdr: &AggHeader,
     key_ir: &[u8],
     time_ir: &[u8],
     emit_ir: &[u8],
-    ops: &[(u8, u16, &[u8])],
+    ops: &[PackedIrOp],
+    trigger: AggTrigger,
 ) -> Result<usize, PackError> {
     let mut p = pk_agg_header(out, hdr)?;
     p = pk_ir_prog(out, p, key_ir)?;
     p = pk_ir_prog(out, p, time_ir)?;
     p = pk_ir_prog(out, p, emit_ir)?;
     p = pk_u8(out, p, count_u8(ops.len())?)?;
-    for (kind, param, sel_ir) in ops {
-        p = pack_op_head(out, p, *kind, *param)?;
-        p = pk_ir_prog(out, p, sel_ir)?;
+    for op in ops {
+        p = pack_op_head(out, p, op.kind, op.param)?;
+        p = pk_ir_prog(out, p, op.selector)?;
+        p = pk_ir_prog(out, p, op.predicate)?;
     }
-    Ok(p)
+    pk_trigger(out, p, trigger)
 }
 
 /// An operator's kind byte and, for TopK and Quantile, its `u16` parameter

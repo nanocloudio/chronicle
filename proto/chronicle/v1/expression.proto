@@ -7,6 +7,11 @@
 // May: derive values, calculate keys, compare values, construct Protobuf
 // messages. May NOT: mutate state, perform I/O, read clocks, randomness,
 // process state, files, or networks. Determinism is structural.
+//
+// The environment is fixed by the VM, not chosen per artefact: numbers are
+// integers, strings compare and index byte for byte, and the builtin surface is
+// the pinned one in docs/bytecode_policy.md. The header's capability
+// (`expression.cel.strict.v1`) names that environment.
 syntax = "proto3";
 
 package chronicle.v1;
@@ -24,44 +29,17 @@ message Expression {
   TypeRef result = 3;
 
   // The compiled expression: bounded bytecode, produced by the build-time
-  // compiler against the parameter types and the deterministic CEL environment.
+  // compiler against the parameter types.
   // This is the artefact's semantic payload; its digest contributes to content
   // identity.
   CompiledExpression compiled = 4;
 
-  // The deterministic environment the checker/evaluator run under: which
-  // functions, extensions, and numeric/text profiles are permitted.
-  CelEnvironment environment = 5;
-
   // Static execution-cost ceiling. Evaluation
   // that would exceed this is rejected at check time or aborted deterministically.
-  uint64 max_cost = 6;
+  uint64 max_cost = 5;
 }
 
 message Parameter {
   string name = 1;
   TypeRef type = 2;
-}
-
-// The deterministic CEL environment: permitted functions and extensions, and
-// the numeric and text profiles. No standard
-// function that reads a clock, randomness, or environment may be enabled.
-message CelEnvironment {
-  repeated string enabled_functions = 1;  // allow-list of function overloads
-  repeated string enabled_extensions = 2; // e.g. "cel.strings", "cel.math"
-  NumericProfile numeric = 3;
-  TextProfile text = 4;
-}
-
-enum NumericProfile {
-  NUMERIC_PROFILE_UNSPECIFIED = 0;
-  NUMERIC_PROFILE_INTEGER = 1;   // int/uint only
-  NUMERIC_PROFILE_DECIMAL = 2;   // fixed-point decimal, deterministic
-  NUMERIC_PROFILE_FLOAT = 3;     // IEEE-754 with defined rounding
-}
-
-enum TextProfile {
-  TEXT_PROFILE_UNSPECIFIED = 0;
-  TEXT_PROFILE_UNICODE_NFC = 1;  // normalise to NFC before comparison
-  TEXT_PROFILE_BYTES = 2;        // byte-exact, no normalisation
 }

@@ -46,6 +46,11 @@ message ResourceOperation {
   ResourceDirection direction = 2;
   TypeRef request = 3;   // for targets / effects
   TypeRef response = 4;  // for sources / effect results
+  // The exchange method an effect naming this operation asks: `PUBLISH`, or
+  // an HTTP method token that asks a call (`GET`, `POST`, `PUT`, …; not
+  // `CONNECT`). A binding that states a method must state this one; one
+  // that leaves it empty takes it.
+  string method = 5;
 }
 
 enum ResourceDirection {

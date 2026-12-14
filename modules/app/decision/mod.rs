@@ -96,11 +96,12 @@ const REC_BUF: usize = if TINY { 512 } else { 4096 };
 /// loads anything the authoring path can assemble. The buffer lives in module
 /// STATE, so it costs state and not a PIC frame: 16 KiB an instance above
 /// `TINY` — negligible against a 960 MiB (bcm2712) arena.
-const CONT_BUF: usize = if TINY {
-    dec::MAX_CONTAINER_BIN
-} else {
-    dec::MAX_CONTAINER_BIN_FULL
-};
+const CONT_BUF: usize = dec::decision_cont_buf_for(abi::config::TARGET_CLASS);
+const _: () = assert!(
+    abi::config::target_class::TINY == dec::CLASS_TINY
+        && abi::config::target_class::SMALL == dec::CLASS_SMALL
+        && abi::config::target_class::HOST == dec::CLASS_HOST
+);
 
 #[repr(C)]
 struct ModuleState {

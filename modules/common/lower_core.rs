@@ -74,9 +74,9 @@ pub enum LowerError {
     /// trailer, so a count that disagrees with the body is refused rather
     /// than run as fewer stages than were written.
     TrailingBytes,
-    /// A declared stage kind this build does not run (`stage_kind_known`) —
-    /// kind 3, reserved, among them. Refused rather than lowered as compute:
-    /// a body written for another executor is not flat IR.
+    /// A declared stage kind this build does not run (`stage_kind_known`).
+    /// Refused rather than lowered as compute: a body written for another
+    /// executor is not flat IR.
     BadKind(u8),
 }
 
@@ -279,7 +279,7 @@ pub fn lower_stages(ir_container: &[u8], out: &mut [u8]) -> Result<usize, LowerE
 /// `kinds` is parallel to the container and may be shorter or empty; an
 /// unnamed stage is compute, so a container alone lowers exactly as
 /// [`lower_stages`] does. A NAMED kind this build does not run
-/// (`stage_kind_known`; kind 3 is reserved) fails the whole transcode with
+/// (`stage_kind_known`) fails the whole transcode with
 /// [`LowerError::BadKind`].
 pub fn lower_stages_kinded(
     ir_container: &[u8],
@@ -373,6 +373,12 @@ fn lower_one_prog(
     if wp + 6 > out.len() {
         return Err(LowerError::Overflow);
     }
+    // An absent program (Count's selector, an unfiltered operator's filter)
+    // stays absent: zero cost, no code.
+    if ilen == 0 {
+        out[wp..wp + 6].fill(0);
+        return Ok((flat_start, wp + 6));
+    }
     let (clen, cost) = {
         let dst = out.get_mut(wp + 6..).ok_or(LowerError::Overflow)?;
         lower_flat(flat, dst)?
@@ -399,8 +405,9 @@ pub const fn def_op_param_len(kind: u8) -> usize {
 /// Transcode an aggregation IR container into the bytecode definition container
 /// `build_spec` consumes. The 36-byte header (window_size, lateness, max_lanes,
 /// window_step, correction_horizon) is copied verbatim; each embedded program —
-/// key, time, emit, and every op selector — is `[ir_len:u16][flat_ir]` in the IR
-/// form and is lowered to `[cost:u32][len:u16][code]`. The `nops` byte and each
+/// key, time, emit, and every op's selector and filter — is `[ir_len:u16][flat_ir]`
+/// in the IR form and is lowered to `[cost:u32][len:u16][code]`; an empty one
+/// stays empty. The `nops` byte and each
 /// op's kind byte and parameter ([`def_op_param_len`]) pass through. Fail-closed:
 /// any program that won't lower fails the whole transcode (a load-time analogue
 /// of a runtime BadOpcode).
@@ -419,7 +426,8 @@ pub fn lower_def(agg_ir: &[u8], out: &mut [u8]) -> Result<usize, LowerError> {
         ip = nip;
         wp = nwp;
     }
-    // Operator count, then per op: kind byte, its parameter, selector program.
+    // Operator count, then per op: kind byte, its parameter, selector program,
+    // filter program.
     let nops = *agg_ir.get(ip).ok_or(LowerError::Truncated)? as usize;
     ip += 1;
     if wp >= out.len() {
@@ -436,12 +444,14 @@ pub fn lower_def(agg_ir: &[u8], out: &mut [u8]) -> Result<usize, LowerError> {
             .ok_or(LowerError::Overflow)?
             .copy_from_slice(head);
         wp += n;
-        let (nip, nwp) = lower_one_prog(agg_ir, ip, out, wp)?;
-        ip = nip;
-        wp = nwp;
+        for _ in 0..2 {
+            let (nip, nwp) = lower_one_prog(agg_ir, ip, out, wp)?;
+            ip = nip;
+            wp = nwp;
+        }
     }
     // Optional trailing emit-trigger bytes pass through verbatim: a kind byte and
-    // (for OnCount) its u32 count. `build_spec` decodes them the same way from the
+    // (for OnCount and OnProcessing) its u32 count. `build_spec` decodes them the same way from the
     // lowered def. Absent = OnClose.
     let tail = agg_ir.get(ip..).unwrap_or(&[]);
     let wend = wp.checked_add(tail.len()).ok_or(LowerError::Overflow)?;

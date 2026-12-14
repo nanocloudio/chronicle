@@ -155,24 +155,39 @@ resource as a `ResourceBindingRequirement`, and activation refuses a plan whose
 required resources are unbound. The binding is not part of plan identity,
 because addresses, credentials and endpoints change without changing the plan.
 
-`resource.proto` also defines a fuller `ResourceContract` (kind, typed
-operations, protocol, security and delivery requirements). Activation resolves
-a Plan's `resource_contracts` by reference where they are present, but no
-toolchain path produces a `ResourceContract`: authoring seals each resource's
-name and `required` flag only.
+A resource declared with a body also states what it is and what may be asked
+of it:
+
+```
+resource orders_store required {
+  kind upstream;
+  operation put PUT commerce.Order -> commerce.Order;
+}
+```
+
+Authoring seals that as a `ResourceContract` artefact (its kind and its typed
+operations, each with the exchange method it asks), and the Plan references it
+in `resource_contracts`, so activation refuses the plan on a node that does not
+hold it. An effect on such a resource must name one of its operations. When
+lowering, a binding that leaves its method empty takes the operation's, and a
+binding that states a different method is refused.
+
+A plan may also depend on other plans. `import NAME @ sha256:<digest>;` pins
+one, and the Plan records it in `dependencies`. Activation checks
+dependencies before anything else it resolves, and refuses a plan whose
+dependencies the node does not hold.
 
 ## What v1 seals and what it only defines
 
-Each field of the canonical protos is in one of five classes. Most are in the
+Each field of the canonical protos is in one of four classes. Most are in the
 first; the table names the members of the others.
 
 | Class | Fields |
 |---|---|
-| Sealed and run | compiled programs and their cost bounds; Decision rules and default; Aggregation window, lateness, watermark lateness and guard, operators and lane bounds; `MapSpec`; Pipeline stages, inputs and outputs; Plan artefact refs, binding requirements, entry points and signatures |
-| Sealed, read by nothing | the source text beside each program; rule names; `Decision.explain`, always sealed true; Plan `Provenance` |
-| Run, not sealed | `Stage.on_failure`, the stage table's failure route; record-frame fields `253` to `255` |
-| Defined, read at activation where present | Plan `resource_contracts`, `dependencies` and `capabilities` |
-| Defined, unused | the Schema artefact and `TypeRef.schema`; `ArtefactHeader` `documentation`, `annotations` and `compatibility`; `Rule.documentation`; `Operator.predicate` and `correction_horizon_ms`; `SessionWindow`; `Trigger.every_count` and `every_processing_ms`; `Watermark.overrides`; `CompiledExpression.checked_cel_ast`; `ResolvedActivation`; `ResourceContract`; `Pipeline.sources` |
+| Sealed and run | compiled programs and their cost bounds; Transformation `requires` and `ensures` guards; Decision rules and default; Aggregation window and trigger, watermark lateness and correction horizon, operators with their filters, and the lane ceiling; `MapSpec`; Pipeline stages, their failure routes, inputs and outputs; Plan artefact refs, resource contracts, dependencies, binding requirements, capabilities, entry points and signatures |
+| Sealed, read by nothing | the source text beside each program; rule names; Plan `Provenance`; Aggregation `state` type and `warn_lanes`; `ResourceContract` kind and operations (activation checks that the node holds the contract; `graph` takes an effect's method from the document's own declaration of it) |
+| Run, not sealed | record-frame fields `253` to `255` |
+| Defined, unused | the Schema artefact and `TypeRef.schema`; `ArtefactHeader` `documentation` and `annotations`; `Rule.documentation`; `ResourceContract` protocol, security, delivery and capabilities; `Pipeline.sources` |
 
 A field in the last class is part of the v1 type namespace, but no toolchain
 writes it and no runtime reads it, so it carries no behaviour.

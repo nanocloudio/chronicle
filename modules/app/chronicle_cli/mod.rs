@@ -8,7 +8,7 @@
 //!   chronicle compile <schema> <params> <src>  CEL → checked-IR hex (no-alloc front end)
 //!   chronicle stages <ir_hex>...            wrap stage IRs into a stage IR container
 //!   chronicle decision <when> <out>… <default>  first-hit Decision container
-//!   chronicle agg <win> <late> <lanes> <step> <horizon> <key> <time> <emit> [k:sel]…
+//!   chronicle agg <win> <late> <lanes> <step> <horizon> <trigger> <key> <time> <emit> [k:sel[:filter]]…
 //!   chronicle check <ir_hex>                validate + lower a stage IR container
 //!   chronicle eval <ir_hex> <record_hex>    dry-run a record through the stages
 //!   chronicle decide <dec_hex> <record_hex> dry-run a record through a decision
@@ -110,6 +110,7 @@ use tc::{
     blob_get,
     blob_put,
     blob_range,
+    capability_for_kind,
     celc_compile_auto,
     ckpt_load_latest,
     ckpt_save,
@@ -367,6 +368,8 @@ struct Work {
     u_aggregations: [tc::AggregationDecl; 8],
     u_operators: [tc::OperatorDecl; 16],
     u_entries: [tc::EntryDecl; 8],
+    u_resource_ops: [tc::ResourceOpDecl; 16],
+    u_imports: [tc::ImportDecl; 8],
     u_maps: [tc::MapDecl; 8],
 }
 
@@ -378,7 +381,7 @@ fn cmd_help(out: &mut [u8]) -> usize {
           \x20 chronicle compile <schema> <params> <source>   CEL -> checked-IR hex\n\
           \x20 chronicle stages <ir_hex>...           wrap stage IRs into a stage IR container\n\
           \x20 chronicle decision <when_ir> <out_ir>... <default_ir>   first-hit decision container\n\
-          \x20 chronicle agg <win> <late> <lanes> <step> <horizon> <key_ir> <time_ir> <emit_ir> [<kind>[/<param>]:<sel_ir>]...\n\
+          \x20 chronicle agg <win> <late> <lanes> <step> <horizon> <trigger> <key_ir> <time_ir> <emit_ir> [<kind>[/<param>]:<sel_ir>[:<filter_ir>]]...\n\
           \x20 chronicle check <ir_hex>               validate + lower a stage IR container\n\
           \x20 chronicle eval <ir_hex> <record_hex>   dry-run a record through the stages\n\
           \x20 chronicle decide <dec_hex> <record_hex>  dry-run a record through a decision\n\
@@ -562,7 +565,7 @@ fn cmd_seal(
         package: pkg,
         symbol: sym,
         kind: KIND_EXPRESSION,
-        capability: b"expression.cel.strict.v1",
+        capability: capability_for_kind(KIND_EXPRESSION),
     };
     let spec = ExpressionSpec {
         param_name: param,
@@ -606,7 +609,7 @@ fn cmd_seal_tf(
         package: pkg,
         symbol: sym,
         kind: KIND_TRANSFORMATION,
-        capability: b"transformation.cel.v1",
+        capability: capability_for_kind(KIND_TRANSFORMATION),
     };
     let spec = TransformationSpec {
         input_type: in_ty,
@@ -614,6 +617,8 @@ fn cmd_seal_tf(
         source: src,
         bytecode: &code[..clen],
         max_cost: cost,
+        requires: &[],
+        ensures: &[],
     };
     match seal_transformation(&mut s.cont, &mut s.scratch, &header, &spec) {
         Ok((n, d)) => emit_sealed_buf(&s.cont, n, &d, &mut s.out),
@@ -691,6 +696,9 @@ fn cmd_seal_plan(s: &mut Work, arec: &[u8], argv: &[(usize, usize)], argc: usize
         source_revision: &arec[r1.0..r1.1],
         build_toolchain: &arec[t1.0..t1.1],
         provenance_class: PROVENANCE_LOCAL_BUILD,
+        // The raw encoder: a plan sealed here lists exactly what it is given.
+        capabilities: &[],
+        dependencies: &[],
     };
     match seal_plan(
         &mut s.cont,
@@ -732,6 +740,8 @@ fn cmd_author(s: &mut Work, hex: &[u8]) -> (usize, i32) {
         aggregations: &mut s.u_aggregations,
         operators: &mut s.u_operators,
         entries: &mut s.u_entries,
+        resource_ops: &mut s.u_resource_ops,
+        imports: &mut s.u_imports,
         maps: &mut s.u_maps,
     };
     author_document(
@@ -1141,6 +1151,8 @@ fn cmd_graph(
         aggregations: &mut s.u_aggregations,
         operators: &mut s.u_operators,
         entries: &mut s.u_entries,
+        resource_ops: &mut s.u_resource_ops,
+        imports: &mut s.u_imports,
         maps: &mut s.u_maps,
     };
     // The deployment's half of the document: which provider serves each
@@ -1202,6 +1214,8 @@ fn cmd_parse(s: &mut Work, hex: &[u8]) -> (usize, i32) {
         aggregations: &mut s.u_aggregations,
         operators: &mut s.u_operators,
         entries: &mut s.u_entries,
+        resource_ops: &mut s.u_resource_ops,
+        imports: &mut s.u_imports,
         maps: &mut s.u_maps,
     };
     match plan_parse(&s.ir[..n], &mut arena) {
@@ -1955,6 +1969,7 @@ fn append_pipe_err(out: &mut [u8], at: usize, e: tc::PipeError) -> usize {
             at,
             b"map stage: more elements than its declared maximum",
         ),
+        PipeError::GuardFailed => append(out, at, b"a guard did not hold"),
         PipeError::TooManyFields => append(
             out,
             at,

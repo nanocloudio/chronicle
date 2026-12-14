@@ -11,7 +11,7 @@
 //   * MULTIPLE concurrent open panes per lane (a fixed pane array), so
 //     out-of-order events land in the correct window rather than eagerly rolling;
 //   * KEYED lanes with bounded cardinality (a fixed lane array; a new key past
-//     the ceiling is dropped + audited);
+//     the ceiling is answered absent + audited);
 //   * the fixed-size monoid operators COUNT/SUM/MIN/MAX/AVG (all retractable,
 //     each a couple of i64s), plus ONE COLLECTION operator (DISTINCT/TOPK/
 //     QUANTILE) over a bounded sorted multiset (`Coll`). The collection operators
@@ -31,9 +31,16 @@
 // Bounded-state contract (deterministic): each lane holds at most `MAX_PANES`
 // live panes (open or finalized-within-horizon); a finalized pane is reclaimed
 // once its end falls below `watermark - correction_horizon` and can receive no
-// more corrections. A per-lane `finalized_high` remembers the highest finalized
-// window start, so a late event for a reclaimed window is dropped, never
-// reopened. `windows_for` matches the host pane assignment exactly.
+// more corrections. A window is closed for every key once its end is at or
+// below the watermark, so a late event for a reclaimed window is dropped, never
+// reopened. Panes the new watermark closes are finalized and reclaimed BEFORE
+// the event is routed, so a definition whose `(size + lateness + horizon) /
+// step` fits `MAX_PANES` (checked at load) never runs out of panes. A lane
+// whose panes are all reclaimed is released for another key; a key that finds
+// no lane is answered with its windows' state absent, never silently; and a
+// lane the key takes later answers absent for each window that may hold the
+// event it never folded (the refusal record, `REFUSED_BUCKETS`).
+// `windows_for` matches the host pane assignment exactly.
 
 // ── Capacities, supplied by the mounting site ───────────────────────────────
 //
@@ -129,7 +136,34 @@ impl AggOp {
 /// capacities the layout is sized by (`MAX_OPS`, `MAX_PANES`) are recorded in
 /// the header and must match, so a checkpoint from another class is refused too;
 /// and a checkpoint with bytes past its end is refused, not partly read.
-pub const CKPT_VER: u8 = 2;
+pub const CKPT_VER: u8 = 4;
+
+/// Buckets of the refusal record: a key refused a lane marks its bucket with
+/// the event's time, so a lane the key takes later knows which of its windows
+/// may hold an event it never folded. Keys sharing a bucket share the mark,
+/// which only ever makes an answer absent, never wrong.
+pub const REFUSED_BUCKETS: usize = 8;
+const _: () = assert!(REFUSED_BUCKETS.is_power_of_two());
+
+/// The refusal-record bucket of a key: FNV-1a over a type tag and its bytes.
+fn refused_bucket(is_int: bool, int: i64, bytes: &[u8]) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |b: u8| {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(is_int as u8);
+    if is_int {
+        for b in int.to_le_bytes() {
+            mix(b);
+        }
+    } else {
+        for &b in bytes {
+            mix(b);
+        }
+    }
+    (h & (REFUSED_BUCKETS as u64 - 1)) as usize
+}
 
 /// The bit of a checkpointed cell's length byte that marks the cell saturated.
 const COLL_SATURATED: u8 = 0x80;
@@ -347,13 +381,18 @@ impl EmitTrigger {
     }
 }
 
-/// One operator's definition: its kind plus the value-selector bytecode
-/// (evaluated over the event; COUNT ignores it).
+/// One operator's definition: its kind, the value-selector bytecode (evaluated
+/// over the event; COUNT ignores it) and an optional filter.
 #[derive(Debug, Clone, Copy)]
 pub struct OpSpec<'a> {
     pub kind: AggOp,
     pub selector: &'a [u8],
     pub sel_cost: u64,
+    /// A Bool program over the event; the operator folds only events for which
+    /// it is true. False, or unknown (it read an absent field), skips the event
+    /// for this operator alone. Empty folds every event.
+    pub predicate: &'a [u8],
+    pub pred_cost: u64,
 }
 
 /// A complete aggregation definition. `key`/`time`/operator selectors are checked
@@ -416,13 +455,17 @@ pub enum AggError {
     /// An `OnCount` or `OnProcessing` trigger with a count of 0, which would
     /// never fire.
     BadTrigger,
+    /// A window shape a lane cannot hold: a step past the size, or more panes
+    /// a key than `MAX_PANES` ([`agg_panes_needed`]), so some window would
+    /// find no pane and be left short.
+    PaneBudget,
 }
 
 /// One monoid accumulator cell; interpreted by the operator's kind.
 #[derive(Debug, Clone, Copy)]
 struct Acc {
     a: i64, // Count/Sum/Min/Max value; Avg sum
-    b: i64, // Avg count; `ACC_OVERFLOWED` once Count/Sum/Avg overflowed
+    b: i64, // Avg count; Min/Max 1 once a value is taken; `ACC_OVERFLOWED` once Count/Sum/Avg overflowed
 }
 
 /// `Acc::b` of a Count/Sum/Avg that overflowed i64: its value is absent from
@@ -456,11 +499,13 @@ impl Acc {
                 if v < self.a {
                     self.a = v;
                 }
+                self.b = 1;
             }
             AggOp::Max => {
                 if v > self.a {
                     self.a = v;
                 }
+                self.b = 1;
             }
             AggOp::Avg => match (self.a.checked_add(v), self.b.checked_add(1)) {
                 (Some(a), Some(b)) => {
@@ -473,11 +518,13 @@ impl Acc {
             AggOp::Distinct | AggOp::TopK(_) | AggOp::Quantile(_) => {}
         }
     }
-    /// The accumulator's answer, or `None` when it overflowed (or an average
-    /// has no values).
+    /// The accumulator's answer, or `None` when it overflowed, or when an
+    /// average, a minimum or a maximum has taken no value (a `where` filter
+    /// can skip every event of a window).
     fn value(&self, kind: AggOp) -> Option<i64> {
         match kind {
             AggOp::Count | AggOp::Sum | AggOp::Avg if self.b == ACC_OVERFLOWED => None,
+            AggOp::Min | AggOp::Max if self.b == 0 => None,
             // `checked_div` (not `/`) so a freestanding module links no
             // panic-on-overflow path; `b` is a positive count here.
             AggOp::Avg => self.a.checked_div(self.b),
@@ -524,10 +571,10 @@ struct Lane {
     key_int: i64,
     key: [u8; KEY_CAP],
     key_len: usize,
-    /// Highest window start already finalized (monotonic). A late event for a
-    /// window `<= finalized_high` targets a finalized window even after its pane
-    /// is reclaimed, so it is never reopened.
-    finalized_high: i64,
+    /// The refusal mark of the key's bucket when it took this lane: a window
+    /// starting at or before it may hold an event of the key that found no
+    /// lane, so it answers absent. `i64::MIN` when nothing was refused.
+    refused_at: i64,
     panes: [Pane; MAX_PANES],
 }
 
@@ -539,7 +586,7 @@ impl Lane {
             key_int: 0,
             key: [0u8; KEY_CAP],
             key_len: 0,
-            finalized_high: i64::MIN,
+            refused_at: i64::MIN,
             panes: [Pane::empty(); MAX_PANES],
         }
     }
@@ -623,6 +670,9 @@ pub struct AggState {
     non_retractable_drops: u32,
     /// Emitted values withheld (absent) because their arithmetic overflowed.
     arith_overflows: u32,
+    /// Per bucket, the latest event time of a key refused a lane (`i64::MIN`
+    /// for none). See [`REFUSED_BUCKETS`].
+    refused: [i64; REFUSED_BUCKETS],
 }
 
 /// Index of the single collection operator in `spec.ops`, if any.
@@ -664,6 +714,7 @@ impl AggState {
         self.coll_overflows = 0;
         self.non_retractable_drops = 0;
         self.arith_overflows = 0;
+        self.refused = [i64::MIN; REFUSED_BUCKETS];
     }
 
     pub fn new() -> Self {
@@ -680,6 +731,7 @@ impl AggState {
             coll_overflows: 0,
             non_retractable_drops: 0,
             arith_overflows: 0,
+            refused: [i64::MIN; REFUSED_BUCKETS],
         }
     }
     /// Selected values a collection operator could not retain exactly because
@@ -716,7 +768,7 @@ impl AggState {
     fn find_lane(&self, is_int: bool, int: i64, bytes: &[u8]) -> Option<usize> {
         let mut i = 0;
         while i < self.lane_count {
-            if self.lanes[i].key_matches(is_int, int, bytes) {
+            if self.lanes[i].active && self.lanes[i].key_matches(is_int, int, bytes) {
                 return Some(i);
             }
             i += 1;
@@ -727,12 +779,13 @@ impl AggState {
     /// Serialize the full aggregation state into `out` deterministically — a
     /// CHECKPOINT for replay/recovery (the durable-state capability).
     /// Layout, all little-endian:
-    ///   [ver=2][max_ops:u8][max_panes:u8][max_event_time:i64]
+    ///   [ver][max_ops:u8][max_panes:u8][max_event_time:i64]
     ///   [lane_overflows:u32][late_drops:u32][corrections:u32][pane_overflows:u32]
     ///   [coll_overflows:u32][non_retractable_drops:u32][arith_overflows:u32]
+    ///   [refused:i64 × REFUSED_BUCKETS]
     ///   [nlanes:u8]
-    ///   per active lane: [key_is_int:u8] then (int) [key_int:i64] or (bytes)
-    ///     [key_len:u16][key…]; [finalized_high:i64][npanes:u8]
+    ///   per active lane: [slot:u8][key_is_int:u8] then (int) [key_int:i64] or (bytes)
+    ///     [key_len:u16][key…]; [refused_at:i64][npanes:u8]
     ///   per used pane: [finalized:u8][window_start:i64] [a:i64][b:i64]×MAX_OPS
     ///     [since_emit:u32][coll_len:u8, 0x80 set when saturated]
     ///     [coll value:i64 × coll_len]
@@ -754,6 +807,9 @@ impl AggState {
         ckpt_put(out, &mut p, &self.coll_overflows.to_le_bytes())?;
         ckpt_put(out, &mut p, &self.non_retractable_drops.to_le_bytes())?;
         ckpt_put(out, &mut p, &self.arith_overflows.to_le_bytes())?;
+        for r in &self.refused {
+            ckpt_put(out, &mut p, &r.to_le_bytes())?;
+        }
         let mut nlanes = 0u8;
         let mut li = 0;
         while li < self.lane_count {
@@ -770,14 +826,16 @@ impl AggState {
                 li += 1;
                 continue;
             }
-            ckpt_put(out, &mut p, &[lane.key_is_int as u8])?;
+            // Its slot, so a restore keeps the layout a released lane leaves:
+            // finalize order and slot reuse both follow it.
+            ckpt_put(out, &mut p, &[li as u8, lane.key_is_int as u8])?;
             if lane.key_is_int {
                 ckpt_put(out, &mut p, &lane.key_int.to_le_bytes())?;
             } else {
                 ckpt_put(out, &mut p, &(lane.key_len as u16).to_le_bytes())?;
                 ckpt_put(out, &mut p, &lane.key[..lane.key_len])?;
             }
-            ckpt_put(out, &mut p, &lane.finalized_high.to_le_bytes())?;
+            ckpt_put(out, &mut p, &lane.refused_at.to_le_bytes())?;
             let mut npanes = 0u8;
             let mut pi = 0;
             while pi < MAX_PANES {
@@ -854,12 +912,21 @@ impl AggState {
         st.coll_overflows = u32::from_le_bytes(ckpt_get(bytes, &mut p, 4)?.try_into().ok()?);
         st.non_retractable_drops = u32::from_le_bytes(ckpt_get(bytes, &mut p, 4)?.try_into().ok()?);
         st.arith_overflows = u32::from_le_bytes(ckpt_get(bytes, &mut p, 4)?.try_into().ok()?);
+        let mut b = 0;
+        while b < REFUSED_BUCKETS {
+            st.refused[b] = i64::from_le_bytes(ckpt_get(bytes, &mut p, 8)?.try_into().ok()?);
+            b += 1;
+        }
         let nlanes = ckpt_get(bytes, &mut p, 1)?[0] as usize;
         if nlanes > MAX_LANES {
             return None;
         }
-        let mut li = 0;
-        while li < nlanes {
+        let mut n = 0;
+        while n < nlanes {
+            let li = ckpt_get(bytes, &mut p, 1)?[0] as usize;
+            if li >= MAX_LANES || st.lanes[li].active {
+                return None;
+            }
             let mut lane = Lane::empty();
             lane.active = true;
             lane.key_is_int = ckpt_get(bytes, &mut p, 1)?[0] != 0;
@@ -873,7 +940,7 @@ impl AggState {
                 lane.key[..kl].copy_from_slice(ckpt_get(bytes, &mut p, kl)?);
                 lane.key_len = kl;
             }
-            lane.finalized_high = i64::from_le_bytes(ckpt_get(bytes, &mut p, 8)?.try_into().ok()?);
+            lane.refused_at = i64::from_le_bytes(ckpt_get(bytes, &mut p, 8)?.try_into().ok()?);
             let npanes = ckpt_get(bytes, &mut p, 1)?[0] as usize;
             if npanes > MAX_PANES {
                 return None;
@@ -914,9 +981,11 @@ impl AggState {
                 pi += 1;
             }
             st.lanes[li] = lane;
-            li += 1;
+            if li >= st.lane_count {
+                st.lane_count = li + 1;
+            }
+            n += 1;
         }
-        st.lane_count = nlanes;
         st.processing_clock = u64::from_le_bytes(ckpt_get(bytes, &mut p, 8)?.try_into().ok()?);
         // Bytes past the end are not this layout: refused, not ignored.
         if p != bytes.len() {
@@ -1190,10 +1259,9 @@ fn windows_for(spec: &AggSpec, t: i64, out: &mut [i64; MAX_WIN_PER_EVENT]) -> us
     let mut n = 0;
     let mut k = t.checked_div_euclid(step).unwrap_or(0);
     // Bound the walk to MAX_WIN_PER_EVENT iterations: the overlapping windows for a
-    // point are the contiguous top-most `ceil(size/step)` starts, which activation
-    // rejects when it exceeds the cap (see `build_spec`). Capping the loop keeps an
-    // extreme size/step ratio from monopolising the cooperative lane even if a spec
-    // slipped through.
+    // point are the contiguous top-most `ceil(size/step)` starts, within the
+    // pane budget `ingest` holds every spec to (`PaneBudget`). Capping the loop
+    // keeps the walk bounded all the same.
     let mut iters = 0;
     while k >= 0 && iters < MAX_WIN_PER_EVENT {
         let w = k.wrapping_mul(step);
@@ -1293,6 +1361,20 @@ pub fn ingest<F: FnMut(&[u8])>(
     ) {
         return Err(AggError::BadTrigger);
     }
+    if spec.window_size <= 0
+        || spec.window_step < 0
+        || spec.window_step > spec.window_size
+        || spec.lateness < 0
+        || spec.correction_horizon < 0
+        || agg_panes_needed(
+            spec.window_size,
+            spec.step(),
+            spec.lateness,
+            spec.correction_horizon,
+        ) > MAX_PANES as i64
+    {
+        return Err(AggError::PaneBudget);
+    }
 
     // Decode the event.
     let mut fields = [Field {
@@ -1326,16 +1408,26 @@ pub fn ingest<F: FnMut(&[u8])>(
     if t < 0 {
         return Err(AggError::BadTime);
     }
-    // Per-operator selected values for this event (Count ignores the value).
+    // Per-operator: whether its filter takes this event, and if so the value it
+    // selects (Count ignores the value). A skipped operator's selector is not
+    // run, so it may read fields only the events it takes carry.
+    let mut take = [false; MAX_OPS];
     let mut vals = [0i64; MAX_OPS];
     let mut k = 0;
     while k < spec.ops.len() {
-        vals[k] = match spec.ops[k].kind {
-            AggOp::Count => 0,
-            _ => agg_as_int(
-                eval(spec.ops[k].selector, &ev, spec.ops[k].sel_cost).map_err(AggError::Eval)?,
-            )?,
-        };
+        let op = spec.ops[k];
+        take[k] = op.predicate.is_empty()
+            || match eval(op.predicate, &ev, op.pred_cost).map_err(AggError::Eval)? {
+                Value::Bool(b) => b,
+                Value::Null => false,
+                _ => return Err(AggError::BadType),
+            };
+        if take[k] {
+            vals[k] = match op.kind {
+                AggOp::Count => 0,
+                _ => agg_as_int(eval(op.selector, &ev, op.sel_cost).map_err(AggError::Eval)?)?,
+            };
+        }
         k += 1;
     }
 
@@ -1347,32 +1439,78 @@ pub fn ingest<F: FnMut(&[u8])>(
     }
     let watermark = state.max_event_time.saturating_sub(spec.lateness);
 
-    // Resolve (or open) the lane for this key.
+    // Close what the new watermark closes BEFORE routing: the event belongs
+    // only to windows ending after it, so this changes no pane's contents, and
+    // the panes and lanes it frees are free for this event's windows.
+    finalize_and_gc(state, spec, watermark, &mut emit)?;
+
+    // Resolve (or open) the lane for this key: a released slot first, then a
+    // new one, while fewer than the ceiling are held.
     let lane_idx = match state.find_lane(key_is_int, key_int, key_bytes) {
         Some(i) => Some(i),
         None => {
-            if state.lane_count < MAX_LANES && (state.lane_count as u32) < spec.max_lanes {
-                let i = state.lane_count;
-                let lane = &mut state.lanes[i];
-                *lane = Lane::empty();
-                lane.active = true;
-                lane.key_is_int = key_is_int;
-                lane.key_int = key_int;
-                if !key_is_int {
-                    // Length was checked <= KEY_CAP above, so this copies the whole
-                    // key — never a truncating prefix.
-                    let n = key_bytes.len();
-                    lane.key[..n].copy_from_slice(&key_bytes[..n]);
-                    lane.key_len = n;
+            let held = state.lanes[..state.lane_count]
+                .iter()
+                .filter(|l| l.active)
+                .count();
+            let free = state.lanes[..state.lane_count]
+                .iter()
+                .position(|l| !l.active);
+            let slot = match free {
+                Some(i) => Some(i),
+                None if state.lane_count < MAX_LANES => Some(state.lane_count),
+                None => None,
+            };
+            match slot {
+                Some(i) if (held as u32) < spec.max_lanes => {
+                    let lane = &mut state.lanes[i];
+                    *lane = Lane::empty();
+                    lane.active = true;
+                    lane.key_is_int = key_is_int;
+                    lane.key_int = key_int;
+                    if !key_is_int {
+                        // Length was checked <= KEY_CAP above, so this copies the
+                        // whole key — never a truncating prefix.
+                        let n = key_bytes.len();
+                        lane.key[..n].copy_from_slice(&key_bytes[..n]);
+                        lane.key_len = n;
+                    }
+                    lane.refused_at = state.refused[refused_bucket(key_is_int, key_int, key_bytes)];
+                    if i == state.lane_count {
+                        state.lane_count += 1;
+                    }
+                    Some(i)
                 }
-                state.lane_count += 1;
-                Some(i)
-            } else {
-                state.lane_overflows += 1;
-                None
+                _ => {
+                    state.lane_overflows += 1;
+                    // Remember the refusal: a lane this key takes later must
+                    // not answer a window holding this event as if it were
+                    // all there.
+                    let b = refused_bucket(key_is_int, key_int, key_bytes);
+                    state.refused[b] = state.refused[b].max(t);
+                    None
+                }
             }
         }
     };
+
+    // No lane: the key is answered all the same, each of its open windows
+    // with its state absent, so a consumer can tell an aggregate that was
+    // not kept from one that was.
+    if lane_idx.is_none() {
+        let mut wins = [0i64; MAX_WIN_PER_EVENT];
+        let nw = windows_for(spec, t, &mut wins);
+        let key_val = if key_is_int {
+            Value::Int(key_int)
+        } else {
+            Value::Bytes(key_bytes)
+        };
+        for &w in &wins[..nw] {
+            if w.saturating_add(spec.window_size) > watermark {
+                emit_absent(spec, key_val, w, &mut emit)?;
+            }
+        }
+    }
 
     if let Some(i) = lane_idx {
         // Route the event into every window it belongs to (one for tumbling,
@@ -1383,15 +1521,16 @@ pub fn ingest<F: FnMut(&[u8])>(
         while wi < nw {
             let w = wins[wi];
             wi += 1;
-            let finalized = w <= state.lanes[i].finalized_high;
-            if finalized {
+            // Closed for every key once the watermark reaches its end.
+            let closed = w.saturating_add(spec.window_size) <= watermark;
+            if closed {
                 // Late data on a finalized window: fold a retractable correction
                 // and re-emit if the pane is still retained and within horizon;
                 // otherwise drop + audit.
                 let within = t >= watermark.saturating_sub(spec.correction_horizon);
                 match state.lanes[i].find_pane(w) {
                     Some(pi) if within => {
-                        fold_pane(state, spec, i, pi, &vals, true);
+                        fold_pane(state, spec, i, pi, &take, &vals, true);
                         state.corrections += 1;
                         emit_pane(state, spec, i, pi, &mut emit)?;
                     }
@@ -1412,7 +1551,7 @@ pub fn ingest<F: FnMut(&[u8])>(
                 };
                 match pane {
                     Some(pi) => {
-                        fold_pane(state, spec, i, pi, &vals, false);
+                        fold_pane(state, spec, i, pi, &take, &vals, false);
                         // Explicit trigger: `Continuous` early-fires the pane's
                         // running partial every event; `OnCount(n)` fires every
                         // `n` events (resetting the pane counter). The on-close
@@ -1489,13 +1628,16 @@ fn fold_pane(
     spec: &AggSpec,
     li: usize,
     pi: usize,
+    take: &[bool; MAX_OPS],
     vals: &[i64; MAX_OPS],
     retractable_only: bool,
 ) {
     let ck = coll_op_index(spec);
     let mut k = 0;
     while k < spec.ops.len() {
-        if Some(k) == ck {
+        if !take[k] {
+            // Its filter skipped this event: nothing to fold or to freeze.
+        } else if Some(k) == ck {
             if retractable_only {
                 // Non-retractable: freeze and audit rather than mutate a
                 // result that has already been emitted.
@@ -1541,14 +1683,11 @@ fn finalize_and_gc<F: FnMut(&[u8])>(
             }
             li += 1;
         }
-        let Some((w, li, pi)) = best else { break };
+        let Some((_, li, pi)) = best else { break };
         // Finalized only once its final has been emitted: a failed emit leaves
         // the pane open, so the next pass emits it again rather than never.
         emit_pane(state, spec, li, pi, emit)?;
         state.lanes[li].panes[pi].finalized = true;
-        if w > state.lanes[li].finalized_high {
-            state.lanes[li].finalized_high = w;
-        }
     }
 
     // Reclaim finalized panes that can receive no further corrections.
@@ -1562,6 +1701,12 @@ fn finalize_and_gc<F: FnMut(&[u8])>(
                 state.lanes[li].panes[pi] = Pane::empty();
             }
             pi += 1;
+        }
+        // A lane with no pane left holds nothing a later event needs: every
+        // window it had is closed for every key. Release it for another key.
+        let lane = &state.lanes[li];
+        if lane.active && !lane.panes.iter().any(|p| p.used) {
+            state.lanes[li] = Lane::empty();
         }
         li += 1;
     }
@@ -1584,6 +1729,16 @@ fn emit_pane<F: FnMut(&[u8])>(
     let lane = &state.lanes[lane_idx];
     let pane = &lane.panes[pane_idx];
     let window_start = pane.window_start;
+    let key_val = if lane.key_is_int {
+        Value::Int(lane.key_int)
+    } else {
+        Value::Bytes(&lane.key[..lane.key_len])
+    };
+    // The window may hold an event of this key that found no lane: absent,
+    // never a short count.
+    if window_start <= lane.refused_at {
+        return emit_absent(spec, key_val, window_start, cb);
+    }
 
     // state message: op i -> field (i+1) = Int(value).
     let mut state_fields = [Field {
@@ -1623,7 +1778,45 @@ fn emit_pane<F: FnMut(&[u8])>(
     let state_msg = Message {
         fields: &state_fields[..spec.ops.len()],
     };
+    emit_ctx(spec, key_val, window_start, &state_msg, cb)?;
+    state.arith_overflows = state.arith_overflows.saturating_add(withheld);
+    Ok(())
+}
 
+/// Answer key `key`'s window `window_start` with every operator absent: the
+/// key found no lane, or the window may hold an event of it that did, so
+/// what was kept is not the whole window. Delivered so the absence is
+/// seen, never mistaken for an aggregate that was not there to emit.
+fn emit_absent<F: FnMut(&[u8])>(
+    spec: &AggSpec,
+    key: Value,
+    window_start: i64,
+    cb: &mut F,
+) -> Result<(), AggError> {
+    let mut state_fields = [Field {
+        number: 0,
+        value: Value::Null,
+    }; MAX_OPS];
+    let mut k = 0;
+    while k < spec.ops.len() {
+        state_fields[k].number = (k + 1) as u32;
+        k += 1;
+    }
+    let state_msg = Message {
+        fields: &state_fields[..spec.ops.len()],
+    };
+    emit_ctx(spec, key, window_start, &state_msg, cb)
+}
+
+/// Project `ctx = {key, state, window}` through the emit bytecode and deliver
+/// the encoded frame to `cb`.
+fn emit_ctx<F: FnMut(&[u8])>(
+    spec: &AggSpec,
+    key: Value,
+    window_start: i64,
+    state_msg: &Message,
+    cb: &mut F,
+) -> Result<(), AggError> {
     // window message: start=1, end=2.
     let window_fields = [
         Field {
@@ -1640,19 +1833,14 @@ fn emit_pane<F: FnMut(&[u8])>(
     };
 
     // ctx = {1: key, 2: state, 3: window}.
-    let key_val = if lane.key_is_int {
-        Value::Int(lane.key_int)
-    } else {
-        Value::Bytes(&lane.key[..lane.key_len])
-    };
     let ctx_fields = [
         Field {
             number: 1,
-            value: key_val,
+            value: key,
         },
         Field {
             number: 2,
-            value: Value::Msg(&state_msg),
+            value: Value::Msg(state_msg),
         },
         Field {
             number: 3,
@@ -1670,7 +1858,6 @@ fn emit_pane<F: FnMut(&[u8])>(
             let mut scratch = [0u8; 256];
             let n = encode_frame(&builder.message(), &mut scratch).map_err(AggError::Emit)?;
             cb(&scratch[..n]);
-            state.arith_overflows = state.arith_overflows.saturating_add(withheld);
             Ok(())
         }
         Ok(EvalResult::Scalar(_)) => Err(AggError::Emit(PipeError::NotConstructed)),

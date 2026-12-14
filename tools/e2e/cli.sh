@@ -109,8 +109,8 @@ K=$(cli compile "$AS" 'order:Order' 'order.customer_id' 2>/dev/null)
 T=$(cli compile "$AS" 'order:Order' 'order.created_at' 2>/dev/null)
 A=$(cli compile "$AS" 'order:Order' 'order.amount' 2>/dev/null)
 E=$(cli compile "$AS" 'ctx:Ctx' 'CustomerTotal{ customer_id: ctx.key, order_count: ctx.state.order_count, gross_total: ctx.state.gross_total, window_start: ctx.window.start, window_end: ctx.window.end }' 2>/dev/null)
-got=$(cli agg 100 10 64 0 0 "$K" "$T" "$E" '0:' "1:$A" 2>/dev/null)
-want=64000000000000000a00000000000000400000000000000000000000000000000000000008000500010100000014080005000102000000144d000500010100000012010000000500020200000001000000120200000005000202000000020000001203000000050002030000000100000012040000000500020300000002000000120500000013020000000108000500010300000014
+got=$(cli agg 100 10 64 0 0 close "$K" "$T" "$E" '0:' "1:$A" 2>/dev/null)
+want=64000000000000000a00000000000000400000000000000000000000000000000000000008000500010100000014080005000102000000144d00050001010000001201000000050002020000000100000012020000000500020200000002000000120300000005000203000000010000001204000000050002030000000200000012050000001302000000000001080005000103000000140000
 if [ "$got" = "$want" ]; then
   ok "cli agg reproduces the pinned agg_ir container"
 else
@@ -121,19 +121,35 @@ fi
 # and a pane holds one collection cell, so a second Distinct/TopK/Quantile is
 # refused here rather than by the engine at load.
 # The same container with TopK(3) in Sum's place. The operator section is its
-# tail — `02` operators, Count (`00`, empty selector `0000`), then Sum (`01`)
-# with its selector — and TopK writes `06` followed by k as a u16 LE, `0300`.
-ops_sum=020000000108000500010300000014
-ops_topk=0200000006030008000500010300000014
+# tail — `02` operators, Count (`00`, empty selector `0000`, no filter `0000`),
+# then Sum (`01`) with its selector and no filter — and TopK writes `06`
+# followed by k as a u16 LE, `0300`. A close trigger writes no bytes.
+ops_sum=02000000000001080005000103000000140000
+ops_topk=020000000000060300080005000103000000140000
 want_topk=${want%"$ops_sum"}$ops_topk
 [ "${want%"$ops_sum"}" != "$want" ] || no "cli agg topk" "the pinned container no longer ends in its operators"
-got=$(cli agg 100 10 64 0 0 "$K" "$T" "$E" '0:' "6/3:$A" 2>/dev/null)
+got=$(cli agg 100 10 64 0 0 close "$K" "$T" "$E" '0:' "6/3:$A" 2>/dev/null)
 if [ "$got" = "$want_topk" ]; then
   ok "cli agg writes a TopK's k after its kind"
 else
   no "cli agg topk" "want '$want_topk', got '$got'"
 fi
-got=$(cli agg 100 10 64 0 0 "$K" "$T" "$E" "5:$A" "6/3:$A" 2>/dev/null)
+# The trigger is the container's tail: `count/2` writes `02` then 2 as a u32
+# LE. A filter is the IR after the selector, so Sum filtered by its own
+# selector's program carries it twice.
+got=$(cli agg 100 10 64 0 0 count/2 "$K" "$T" "$E" '0:' "1:$A" 2>/dev/null)
+[ "$got" = "${want}0202000000" ] && ok "cli agg writes a count trigger after the operators" \
+  || no "cli agg trigger" "got='$got'"
+ops_filtered=${ops_sum%0000}${ops_sum:14:20}
+got=$(cli agg 100 10 64 0 0 close "$K" "$T" "$E" '0:' "1:$A:$A" 2>/dev/null)
+[ "$got" = "${want%"$ops_sum"}$ops_filtered" ] && ok "cli agg writes an operator's filter after its selector" \
+  || no "cli agg filter" "want '${want%"$ops_sum"}$ops_filtered', got '$got'"
+got=$(cli agg 100 10 64 0 0 hourly "$K" "$T" "$E" '0:' "1:$A" 2>/dev/null)
+case "$got" in
+  error*) ok "cli agg refuses an unknown trigger" ;;
+  *) no "cli agg bad trigger" "got='$got'" ;;
+esac
+got=$(cli agg 100 10 64 0 0 close "$K" "$T" "$E" "5:$A" "6/3:$A" 2>/dev/null)
 case "$got" in
   "error: at most one distinct (5), topk (6) or quantile (7) operator"*)
     ok "cli agg refuses a second collection operator" ;;
@@ -147,10 +163,16 @@ esac
 # or signature against it breaks. The encoder is held to prost-produced digests
 # by the corpus suite (`tests/harness/tests/chronicle_cli.rs`); this asserts the
 # whole chain end to end, through the real .fmod.
+#
+# 2026-12-14: the header digest moved to field 6, the Expression lost its
+# environment and the Transformation was renumbered, so both digests moved.
+# Each new pin was checked outside the encoder: the artefact decodes under
+# proto/ with `protoc --decode`, and `protoc --encode` of that text with the
+# digest removed hashes to the pin.
 got=$(cli seal 'commerce.Order{customer_id:str@2}' 'order:commerce.Order' \
         'order.customer_id' 'commerce' 'customer_key' 'order' 'commerce.Order' 'string' \
         2>/dev/null | head -1)
-want=3897058998c0f47a796e5af68a712ab269345fd39d347b1b098bcf061e349e92
+want=08a4914ccf417ddcc2acb2d75774cdb4607ccd5f775eebd5eab286e55a19ccd4
 if [ "$got" = "$want" ]; then
   ok "cli seal produces the pinned Expression digest"
 else
@@ -161,7 +183,7 @@ fi
 got=$(cli seal-tf 'commerce.Order{id:str@1};commerce.Norm{id:str@1}' 'order:commerce.Order' \
         'commerce.Norm{ id: order.id }' 'commerce' 'normalize' 'commerce.Order' 'commerce.Norm' \
         2>/dev/null | head -1)
-if [ "$got" = "98cd1aa6b3c8e9cacc7deef29cd72134c799c58eebcee1ad80f6535c57189f1d" ]; then
+if [ "$got" = "183428f3b522834a81313da68aa27e5499d7a6ed44053e46f5409a915282689c" ]; then
   ok "cli seal-tf produces the pinned Transformation digest"
 else
   no "cli seal-tf" "digest='$got'"

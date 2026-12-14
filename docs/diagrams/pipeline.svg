@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="920" height="420" viewBox="0 0 920 420" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
   <title id="t">One record through the pipeline module</title>
-  <desc id="d">Left to right: a record arrives as bytes or as a record frame. The optional decode program parses bytes into a frame. The version selector, field 255, picks one of up to eight loaded versions, or the default. The selected version's stages run in order, each a compute, decision or map stage, each stage's constructed message serialised as the next one's input. The optional encode program renders the result as wire bytes. A record naming a version the instance does not hold is refused and counted, and its exchange is answered 503. A failing stage takes its failure route if it has one; otherwise the record fails, is counted, and its exchange is answered 500. The control port adds, flips and removes versions while the instance runs.</desc>
+  <desc id="d">Left to right: a record arrives as bytes or as a record frame. The optional decode program parses bytes into a frame. The version selector, field 255, picks one of up to eight loaded versions, or the default. The selected version's stages run in order, each a compute, decision, map or guard stage, each stage's constructed message serialised as the next one's input. The optional encode program renders the result as wire bytes. A record naming a version the instance does not hold is refused and counted, and its exchange is answered 503. A failing stage takes its failure route if it has one; otherwise the record fails, is counted, and its exchange is answered 500. The control port adds, flips and removes versions while the instance runs.</desc>
 
   <style>
     .band  { fill: #7d8590; font-size: 11px; letter-spacing: 2.2px; text-anchor: middle; }
@@ -43,15 +43,18 @@
   <text class="sub" x="384" y="177">or the default</text>
   <rect class="core" x="474" y="112" width="276" height="86" rx="6"/>
   <text class="corename" x="612" y="134">STAGES</text>
-  <rect class="box" x="488" y="148" width="76" height="36" rx="4"/>
-  <text class="sub" x="526" y="164">compute</text>
-  <text class="tag" x="526" y="178">kind 00</text>
-  <rect class="box" x="574" y="148" width="76" height="36" rx="4"/>
-  <text class="sub" x="612" y="164">decision</text>
-  <text class="tag" x="612" y="178">kind 01</text>
-  <rect class="box" x="660" y="148" width="76" height="36" rx="4"/>
-  <text class="sub" x="698" y="164">map</text>
-  <text class="tag" x="698" y="178">kind 02</text>
+  <rect class="box" x="484" y="148" width="59" height="36" rx="4"/>
+  <text class="sub" x="513.5" y="164">compute</text>
+  <text class="tag" x="513.5" y="178">kind 00</text>
+  <rect class="box" x="549" y="148" width="59" height="36" rx="4"/>
+  <text class="sub" x="578.5" y="164">decision</text>
+  <text class="tag" x="578.5" y="178">kind 01</text>
+  <rect class="box" x="614" y="148" width="59" height="36" rx="4"/>
+  <text class="sub" x="643.5" y="164">map</text>
+  <text class="tag" x="643.5" y="178">kind 02</text>
+  <rect class="box" x="679" y="148" width="59" height="36" rx="4"/>
+  <text class="sub" x="708.5" y="164">guard</text>
+  <text class="tag" x="708.5" y="178">kind 03</text>
   <rect class="box" x="778" y="112" width="124" height="86" rx="6"/>
   <text class="name" x="840" y="143">ENCODE</text>
   <text class="sub" x="840" y="161">ser program</text>

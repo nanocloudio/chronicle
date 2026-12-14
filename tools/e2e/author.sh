@@ -71,7 +71,10 @@ fi
 agg=$(cli author "$(hex_of examples/authoring/customer_totals.plan)" 2>/dev/null | head -1)
 aggname=${agg%% *}
 aggdigest=${agg##* }
-PINNED_AGG=09f2d3c2a61cce57ee695af86402ec1cee5c013ba035018ad0b210b12d69c005
+# 2026-12-15: customer_totals.plan's lateness went from 2000 to 200, so a lane
+# needs no more window panes than the engine holds; that sealed watermark
+# value is the only change behind this pin and PINNED_AGG_PLAN below.
+PINNED_AGG=1ccbc5caf3265835af947a9100fa78e142665f219345402b593f823daae4f62a
 if [ "$aggname" = "customer_totals" ] && [ "$aggdigest" = "$PINNED_AGG" ]; then
   ok "the aggregation digest matches its pinned digest (emit context included)"
 else
@@ -84,14 +87,20 @@ fi
 #
 # Every kind in this document is pinned. Each artefact kind seals a
 # DIFFERENT field set — its own capability string, and per-kind metadata like
-# rule names/priorities/explain and stage target kinds — so a kind matching is
+# rule names and stage target kinds — so a kind matching is
 # a real statement about the whole path, not a coincidence.
 #
 # A pinned digest changes only when sealing is meant to change. Regenerate it
 # from `chronicle author <plan_hex>` and review the difference before pinning.
-PINNED_IS_LARGE=e3d22a05ad69b7499282c461cabac4b090b342da76910361d998dedec53a0bea
-PINNED_NORMALIZE=0d3d0186abf2c3e0e3627a836f0b56d14a6879fdc1e26179620ba5e0068aa020
-PINNED_ROUTE=0e2fdd68e4089fd50fc71e55c3b291d4d10e367cdadd43b3ec250681e9c726fb
+#
+# 2026-12-14: every pin moved. The header digest went to field 6; the
+# Expression lost its environment, the Transformation was renumbered and the
+# Decision lost `explain`; a Plan now lists its artefacts' capabilities
+# (field 11); customer_totals.plan dropped `guard`. The expression pin equals
+# the `seal` digest above, which protoc reproduces independently (cli.sh).
+PINNED_IS_LARGE=65a2d063473e1ec3b963c738927f69f08d8a0bce3b1419bafc30e73e6f6ce03b
+PINNED_NORMALIZE=b5ab26eb03caccd32ff7d3a3dc46a0a9345a3afbdbfa9866df7dd00f4713c805
+PINNED_ROUTE=951a3db2e5b17c20a7eeab88073cb2b74cb777da509ad91b4535b8cb6bbf4d42
 
 dev_all=$(cli author "$DOC" 2>/dev/null)
 dev_is_large=$(echo "$dev_all" | awk '$1=="is_large"{print $2}')
@@ -123,7 +132,7 @@ PINNED_PROCESS_D=46dd62f40bbced6cdafd120c2ade821005d2f0bf8ae91c4f1704f35f2ba2af4
 # resource bindings the deployment must satisfy, and the entry points. Pinning
 # it means one document always seals to one plan, so a registry reference to
 # that plan stays valid.
-PINNED_PLAN=f6be1b659382544f9270d6689d087c259877085a61caf3326cfdcbaf2d1bc517
+PINNED_PLAN=70b4fa18ddb14703467e051559ad674f8d9d93474441bde95d1219053fa900f6
 dev_plan=$(echo "$dev_all" | awk '$1=="PLAN"{print $2}')
 [ "$dev_plan" = "$PINNED_PLAN" ] \
   && ok "the sealed PLAN digest matches its pinned digest" \
@@ -131,7 +140,7 @@ dev_plan=$(echo "$dev_all" | awk '$1=="PLAN"{print $2}')
 
 # ...and for the aggregation document too, whose plan contains an Aggregation
 # ref rather than a pipeline — a different ref field in the sealed encoding.
-PINNED_AGG_PLAN=40c3ac7e38c8023649e3748bc42a95ec3e35358584766caab7eca09f7a8bb4ea
+PINNED_AGG_PLAN=ecbaff9106cda7892cf9c4840cd1fa102b7f25b51362ec9d1743b89003e378e2
 dev_agg_plan=$(cli author "$(hex_of examples/authoring/customer_totals.plan)" 2>/dev/null | awk '$1=="PLAN"{print $2}')
 [ "$dev_agg_plan" = "$PINNED_AGG_PLAN" ] \
   && ok "the aggregation plan digest matches its pinned digest" \

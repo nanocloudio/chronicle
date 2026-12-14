@@ -32,7 +32,7 @@ message Stage {
   string name = 1;
 
   oneof action {
-    // Invoke a named Transformation or Decision, or a map stage's Expression.
+    // Invoke a named Transformation, Decision or Aggregation, or a map stage's Expression.
     Call call = 2;
     // Interact with a named Resource (external action; the only I/O surface).
     Effect effect = 3;
@@ -41,9 +41,10 @@ message Stage {
   // Inputs to this stage, by name, referencing earlier stage outputs or ports.
   repeated Argument arguments = 4;
 
-  // The stage to continue from when this one fails (failure routing). The
-  // pipeline runtime honours it (the stage table's route byte), but `.plan`
-  // authoring does not produce it, so a sealed Pipeline never carries it.
+  // The name of a later stage to continue from when this one fails (failure
+  // routing): the plan's `else`. The stage routed to is handed what this one
+  // read, so it reads the same type, and both run in one compute run, since
+  // the route is an index into one instance's stage table.
   string on_failure = 5;
 
   // A MAP stage: the Call's Expression (params: element, record; bool result)

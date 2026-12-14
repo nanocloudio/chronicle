@@ -2,12 +2,16 @@
 // Normative basis: OCI artefact distribution. The Plan message is the
 // canonical manifest; the packed OCI artefact (fluxor media types) carries this
 // manifest plus the referenced artefact/descriptor/bytecode blobs by digest.
+//
+// Activation (modules/common/activation_core.rs) recomputes the digest, checks a
+// signature against the runtime's trusted signers, then resolves dependencies
+// and pinned artefact references, checks required capabilities and confirms the
+// required bindings, refusing at the first step that fails.
 syntax = "proto3";
 
 package chronicle.v1;
 
 import "chronicle/v1/common.proto";
-import "chronicle/v1/resource.proto";
 
 message Plan {
   ArtefactHeader header = 1;  // kind = ARTEFACT_KIND_PLAN
@@ -64,19 +68,4 @@ message Signature {
   string algorithm = 1;   // e.g. "ed25519"
   bytes signature = 2;    // over the plan's content_digest
   bytes signer = 3;       // the signer's 32-byte Ed25519 public key
-}
-
-// Activation is a sequence, not a message: the runtime recomputes the digest,
-// checks the signature against its trusted signers, resolves dependencies and
-// pinned artefact references, checks required capabilities and confirms the
-// required bindings, refusing at the first step that fails
-// (modules/common/activation_core.rs). This message would record the result for
-// audit and rollback; no toolchain writes it and no runtime reads it.
-message ResolvedActivation {
-  Digest plan = 1;
-  repeated Digest resolved_dependencies = 2;
-  repeated string satisfied_capabilities = 3;
-  repeated ResourceBinding bindings = 4;
-  Digest supersedes = 5;   // prior active plan digest to drain
-  uint64 activation_barrier_index = 6; // log-index barrier (Clustor)
 }

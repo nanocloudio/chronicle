@@ -1,0 +1,43 @@
+// An aggregation a pipeline calls, lowered all the way to a runnable graph.
+//
+// `chronicle graph` compiles the aggregation into the IR container the
+// `aggregation` module loads, so the window, the operators, their filters and
+// the trigger are all stated here, in the document, and nowhere else.
+// `tools/e2e/plan-aggregation.sh` runs the graph it lowers to: the same events
+// and window as `tools/e2e/aggregation.sh`, with the sum filtered to orders
+// under 500.
+plan commerce.windowed_totals {
+
+  message commerce.Order {
+    customer_id: string = 1;
+    created_at: int = 2;
+    amount: int = 3;
+  }
+  message commerce.CustomerTotal {
+    customer_id: string = 1;
+    order_count: int = 2;
+    gross_total: int = 3;
+    window_start: int = 4;
+    window_end: int = 5;
+  }
+
+  aggregation customer_totals(order: commerce.Order) -> commerce.CustomerTotal {
+    key order.customer_id;
+    event_time order.created_at;
+    window tumbling 100;
+    lateness 10;
+    lanes 64;
+    operator order_count = count;
+    operator gross_total = sum(order.amount) where order.amount < 500;
+    emit commerce.CustomerTotal { customer_id: ctx.key, order_count: ctx.state.order_count, gross_total: ctx.state.gross_total, window_start: ctx.window.start, window_end: ctx.window.end };
+  }
+
+  pipeline totals(order: commerce.Order) -> commerce.CustomerTotal {
+    call t = customer_totals(order);
+    return t;
+  }
+
+  entry totals = totals;
+
+  provenance revision "example" toolchain "chronicle";
+}

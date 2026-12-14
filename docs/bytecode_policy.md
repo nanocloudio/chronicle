@@ -210,7 +210,8 @@ A new artefact kind must:
 4. Change the dataflow only as a module instance of its own. The fence is about control
    flow *inside* a program. A kind that takes one record and makes one record,
    such as a decision or a map, chooses a *value*, not a *path*, so it may run as
-   a pipeline stage beside compute (stage kinds `01` and `02`). A construct that
+   a pipeline stage beside compute (stage kinds `01` and `02`; a guard, `03`,
+   passes the record on or fails the stage). A construct that
    chooses where a record goes, or sends it to more than one place, is a module
    instance of its own, never a stage. Today only an effect does that. Failure routing
    (`on_failure`) is the one exception, and it stays inside one instance's stage

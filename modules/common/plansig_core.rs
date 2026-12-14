@@ -17,7 +17,7 @@
 //
 // Recomputation works by STRIPPING rather than re-encoding. The digest is
 // defined over the plan's canonical encoding with the header's `content_digest`
-// (field 1.7) cleared and every detached signature (field 14) omitted. So the
+// (field 1.6) cleared and every detached signature (field 14) omitted. So the
 // pre-digest bytes are recovered by copying every other field through
 // byte-for-byte — a re-encode could perturb bytes it was only meant to pass on,
 // and would silently disagree with the host on anything this file did not model.
@@ -31,7 +31,7 @@
 const F_HEADER: u32 = 1;
 const F_SIGNATURES: u32 = 14;
 /// Header field number of the content digest (`artefact_core::pb_header`).
-const F_HEADER_DIGEST: u32 = 7;
+const F_HEADER_DIGEST: u32 = 6;
 /// `Digest { algorithm = 1, value = 2 }`.
 const F_DIGEST_ALGORITHM: u32 = 1;
 const F_DIGEST_VALUE: u32 = 2;

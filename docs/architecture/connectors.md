@@ -69,8 +69,12 @@ unknown word, or a method that opens a session (`CONNECT`), refuses the
 binding. A value led by `#` is numeric and is emitted unquoted, because a
 provider's integer param rejects a quoted number. Bindings are joined by `|`,
 so `|`, `,`, `;` and `=` cannot appear inside a value. The operation after the
-resource name (`.put` above) is recorded in the sealed stage but does not choose
-the method; `<method>` does. No binding names a port:
+resource name (`.put` above) is recorded in the sealed stage. Where the
+resource declares a contract (see
+[authoring.md](../guides/authoring.md#resource-contracts-and-imports)), the
+operation's method is the one asked: `<method>` may be left empty to take it,
+and a binding stating a different one is refused. Where it declares none,
+`<method>` alone chooses the method and must be given. No binding names a port:
 every provider takes requests on `request_in` and answers on `response_out`.
 
 The graph lowering ([`graph_lower_core.rs`](../../modules/common/graph_lower_core.rs))

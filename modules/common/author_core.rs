@@ -263,11 +263,38 @@ pub const MAX_RULE: usize = 32;
 /// the other does too.
 pub const MAX_PIPELINE_STAGES: usize = 16;
 
+/// `requires` and `ensures` guards on one transformation, together. Shared by
+/// `author` and `graph` like [`MAX_PIPELINE_STAGES`].
+pub const MAX_GUARDS: usize = 4;
+
+/// `error:` for a transformation with more than [`MAX_GUARDS`] guards.
+fn too_many_guards(out: &mut [u8]) -> (usize, i32) {
+    (
+        append(out, 0, b"error: too many guards on one transformation\n"),
+        1,
+    )
+}
+
+/// Operations one resource contract declares.
+pub const MAX_RESOURCE_OPS: usize = 8;
+
 /// `error:` for a pipeline declaring more than [`MAX_PIPELINE_STAGES`].
 fn too_many_stages(out: &mut [u8]) -> (usize, i32) {
     let mut p = append(out, 0, b"error: a pipeline declares at most ");
     p = append_u32(out, p, MAX_PIPELINE_STAGES as u32);
     (append(out, p, b" stages\n"), 1)
+}
+
+/// Stages one pipeline lowers to, each transformation's guards counted as
+/// stages of their own. `author` counts them as `graph` lowers them, so a
+/// pipeline one accepts the other does too.
+pub const MAX_LOWERED_STAGES: usize = 2 * MAX_PIPELINE_STAGES;
+
+/// `error:` for a pipeline lowering to more than [`MAX_LOWERED_STAGES`].
+fn too_many_lowered(out: &mut [u8]) -> (usize, i32) {
+    let mut p = append(out, 0, b"error: a pipeline lowers to at most ");
+    p = append_u32(out, p, MAX_LOWERED_STAGES as u32);
+    (append(out, p, b" stages, its guards counted\n"), 1)
 }
 
 /// `error:` for a run of compute and map stages longer than one pipeline instance
@@ -279,8 +306,8 @@ fn run_too_long(out: &mut [u8]) -> (usize, i32) {
 }
 
 /// `error:` for a stage calling a plain expression. An expression yields a
-/// value, not a record, so a stage calls a transformation, map or decision,
-/// or names a resource.
+/// value, not a record, so a stage calls a transformation, map, decision or
+/// aggregation, or names a resource.
 fn stage_calls_expression(out: &mut [u8], target: &[u8]) -> (usize, i32) {
     let mut p = append(out, 0, b"error: stage calls expression '");
     p = append(out, p, target);
@@ -288,7 +315,7 @@ fn stage_calls_expression(out: &mut [u8], target: &[u8]) -> (usize, i32) {
         append(
             out,
             p,
-            b"'; a stage calls a transformation, map or decision, or names a resource\n",
+            b"'; a stage calls a transformation, map, decision or aggregation, or names a resource\n",
         ),
         1,
     )
@@ -445,6 +472,9 @@ pub enum CompileWhy {
     /// A map declaration does not resolve against the schema
     /// ([`map_validate`]); its predicate was never compiled.
     Map,
+    /// A body that must be a predicate type-checked to something other than a
+    /// bool ([`compile_bool`]).
+    NotBool,
 }
 
 /// Compile one CEL body against a schema+params into flat IR, then lower it to
@@ -458,6 +488,182 @@ pub fn compile_one(
 ) -> Result<(usize, u64), CompileWhy> {
     let ilen = celc_compile_auto(schema, params, body, ir).map_err(CompileWhy::Celc)?;
     lower_flat(&ir[..ilen], code).map_err(CompileWhy::Lower)
+}
+
+/// [`compile_one`] for a predicate: the body must type-check to a bool, or it is
+/// refused before it is lowered.
+pub fn compile_bool(
+    schema: &[u8],
+    params: &[u8],
+    body: &[u8],
+    ir: &mut [u8],
+    code: &mut [u8],
+) -> Result<(usize, u64), CompileWhy> {
+    let n = compile_bool_ir(schema, params, body, ir)?;
+    lower_flat(&ir[..n], code).map_err(CompileWhy::Lower)
+}
+
+/// A predicate's flat checked IR, `RET`-terminated: the body must type-check to
+/// a bool.
+pub fn compile_bool_ir(
+    schema: &[u8],
+    params: &[u8],
+    body: &[u8],
+    ir: &mut [u8],
+) -> Result<usize, CompileWhy> {
+    let (n, ty) = celc_compile_ty(schema, params, body, ir).map_err(CompileWhy::Celc)?;
+    if ty != CTy::Bool {
+        return Err(CompileWhy::NotBool);
+    }
+    *ir.get_mut(n)
+        .ok_or(CompileWhy::Lower(LowerError::Overflow))? = ir::RET;
+    Ok(n + 1)
+}
+
+/// Why an aggregation's IR container could not be built: which body failed
+/// and why, or that the container outgrew its buffer.
+pub enum AggIrError {
+    /// `(part, why, body)`: the body (`the key`, `operator 2 where`, …) and its
+    /// span in the document.
+    Body([u8; 24], usize, CompileWhy, Span),
+    TooLarge,
+}
+
+/// An aggregation declaration as the engine's IR container
+/// (`pack_agg_ir_def`): its window, lateness, lanes and horizon, its key,
+/// event-time and emit programs, each operator with its selector and filter,
+/// and its trigger. Every program is compiled to flat checked IR, which the
+/// `aggregation` module lowers at load.
+///
+/// `schema` is the document's schema text at `[..slen]`, and is extended in
+/// place past `slen` with the types `emit` reads; `ir` holds the compiled
+/// programs while they are packed into `out`. Returns the container's length.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat over caller buffers, like the other document builders"
+)]
+pub fn agg_ir_container(
+    src: &[u8],
+    ag: &AggregationDecl,
+    arena: &PlanArena,
+    pkg: &[u8],
+    schema: &mut [u8],
+    slen: usize,
+    ir: &mut [u8],
+    out: &mut [u8],
+) -> Result<usize, AggIrError> {
+    const MAX_OP: usize = 8;
+    let n_ops = ag.n_ops as usize;
+    if n_ops > MAX_OP {
+        return Err(AggIrError::TooLarge);
+    }
+    let body_err = |part: &[u8], why: CompileWhy, at: Span| {
+        let mut b = [0u8; 24];
+        let n = append(&mut b, 0, part);
+        AggIrError::Body(b, n, why, at)
+    };
+    let mut params = [0u8; 256];
+    let plen = plan_params_text(src, ag.param_name, ag.input_type, &mut params)
+        .map_err(|_| AggIrError::TooLarge)?;
+    // `emit` reads `ctx`, whose type is synthesized from the operator set.
+    let elen = plan_agg_emit_schema(src, ag, arena, pkg, schema, slen)
+        .map_err(|_| AggIrError::TooLarge)?;
+    let mut eparams = [0u8; 256];
+    let eplen =
+        plan_agg_emit_params(src, ag, pkg, &mut eparams).map_err(|_| AggIrError::TooLarge)?;
+
+    // Each program's IR lands in `ir` end to end; `spans` says where.
+    let mut used = 0usize;
+    let mut compile =
+        |body: &[u8], emit: bool, filter: bool| -> Result<(usize, usize), CompileWhy> {
+            let dst = ir
+                .get_mut(used..)
+                .ok_or(CompileWhy::Lower(LowerError::Overflow))?;
+            let n = if filter {
+                compile_bool_ir(&schema[..slen], &params[..plen], body, dst)?
+            } else if emit {
+                celc_compile_auto(&schema[..elen], &eparams[..eplen], body, dst)
+                    .map_err(CompileWhy::Celc)?
+            } else {
+                celc_compile_auto(&schema[..slen], &params[..plen], body, dst)
+                    .map_err(CompileWhy::Celc)?
+            };
+            let span = (used, n);
+            used += n;
+            Ok(span)
+        };
+    let key = compile(ag.key.of(src), false, false).map_err(|w| body_err(b"the key", w, ag.key))?;
+    let time = compile(ag.event_time.of(src), false, false)
+        .map_err(|w| body_err(b"the event_time", w, ag.event_time))?;
+    let emit =
+        compile(ag.emit.of(src), true, false).map_err(|w| body_err(b"the emit", w, ag.emit))?;
+    let mut sel = [(0usize, 0usize); MAX_OP];
+    let mut fil = [(0usize, 0usize); MAX_OP];
+    let mut kinds = [(0u8, 0u16); MAX_OP];
+    for k in 0..n_ops {
+        let o = arena.operators[ag.first_op as usize + k];
+        kinds[k] = (agg_kind_to_container(o.kind), o.param as u16);
+        if !o.selector.is_empty() {
+            sel[k] = compile(o.selector.of(src), false, false).map_err(|w| {
+                let mut part = [0u8; 24];
+                let q = append(&mut part, 0, b"operator ");
+                let q = append_u32(&mut part, q, k as u32);
+                let q = append(&mut part, q, b" selector");
+                body_err(&part[..q], w, o.selector)
+            })?;
+        }
+        if !o.filter.is_empty() {
+            fil[k] = compile(o.filter.of(src), false, true).map_err(|w| {
+                let mut part = [0u8; 24];
+                let q = append(&mut part, 0, b"operator ");
+                let q = append_u32(&mut part, q, k as u32);
+                let q = append(&mut part, q, b" where");
+                body_err(&part[..q], w, o.filter)
+            })?;
+        }
+    }
+
+    let at = |(o, n): (usize, usize)| &ir[o..o + n];
+    let mut ops = [PackedIrOp {
+        kind: 0,
+        param: 0,
+        selector: &[],
+        predicate: &[],
+    }; MAX_OP];
+    for k in 0..n_ops {
+        ops[k] = PackedIrOp {
+            kind: kinds[k].0,
+            param: kinds[k].1,
+            selector: at(sel[k]),
+            predicate: at(fil[k]),
+        };
+    }
+    // Non-negative: the parser refuses anything else.
+    let hdr = AggHeader {
+        window_size: ag.window_size_ms,
+        lateness: ag.lateness_ms,
+        max_lanes: ag.max_lanes,
+        window_step: if ag.window_kind == WINDOW_SLIDING {
+            ag.window_step_ms
+        } else {
+            0
+        },
+        correction_horizon: ag.horizon_ms,
+    };
+    let trigger = AggTrigger {
+        kind: ag.trigger_kind,
+        count: ag.trigger_count,
+    };
+    pack_agg_ir_def(
+        out,
+        &hdr,
+        at(key),
+        at(time),
+        at(emit),
+        &ops[..n_ops],
+        trigger,
+    )
+    .map_err(|_| AggIrError::TooLarge)
 }
 
 /// Append why a source did not compile: the refusal's stable name, the source
@@ -522,6 +728,14 @@ pub fn append_compile_why(
             at,
             b"the map's over/count fields, max or result type do not resolve against the schema",
         ),
+        CompileWhy::NotBool => {
+            // The whole body is the culprit, so the place is where it starts.
+            let (line, col) = plan_line_col(text, base);
+            let mut p = append(out, at, b"it must be a bool at line ");
+            p = append_u32(out, p, line as u32);
+            p = append(out, p, b" column ");
+            append_u32(out, p, col as u32)
+        }
     }
 }
 
@@ -652,6 +866,22 @@ pub fn agg_kind_to_op(kind: u8) -> i32 {
         _ => OP_QUANTILE,
     }
 }
+/// A plan operator kind (`plan_core::AGG_*`) as the engine container's kind byte
+/// (`agg_core::agg_op_read`: 0 Count, 1 Sum, 2 Min, 3 Max, 4 Avg, 5 Distinct,
+/// 6 TopK, 7 Quantile). The two numberings differ, as the proto's does from both.
+pub fn agg_kind_to_container(kind: u8) -> u8 {
+    match kind {
+        AGG_COUNT => 0,
+        AGG_SUM => 1,
+        AGG_MIN => 2,
+        AGG_MAX => 3,
+        AGG_AVG => 4,
+        AGG_DISTINCT => 5,
+        AGG_TOPK => 6,
+        _ => 7,
+    }
+}
+
 /// The kind a LOCAL declaration named `symbol` was declared as, or `None`
 /// when the document declares nothing by that name. A map's predicate is
 /// sealed as an Expression; the iteration is the calling Stage's MapSpec.
@@ -671,6 +901,11 @@ pub fn declared_kind(arena: &PlanArena, doc: &Doc, src: &[u8], symbol: &[u8]) ->
             return Some(KIND_DECISION);
         }
     }
+    for i in 0..doc.n_aggregations {
+        if arena.aggregations[i].name.of(src) == symbol {
+            return Some(KIND_AGGREGATION);
+        }
+    }
     if find_map(arena, doc, src, symbol).is_some() {
         return Some(KIND_EXPRESSION);
     }
@@ -687,6 +922,594 @@ pub fn local_target<'a>(target: &'a [u8], pkg: &[u8]) -> Option<&'a [u8]> {
     } else {
         None
     }
+}
+
+/// A transformation's guards: `requires` names, then `ensures` names.
+pub fn n_guards(f: &FnDecl) -> usize {
+    f.n_requires as usize + f.n_ensures as usize
+}
+
+/// Guard `k` of `f` (its `requires` first, then its `ensures`): the
+/// expression it names, and whether it is an `ensures`. The expression must
+/// be one this document declares, take the type it guards (the input for
+/// `requires`, the output for `ensures`) and yield a bool; `Err(ensures)`
+/// says it does not.
+pub fn guard_decl(
+    arena: &PlanArena,
+    doc: &Doc,
+    src: &[u8],
+    f: &FnDecl,
+    k: usize,
+) -> Result<(FnDecl, bool), bool> {
+    let ensures = k >= f.n_requires as usize;
+    let name = arena.args[f.first_guard as usize + k].of(src);
+    let guarded = if ensures { f.result_type } else { f.param_type };
+    (0..doc.n_expressions)
+        .map(|i| arena.expressions[i])
+        .find(|e| {
+            e.name.of(src) == name
+                && e.param_type.of(src) == guarded.of(src)
+                && e.result_type.of(src) == b"bool"
+        })
+        .map(|e| (e, ensures))
+        .ok_or(ensures)
+}
+
+/// Why guard `k` of transformation `f` was refused (see [`guard_decl`]).
+pub fn guard_refused(
+    out: &mut [u8],
+    arena: &PlanArena,
+    src: &[u8],
+    f: &FnDecl,
+    k: usize,
+    ensures: bool,
+) -> (usize, i32) {
+    let mut p = append(out, 0, b"error: transformation '");
+    p = append(out, p, f.name.of(src));
+    p = append(
+        out,
+        p,
+        if ensures {
+            b"' ensures '"
+        } else {
+            b"' requires '"
+        },
+    );
+    p = append(out, p, arena.args[f.first_guard as usize + k].of(src));
+    p = append(
+        out,
+        p,
+        b"', which must name an expression of this document taking ",
+    );
+    p = append(
+        out,
+        p,
+        if ensures {
+            f.result_type.of(src)
+        } else {
+            f.param_type.of(src)
+        },
+    );
+    (append(out, p, b" and yielding bool\n"), 1)
+}
+
+/// The input type of a stage that joins a compute run — a call on a
+/// transformation or a map — or `None` for every other stage (a decision, an
+/// aggregation, an effect, or a name the document does not declare).
+fn run_stage_input(
+    arena: &PlanArena,
+    doc: &Doc,
+    src: &[u8],
+    pkg: &[u8],
+    st: &StageDecl,
+) -> Option<Span> {
+    if st.kind == STAGE_EFFECT {
+        return None;
+    }
+    let ts = local_target(st.target.of(src), pkg)?;
+    if let Some(f) = (0..doc.n_transformations)
+        .map(|i| arena.transformations[i])
+        .find(|f| f.name.of(src) == ts)
+    {
+        return Some(f.param_type);
+    }
+    find_map(arena, doc, src, ts).map(|m| m.param_type)
+}
+
+/// The resource named `name` (as an effect writes it), if declared.
+pub fn resource_named(
+    arena: &PlanArena,
+    doc: &Doc,
+    src: &[u8],
+    name: &[u8],
+) -> Option<ResourceDecl> {
+    (0..doc.n_resources)
+        .map(|i| arena.resources[i])
+        .find(|r| r.name.of(src) == name)
+}
+
+/// Operation `op` of resource `r`'s contract, if it declares one.
+pub fn contract_op(
+    arena: &PlanArena,
+    src: &[u8],
+    r: &ResourceDecl,
+    op: &[u8],
+) -> Option<ResourceOpDecl> {
+    arena
+        .resource_ops
+        .iter()
+        .skip(r.first_op as usize)
+        .take(r.n_ops as usize)
+        .find(|o| o.name.of(src) == op)
+        .copied()
+}
+
+/// An effect names a resource the document declares. On one with a contract
+/// it must name one of its operations; on one without, any operation word
+/// stands, since nothing declares them.
+/// `Some` is the refusal.
+fn effect_refused(
+    out: &mut [u8],
+    arena: &PlanArena,
+    doc: &Doc,
+    src: &[u8],
+    st: &StageDecl,
+) -> Option<(usize, i32)> {
+    let Some(r) = resource_named(arena, doc, src, st.target.of(src)) else {
+        let mut p = append(out, 0, b"error: effect '");
+        p = append(out, p, st.name.of(src));
+        p = append(out, p, b"' names resource '");
+        p = append(out, p, st.target.of(src));
+        p = append(out, p, b"', which the document does not declare\n");
+        return Some((p, 1));
+    };
+    if !r.contract || contract_op(arena, src, &r, st.operation.of(src)).is_some() {
+        return None;
+    }
+    let mut p = append(out, 0, b"error: effect '");
+    p = append(out, p, st.name.of(src));
+    p = append(out, p, b"' names no operation of resource '");
+    p = append(out, p, st.target.of(src));
+    p = append(out, p, b"''s contract\n");
+    Some((p, 1))
+}
+
+/// The first contract of the document that cannot be sealed: more operations
+/// than [`MAX_RESOURCE_OPS`], an operation declared twice, a method that asks
+/// no exchange, or a type the document does not declare. `author` and `graph` both check it, so a document one
+/// refuses the other does too.
+fn contracts_refused(
+    out: &mut [u8],
+    arena: &PlanArena,
+    doc: &Doc,
+    src: &[u8],
+) -> Option<(usize, i32)> {
+    for res in (0..doc.n_resources).map(|i| arena.resources[i]) {
+        if !res.contract {
+            continue;
+        }
+        if res.n_ops as usize > MAX_RESOURCE_OPS {
+            return Some((
+                append(out, 0, b"error: too many operations in one resource\n"),
+                1,
+            ));
+        }
+        let ops = &arena.resource_ops[res.first_op as usize..][..res.n_ops as usize];
+        for (k, o) in ops.iter().enumerate() {
+            if binding_method(o.method.of(src)).is_none() {
+                let mut p = append(out, 0, b"error: resource '");
+                p = append(out, p, res.name.of(src));
+                p = append(out, p, b"' operation '");
+                p = append(out, p, o.name.of(src));
+                p = append(out, p, b"' asks '");
+                p = append(out, p, o.method.of(src));
+                p = append(
+                    out,
+                    p,
+                    b"', which is neither PUBLISH nor an HTTP method asking a call\n",
+                );
+                return Some((p, 1));
+            }
+            for ty in [o.request, o.response] {
+                if !(0..doc.n_messages).any(|i| arena.messages[i].name.of(src) == ty.of(src)) {
+                    let mut p = append(out, 0, b"error: resource '");
+                    p = append(out, p, res.name.of(src));
+                    p = append(out, p, b"' operation '");
+                    p = append(out, p, o.name.of(src));
+                    p = append(out, p, b"' carries ");
+                    p = append(out, p, ty.of(src));
+                    p = append(out, p, b", which the document does not declare\n");
+                    return Some((p, 1));
+                }
+            }
+            if ops[..k].iter().any(|x| x.name.of(src) == o.name.of(src)) {
+                let mut p = append(out, 0, b"error: resource '");
+                p = append(out, p, res.name.of(src));
+                p = append(out, p, b"' declares operation '");
+                p = append(out, p, o.name.of(src));
+                return Some((append(out, p, b"' twice\n"), 1));
+            }
+        }
+    }
+    None
+}
+
+/// The types a call to `symbol` reads and yields, when it names a
+/// transformation, map, decision or aggregation of the document.
+fn call_types(arena: &PlanArena, doc: &Doc, src: &[u8], symbol: &[u8]) -> Option<(Span, Span)> {
+    if let Some(f) = transformation_named(arena, doc, src, symbol) {
+        return Some((f.param_type, f.result_type));
+    }
+    if let Some(m) = find_map(arena, doc, src, symbol) {
+        return Some((m.param_type, m.result_type));
+    }
+    if let Some(d) = (0..doc.n_decisions)
+        .map(|i| arena.decisions[i])
+        .find(|d| d.name.of(src) == symbol)
+    {
+        return Some((d.input_type, d.output_type));
+    }
+    (0..doc.n_aggregations)
+        .map(|i| arena.aggregations[i])
+        .find(|a| a.name.of(src) == symbol)
+        .map(|a| (a.input_type, a.output_type))
+}
+
+/// The types stage `st` reads and yields, where the document says: a call's
+/// from its target's declaration, an effect's from its resource's contract
+/// operation. An effect on a resource without a contract says neither.
+fn stage_types(
+    arena: &PlanArena,
+    doc: &Doc,
+    src: &[u8],
+    pkg: &[u8],
+    st: &StageDecl,
+) -> Option<(Span, Span)> {
+    if st.kind == STAGE_EFFECT {
+        let r = resource_named(arena, doc, src, st.target.of(src))?;
+        return contract_op(arena, src, &r, st.operation.of(src)).map(|o| (o.request, o.response));
+    }
+    call_types(arena, doc, src, local_target(st.target.of(src), pkg)?)
+}
+
+/// The name stage `st` reads, as the pipeline writes its argument; empty for
+/// a call with none.
+fn stage_argument<'a>(arena: &PlanArena, src: &'a [u8], st: &StageDecl) -> &'a [u8] {
+    if st.kind == STAGE_EFFECT {
+        st.arg0.of(src)
+    } else if st.n_args > 0 {
+        arena.args[st.first_arg as usize].of(src)
+    } else {
+        b""
+    }
+}
+
+/// The first place a value of one type flows where another is read in
+/// pipeline `pl`: a stage's argument that names neither the parameter nor an
+/// earlier stage, or is not the type the stage reads, or a `return` that is
+/// not the pipeline's result type. A value whose type the document does not
+/// say (an effect's on a resource without a contract) is not compared.
+/// `author` and `graph` both check it.
+fn flow_refused(
+    out: &mut [u8],
+    arena: &PlanArena,
+    doc: &Doc,
+    src: &[u8],
+    pkg: &[u8],
+    pl: &PipelineDecl,
+) -> Option<(usize, i32)> {
+    let first = pl.first_stage as usize;
+    let n = (pl.n_stages as usize).min(MAX_PIPELINE_STAGES);
+    // The type a name in scope holds: the parameter's, or an earlier stage's
+    // yield. `Some(None)` is a name in scope whose type is not said.
+    let held = |name: &[u8], before: usize| -> Option<Option<Span>> {
+        if let Some(j) = (0..before)
+            .rev()
+            .find(|&j| arena.stages[first + j].name.of(src) == name)
+        {
+            return Some(stage_types(arena, doc, src, pkg, &arena.stages[first + j]).map(|t| t.1));
+        }
+        (pl.port_name.of(src) == name).then_some(Some(pl.input_type))
+    };
+    for k in 0..n {
+        let st = arena.stages[first + k];
+        let arg = stage_argument(arena, src, &st);
+        if arg.is_empty() {
+            continue;
+        }
+        let Some(has) = held(arg, k) else {
+            let mut p = append(out, 0, b"error: stage '");
+            p = append(out, p, st.name.of(src));
+            p = append(out, p, b"' reads '");
+            p = append(out, p, arg);
+            p = append(
+                out,
+                p,
+                b"', which is neither the pipeline's parameter nor an earlier stage\n",
+            );
+            return Some((p, 1));
+        };
+        let reads = stage_types(arena, doc, src, pkg, &st).map(|t| t.0);
+        if let (Some(has), Some(reads)) = (has, reads) {
+            if has.of(src) != reads.of(src) {
+                let mut p = append(out, 0, b"error: stage '");
+                p = append(out, p, st.name.of(src));
+                p = append(out, p, b"' reads a ");
+                p = append(out, p, reads.of(src));
+                p = append(out, p, b", and '");
+                p = append(out, p, arg);
+                p = append(out, p, b"' is a ");
+                p = append(out, p, has.of(src));
+                return Some((append(out, p, b"\n"), 1));
+            }
+        }
+    }
+    let ret = pl.return_stage.of(src);
+    match held(ret, n) {
+        None => {
+            let mut p = append(out, 0, b"error: pipeline '");
+            p = append(out, p, pl.name.of(src));
+            p = append(out, p, b"' returns '");
+            p = append(out, p, ret);
+            p = append(
+                out,
+                p,
+                b"', which is neither its parameter nor one of its stages\n",
+            );
+            Some((p, 1))
+        }
+        Some(Some(t)) if t.of(src) != pl.output_type.of(src) => {
+            let mut p = append(out, 0, b"error: pipeline '");
+            p = append(out, p, pl.name.of(src));
+            p = append(out, p, b"' yields a ");
+            p = append(out, p, pl.output_type.of(src));
+            p = append(out, p, b", and returns '");
+            p = append(out, p, ret);
+            p = append(out, p, b"', a ");
+            p = append(out, p, t.of(src));
+            Some((append(out, p, b"\n"), 1))
+        }
+        _ => None,
+    }
+}
+
+/// The refusal for an aggregation the lanes of `target` cannot hold (the
+/// largest target's when `target` is empty): more window panes a key than a
+/// lane holds, so a window would be left short, or more operators than an
+/// instance holds.
+fn agg_fit_refused(
+    out: &mut [u8],
+    src: &[u8],
+    ag: &AggregationDecl,
+    target: &[u8],
+) -> Option<(usize, i32)> {
+    let class = if target.is_empty() {
+        CLASS_HOST
+    } else {
+        target_class_of(target)
+    };
+    let step = if ag.window_step_ms > 0 {
+        ag.window_step_ms
+    } else {
+        ag.window_size_ms
+    };
+    let need = agg_panes_needed(ag.window_size_ms, step, ag.lateness_ms, ag.horizon_ms);
+    let (what, have, hold): (&[u8], i64, usize) = if need > agg_panes_for(class) as i64 {
+        (
+            b" window panes a key, (size + lateness + horizon) / step, and a lane",
+            need,
+            agg_panes_for(class),
+        )
+    } else if ag.n_ops as usize > agg_ops_for(class) {
+        (
+            b" operators, and an instance",
+            ag.n_ops as i64,
+            agg_ops_for(class),
+        )
+    } else {
+        return None;
+    };
+    let mut p = append(out, 0, b"error: aggregation '");
+    p = append(out, p, ag.name.of(src));
+    p = append(out, p, b"' needs ");
+    p = append_u32(out, p, have.min(u32::MAX as i64) as u32);
+    p = append(out, p, what);
+    p = limit_on(out, p, target, b" holds ", hold);
+    Some((append(out, p, b"\n"), 1))
+}
+
+/// `<verb>at most <n>` (the largest target's), or ` on <target><verb><n>`.
+fn limit_on(out: &mut [u8], p: usize, target: &[u8], verb: &[u8], n: usize) -> usize {
+    let mut p = p;
+    if !target.is_empty() {
+        p = append(out, p, b" on ");
+        p = append(out, p, target);
+    }
+    p = append(out, p, verb);
+    if target.is_empty() {
+        p = append(out, p, b"at most ");
+    }
+    append_u32(out, p, n as u32)
+}
+
+/// The refusal for an instance whose loaded program, `n` bytes, passes the
+/// `room` an instance on `target` loads.
+fn too_large_for(
+    out: &mut [u8],
+    what: &[u8],
+    name: &[u8],
+    n: usize,
+    room: usize,
+    target: &[u8],
+) -> usize {
+    let mut p = append(out, 0, b"error: ");
+    p = append(out, p, what);
+    p = append(out, p, name);
+    p = append(out, p, b"' needs ");
+    p = append_u32(out, p, n.min(u32::MAX as usize) as u32);
+    p = append(out, p, b" bytes, and an instance");
+    p = limit_on(out, p, target, b" loads ", room);
+    append(out, p, b"\n")
+}
+
+/// The transformation named `symbol`, if the document declares one.
+pub fn transformation_named(
+    arena: &PlanArena,
+    doc: &Doc,
+    src: &[u8],
+    symbol: &[u8],
+) -> Option<FnDecl> {
+    (0..doc.n_transformations)
+        .map(|i| arena.transformations[i])
+        .find(|f| f.name.of(src) == symbol)
+}
+
+/// Why guard `k` of a transformation did not become a guard stage.
+pub enum GuardStageError {
+    /// It names no bool expression over the type it guards.
+    Undeclared(bool),
+    /// Its expression did not compile.
+    Compile(CompileWhy, Span),
+}
+
+impl GuardStageError {
+    fn refuse(
+        self,
+        out: &mut [u8],
+        arena: &PlanArena,
+        src: &[u8],
+        f: &FnDecl,
+        k: usize,
+    ) -> (usize, i32) {
+        match self {
+            GuardStageError::Undeclared(ensures) => guard_refused(out, arena, src, f, k, ensures),
+            GuardStageError::Compile(why, body) => {
+                let mut p = append(out, 0, b"error: guard '");
+                p = append(out, p, arena.args[f.first_guard as usize + k].of(src));
+                p = append(out, p, b"' did not compile: ");
+                p = append_compile_why(out, p, why, src, body.start as usize);
+                (append(out, p, b"\n"), 1)
+            }
+        }
+    }
+}
+
+/// Guard `k` of transformation `f` as a guard stage's flat checked IR in
+/// `out`: its expression's bool body over the type it guards. Returns the
+/// IR's length.
+fn guard_stage(
+    arena: &PlanArena,
+    doc: &Doc,
+    src: &[u8],
+    schema: &[u8],
+    f: &FnDecl,
+    k: usize,
+    out: &mut [u8],
+) -> Result<usize, GuardStageError> {
+    let (g, _) = guard_decl(arena, doc, src, f, k).map_err(GuardStageError::Undeclared)?;
+    let mut params = [0u8; 256];
+    let plen = plan_params_text(src, g.param_name, g.param_type, &mut params)
+        .map_err(|_| GuardStageError::Compile(CompileWhy::Lower(LowerError::Overflow), g.body))?;
+    compile_bool_ir(schema, &params[..plen], g.body.of(src), out)
+        .map_err(|w| GuardStageError::Compile(w, g.body))
+}
+
+/// Why a stage's `else` route was refused.
+#[derive(Clone, Copy)]
+pub enum RouteWhy {
+    /// The failing stage is a decision, an aggregation or an effect, each its
+    /// own instance with no stage of its run to continue from.
+    NotRoutable,
+    /// The route names no later stage of the pipeline.
+    NoLaterStage,
+    /// A decision, an aggregation or an effect lies between the two, so the
+    /// stage routed to runs in another instance.
+    LeavesRun,
+    /// The stage routed to reads a different type from the one the failed
+    /// stage read, which is what it is handed.
+    TypeMismatch,
+    /// The failed stage's transformation has `ensures` guards, which read its
+    /// output, and the stage routed to reads a different type: a failing
+    /// `ensures` would hand it the output.
+    EnsuresTypeMismatch,
+}
+
+/// Stage `k` of `pl`'s failure route, as the index within the pipeline of the
+/// stage it continues from, or `None` for a stage without one. The stage
+/// routed to must be later, in the same compute run, and read the type the
+/// failed stage read, since that input is what it is handed.
+pub fn route_target(
+    arena: &PlanArena,
+    doc: &Doc,
+    src: &[u8],
+    pkg: &[u8],
+    pl: &PipelineDecl,
+    k: usize,
+) -> Result<Option<usize>, RouteWhy> {
+    let first = pl.first_stage as usize;
+    let st = arena.stages[first + k];
+    if st.on_failure.is_empty() {
+        return Ok(None);
+    }
+    let input = run_stage_input(arena, doc, src, pkg, &st).ok_or(RouteWhy::NotRoutable)?;
+    let n = pl.n_stages as usize;
+    let t = (k + 1..n)
+        .find(|&j| arena.stages[first + j].name.of(src) == st.on_failure.of(src))
+        .ok_or(RouteWhy::NoLaterStage)?;
+    let mut target_input = input;
+    for j in k + 1..=t {
+        target_input = run_stage_input(arena, doc, src, pkg, &arena.stages[first + j])
+            .ok_or(RouteWhy::LeavesRun)?;
+    }
+    if target_input.of(src) != input.of(src) {
+        return Err(RouteWhy::TypeMismatch);
+    }
+    let ensures_reads = local_target(st.target.of(src), pkg)
+        .and_then(|ts| transformation_named(arena, doc, src, ts))
+        .filter(|f| f.n_ensures > 0)
+        .map(|f| f.result_type);
+    if ensures_reads.is_some_and(|out| out.of(src) != input.of(src)) {
+        return Err(RouteWhy::EnsuresTypeMismatch);
+    }
+    Ok(Some(t))
+}
+
+/// The refusal for stage `st`'s route.
+pub fn route_refused(out: &mut [u8], src: &[u8], st: &StageDecl, why: RouteWhy) -> (usize, i32) {
+    let mut p = append(out, 0, b"error: stage '");
+    p = append(out, p, st.name.of(src));
+    if let RouteWhy::NotRoutable = why {
+        p = append(
+            out,
+            p,
+            b"' has a failure route, which only a transformation or map stage can take\n",
+        );
+        return (p, 1);
+    }
+    p = append(out, p, b"' routes to '");
+    p = append(out, p, st.on_failure.of(src));
+    p = match why {
+        RouteWhy::NoLaterStage => {
+            append(out, p, b"', which is not a later stage of the pipeline\n")
+        }
+        RouteWhy::LeavesRun => append(
+            out,
+            p,
+            b"' past a decision, aggregation or effect; a route stays within one compute run\n",
+        ),
+        RouteWhy::EnsuresTypeMismatch => append(
+            out,
+            p,
+            b"', but an ensures guard reads what the call yields, a different type; \
+              a failing guard hands its route what it read\n",
+        ),
+        _ => append(
+            out,
+            p,
+            b"', which reads a different type; it is handed what the failed stage read\n",
+        ),
+    };
+    (p, 1)
 }
 
 /// The map declaration named `symbol`, if the document declares one.
@@ -831,6 +1654,13 @@ pub fn append_plan_reason(out: &mut [u8], at: usize, k: PlanErrorKind) -> usize 
             at,
             b"at most one distinct, topk or quantile operator per aggregation",
         ),
+        PlanErrorKind::ExpectedDigest => {
+            append(out, at, b"expected `sha256:` and 64 lowercase hex digits")
+        }
+        PlanErrorKind::UnknownResourceKind => append(out, at, b"unknown resource kind"),
+        PlanErrorKind::WindowShape => {
+            append(out, at, b"a sliding window's step is at most its size")
+        }
     }
 }
 
@@ -851,6 +1681,67 @@ pub fn author_document(
     st_scratch: &mut [u8],
     st_rules: &mut RuleCode,
     st_out: &mut [u8],
+) -> (usize, i32) {
+    let mut plan_len = 0;
+    author_into(
+        src,
+        arena,
+        st_prog,
+        st_code,
+        st_cont,
+        st_scratch,
+        st_rules,
+        st_out,
+        &mut plan_len,
+    )
+}
+
+/// [`author_document`], also giving the length of the sealed, unsigned Plan
+/// it leaves at the start of `st_cont` (0 when the document seals none), for
+/// a caller that signs and activates it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "author_document's CLI State buffers, unchanged, for a caller that also takes the sealed Plan"
+)]
+pub fn author_document_sealed(
+    src: &[u8],
+    arena: &mut PlanArena,
+    st_prog: &mut [u8],
+    st_code: &mut [u8],
+    st_cont: &mut [u8],
+    st_scratch: &mut [u8],
+    st_rules: &mut RuleCode,
+    st_out: &mut [u8],
+) -> (usize, i32, usize) {
+    let mut plan_len = 0;
+    let (n, rc) = author_into(
+        src,
+        arena,
+        st_prog,
+        st_code,
+        st_cont,
+        st_scratch,
+        st_rules,
+        st_out,
+        &mut plan_len,
+    );
+    (n, rc, if rc == 0 { plan_len } else { 0 })
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the CLI State buffers both author entry points share, plus the sealed Plan's length out"
+)]
+fn author_into(
+    src: &[u8],
+    arena: &mut PlanArena,
+    st_prog: &mut [u8],
+    st_code: &mut [u8],
+    st_cont: &mut [u8],
+    st_scratch: &mut [u8],
+    st_rules: &mut RuleCode,
+    st_out: &mut [u8],
+    plan_len: &mut usize,
 ) -> (usize, i32) {
     let doc = match plan_parse(src, &mut *arena) {
         Ok(d) => d,
@@ -935,12 +1826,48 @@ pub fn author_document(
             } else {
                 KIND_TRANSFORMATION
             },
-            capability: if is_expr {
-                b"expression.cel.strict.v1".as_slice()
+            capability: capability_for_kind(if is_expr {
+                KIND_EXPRESSION
             } else {
-                b"transformation.cel.v1".as_slice()
-            },
+                KIND_TRANSFORMATION
+            }),
         };
+        // A transformation's guards name expressions sealed earlier in this
+        // loop, which seals every expression first.
+        let mut greq = [GuardRef {
+            package: b"",
+            symbol: b"",
+            digest: &[],
+        }; MAX_GUARDS];
+        let mut gens = greq;
+        let ng = if is_expr { 0 } else { n_guards(&d) };
+        if ng > MAX_GUARDS {
+            return too_many_guards(&mut *st_out);
+        }
+        let (mut nreq, mut nens) = (0usize, 0usize);
+        for k in 0..ng {
+            let (g, ensures) = match guard_decl(&*arena, &doc, src, &d, k) {
+                Ok(v) => v,
+                Err(ensures) => return guard_refused(&mut *st_out, &*arena, src, &d, k, ensures),
+            };
+            let Some(at) =
+                (0..nrefs).find(|&r| rkind[r] == KIND_EXPRESSION && rsym[r] == g.name.of(src))
+            else {
+                return guard_refused(&mut *st_out, &*arena, src, &d, k, ensures);
+            };
+            let gr = GuardRef {
+                package: pkg,
+                symbol: rsym[at],
+                digest: &rdigest[at],
+            };
+            if ensures {
+                gens[nens] = gr;
+                nens += 1;
+            } else {
+                greq[nreq] = gr;
+                nreq += 1;
+            }
+        }
         let sealed = if is_expr {
             seal_expression(
                 &mut *st_cont,
@@ -967,6 +1894,8 @@ pub fn author_document(
                     source: d.body.of(src),
                     bytecode: &code[..clen],
                     max_cost: cost,
+                    requires: &greq[..nreq],
+                    ensures: &gens[..nens],
                 },
             )
         };
@@ -1032,7 +1961,7 @@ pub fn author_document(
             package: pkg,
             symbol: d.name.of(src),
             kind: KIND_EXPRESSION,
-            capability: b"expression.cel.strict.v1",
+            capability: capability_for_kind(KIND_EXPRESSION),
         };
         let record_param = [(
             d.param_name.of(src),
@@ -1214,7 +2143,7 @@ pub fn author_document(
             package: pkg,
             symbol: d.name.of(src),
             kind: KIND_DECISION,
-            capability: b"decision.hit-policy.first.v1",
+            capability: capability_for_kind(KIND_DECISION),
         };
         let Ok((_, digest)) = seal_decision(
             &mut *st_cont,
@@ -1226,9 +2155,6 @@ pub fn author_document(
                 default_source: d.default.of(src),
                 default_code: &dcode[..dlen],
                 default_cost: dcost,
-                // Decisions are always sealed explainable; the flag is part of the
-                // artefact and therefore of its identity.
-                explain: true,
             },
             &rules[..d.n_rules as usize],
         ) else {
@@ -1246,13 +2172,22 @@ pub fn author_document(
 
     // ---- Pipelines: structure only; stages name artefacts, they do not
     //      embed logic, so nothing here is compiled --------------------------
+    // The contracts first: a pipeline's types are checked against them.
+    if let Some(refusal) = contracts_refused(&mut *st_out, &*arena, &doc, src) {
+        return refusal;
+    }
     for i in 0..doc.n_pipelines {
         let pl = arena.pipelines[i];
         if pl.n_stages as usize > MAX_PIPELINE_STAGES {
             return too_many_stages(&mut *st_out);
         }
+        if let Some(refusal) = flow_refused(&mut *st_out, &*arena, &doc, src, pkg, &pl) {
+            return refusal;
+        }
         // Consecutive compute and map stages so far: they lower to one instance.
         let mut run = 0usize;
+        // Every stage so far as `graph` lowers it, guards included.
+        let mut lowered = 0usize;
         let mut stages = [StageSpec {
             name: b"",
             target_package: b"",
@@ -1261,6 +2196,7 @@ pub fn author_document(
             operation: b"",
             argument: b"",
             map: None,
+            on_failure: b"",
         }; MAX_PIPELINE_STAGES];
         for (k, st) in arena
             .stages
@@ -1274,6 +2210,9 @@ pub fn author_document(
             // An EFFECT targets a Resource; a `call` targets an artefact this
             // document declares, which is the only way its kind is known.
             let (target_symbol, target_kind, map) = if st.kind == STAGE_EFFECT {
+                if let Some(refusal) = effect_refused(&mut *st_out, &*arena, &doc, src, &st) {
+                    return refusal;
+                }
                 (split_qname(target).1, KIND_RESOURCE, None)
             } else {
                 let resolved = local_target(target, pkg)
@@ -1297,13 +2236,27 @@ pub fn author_document(
             if target_kind == KIND_EXPRESSION && map.is_none() {
                 return stage_calls_expression(&mut *st_out, target);
             }
-            // A decision or an effect ends the run; the graph gives each its
-            // own instance.
-            run = if st.kind == STAGE_EFFECT || target_kind == KIND_DECISION {
+            // A decision, an aggregation or an effect ends the run; the graph
+            // gives each its own instance.
+            // A transformation's guards are stages of the run too.
+            let guards = transformation_named(&*arena, &doc, src, target_symbol)
+                .filter(|_| st.kind != STAGE_EFFECT && target_kind == KIND_TRANSFORMATION)
+                .map_or(0, |f| n_guards(&f));
+            run = if st.kind == STAGE_EFFECT
+                || target_kind == KIND_DECISION
+                || target_kind == KIND_AGGREGATION
+            {
                 0
             } else {
-                run + 1
+                run + 1 + guards
             };
+            lowered += 1 + guards;
+            if lowered > MAX_LOWERED_STAGES {
+                return too_many_lowered(&mut *st_out);
+            }
+            if let Err(why) = route_target(&*arena, &doc, src, pkg, &pl, k) {
+                return route_refused(&mut *st_out, src, &st, why);
+            }
             if run > MAX_INSTANCE_STAGES {
                 return run_too_long(&mut *st_out);
             }
@@ -1335,13 +2288,14 @@ pub fn author_document(
                 } else {
                     st.arg0.of(src)
                 },
+                on_failure: st.on_failure.of(src),
             };
         }
         let header = HeaderSpec {
             package: pkg,
             symbol: pl.name.of(src),
             kind: KIND_PIPELINE,
-            capability: b"pipeline.effects.v1",
+            capability: capability_for_kind(KIND_PIPELINE),
         };
         let Ok((_, digest)) = seal_pipeline(
             &mut *st_cont,
@@ -1372,6 +2326,10 @@ pub fn author_document(
     //      window (it does not read the input event) ------------------------
     for i in 0..doc.n_aggregations {
         let ag = arena.aggregations[i];
+        // Sealed for any target, so held to what the largest one holds.
+        if let Some(refusal) = agg_fit_refused(&mut *st_out, src, &ag, b"") {
+            return refusal;
+        }
         const MAX_OP: usize = 8;
         if ag.n_ops as usize > MAX_OP {
             return (
@@ -1431,8 +2389,38 @@ pub fn author_document(
         let mut scode = [[0u8; 256]; MAX_OP];
         let mut slen_op = [0usize; MAX_OP];
         let mut scost = [0u64; MAX_OP];
+        let mut fcode = [[0u8; 256]; MAX_OP];
+        let mut flen_op = [0usize; MAX_OP];
+        let mut fcost = [0u64; MAX_OP];
         for k in 0..ag.n_ops as usize {
             let o = arena.operators[ag.first_op as usize + k];
+            // A `where` filter reads the same event a selector does, and must be
+            // a bool.
+            if !o.filter.is_empty() {
+                match compile_bool(
+                    &st_prog[..slen],
+                    &params[..plen],
+                    o.filter.of(src),
+                    &mut *st_code,
+                    &mut fcode[k],
+                ) {
+                    Ok((l, c)) => {
+                        flen_op[k] = l;
+                        fcost[k] = c;
+                    }
+                    Err(why) => {
+                        let mut part = [0u8; 24];
+                        let q = append(&mut part, 0, b"operator ");
+                        let q = append_u32(&mut part, q, k as u32);
+                        let q = append(&mut part, q, b" where");
+                        let name = ag.name.of(src);
+                        return (
+                            compile_failed(&mut *st_out, name, &part[..q], why, src, o.filter),
+                            1,
+                        );
+                    }
+                }
+            }
             // Count selects nothing — it counts events, so it has no selector.
             if o.selector.is_empty() {
                 continue;
@@ -1504,6 +2492,9 @@ pub fn author_document(
             selector_source: b"",
             selector_code: b"",
             selector_cost: 0,
+            predicate_source: b"",
+            predicate_code: b"",
+            predicate_cost: 0,
             parameter: 0,
         }; MAX_OP];
         for k in 0..ag.n_ops as usize {
@@ -1514,6 +2505,9 @@ pub fn author_document(
                 selector_source: o.selector.of(src),
                 selector_code: &scode[k][..slen_op[k]],
                 selector_cost: scost[k],
+                predicate_source: o.filter.of(src),
+                predicate_code: &fcode[k][..flen_op[k]],
+                predicate_cost: fcost[k],
                 parameter: o.param as u64,
             };
         }
@@ -1532,7 +2526,7 @@ pub fn author_document(
             package: pkg,
             symbol: ag.name.of(src),
             kind: KIND_AGGREGATION,
-            capability: b"aggregation.event-time.sliding.v1",
+            capability: capability_for_kind(KIND_AGGREGATION),
         };
         let Ok((_, digest)) = seal_aggregation(
             &mut *st_cont,
@@ -1555,8 +2549,11 @@ pub fn author_document(
                 } else {
                     0
                 },
+                trigger_kind: ag.trigger_kind,
+                trigger_count: ag.trigger_count,
+                // Non-negative: the parser refuses anything else.
                 lateness_ms: ag.lateness_ms as u64,
-                guard_ms: ag.guard_ms as u64,
+                horizon_ms: ag.horizon_ms as u64,
                 emit_source: ag.emit.of(src),
                 emit_code: &ecode[..eclen],
                 emit_cost: ecost,
@@ -1578,6 +2575,58 @@ pub fn author_document(
         rkind[nrefs] = KIND_AGGREGATION;
         nrefs += 1;
         out_p = emit(&mut *st_out, out_p, ag.name.of(src), &digest);
+    }
+
+    // ---- Resource contracts: a resource declared with a body, its typed
+    //      operations each asking one exchange method ----------------------
+    for i in 0..doc.n_resources {
+        let res = arena.resources[i];
+        if !res.contract {
+            continue;
+        }
+        let mut ops = [ResourceOpSpec {
+            name: b"",
+            method: b"",
+            request: b"",
+            response: b"",
+        }; MAX_RESOURCE_OPS];
+        for (k, o) in arena
+            .resource_ops
+            .iter()
+            .skip(res.first_op as usize)
+            .take(res.n_ops as usize)
+            .enumerate()
+        {
+            ops[k] = ResourceOpSpec {
+                name: o.name.of(src),
+                method: o.method.of(src),
+                request: o.request.of(src),
+                response: o.response.of(src),
+            };
+        }
+        let header = HeaderSpec {
+            package: pkg,
+            symbol: res.name.of(src),
+            kind: KIND_RESOURCE,
+            capability: capability_for_kind(KIND_RESOURCE),
+        };
+        let Ok((_, digest)) = seal_resource_contract(
+            &mut *st_cont,
+            &mut *st_scratch,
+            &header,
+            res.kind as i32,
+            &ops[..res.n_ops as usize],
+        ) else {
+            return (append(&mut *st_out, 0, b"error: seal failed\n"), 1);
+        };
+        if nrefs >= MAX_ART {
+            return (append(&mut *st_out, 0, b"error: too many artefacts\n"), 1);
+        }
+        rdigest[nrefs] = digest;
+        rsym[nrefs] = res.name.of(src);
+        rkind[nrefs] = KIND_RESOURCE;
+        nrefs += 1;
+        out_p = emit(&mut *st_out, out_p, res.name.of(src), &digest);
     }
 
     // ---- The Plan itself: the deployment unit the artefacts belong to ------
@@ -1647,6 +2696,34 @@ pub fn author_document(
             };
             ne += 1;
         }
+        // The plans this one imports, each pinned by digest: activation
+        // refuses it on a node that does not hold them.
+        let mut ddigest = [[0u8; 32]; MAX_BIND];
+        let mut deps = [PlanEntry {
+            package: &[],
+            symbol: &[],
+            kind: KIND_PLAN,
+            digest: &[],
+        }; MAX_BIND];
+        if doc.n_imports > MAX_BIND {
+            return (append(&mut *st_out, 0, b"error: too many imports\n"), 1);
+        }
+        for (k, d) in ddigest.iter_mut().enumerate().take(doc.n_imports) {
+            // The parser admits only 64 lowercase hex digits, so this decodes.
+            let _ = hex_decode(arena.imports[k].digest.of(src), d);
+        }
+        for k in 0..doc.n_imports {
+            let (dp, ds) = split_qname(arena.imports[k].name.of(src));
+            deps[k] = PlanEntry {
+                package: dp,
+                symbol: ds,
+                kind: KIND_PLAN,
+                digest: &ddigest[k],
+            };
+        }
+        // What the plan requires of the runtime: one capability per kind it
+        // contains, which activation checks before anything runs.
+        let mut caps = [b"".as_slice(); 5];
         let header = HeaderSpec {
             package: pkg,
             symbol: _sym,
@@ -1661,8 +2738,10 @@ pub fn author_document(
                 doc.provenance_toolchain.of(src)
             },
             provenance_class: PROVENANCE_LOCAL_BUILD,
+            capabilities: plan_capabilities(&refs[..nrefs], &mut caps),
+            dependencies: &deps[..doc.n_imports],
         };
-        let Ok((_, pdigest)) = seal_plan(
+        let Ok((plen, pdigest)) = seal_plan(
             &mut *st_cont,
             &mut *st_scratch,
             &header,
@@ -1674,6 +2753,7 @@ pub fn author_document(
         ) else {
             return (append(&mut *st_out, 0, b"error: plan seal failed\n"), 1);
         };
+        *plan_len = plen;
         out_p = emit(&mut *st_out, out_p, b"PLAN", &pdigest);
     }
 
@@ -1737,14 +2817,26 @@ pub fn graph_document(
         return (p, 1);
     };
 
+    if let Some(refusal) = contracts_refused(&mut *st_out, &*arena, &doc, src) {
+        return refusal;
+    }
+
     // Compile every stage into its graph stage. Stage IR accumulates end to end in
     // `cont`; `graph_stages[]` holds slices into it. Stage kinds are the executor's
     // (`STAGE_KIND_*`), plus `EFFECT` for a connector stage.
+    // A transformation's guards become stages of their own, so a pipeline
+    // lowers to more graph stages than it declares.
     const EFFECT: u8 = 0xff;
-    let mut spans = [(0usize, 0usize); MAX_PIPELINE_STAGES];
-    let mut kinds = [STAGE_KIND_COMPUTE; MAX_PIPELINE_STAGES];
+    const AGGREGATION: u8 = 0xfe;
+    let mut spans = [(0usize, 0usize); MAX_LOWERED_STAGES];
+    let mut kinds = [STAGE_KIND_COMPUTE; MAX_LOWERED_STAGES];
     // Connectors resolved from the deployment's bindings, parallel to `kinds`.
-    let mut effects = [None::<Connector>; MAX_PIPELINE_STAGES];
+    let mut effects = [None::<Connector>; MAX_LOWERED_STAGES];
+    // The declared stage each graph stage lowers, where each declared stage's
+    // graph stages begin, and the declared stage each one routes to.
+    let mut owner = [0usize; MAX_LOWERED_STAGES];
+    let mut begins = [0usize; MAX_PIPELINE_STAGES];
+    let mut route_to = [None::<usize>; MAX_PIPELINE_STAGES];
     let mut used = 0usize;
     let mut n_stages = 0usize;
     let (pkg, _) = split_qname(doc.name.of(src));
@@ -1752,8 +2844,24 @@ pub fn graph_document(
     if pipe.n_stages as usize > MAX_PIPELINE_STAGES {
         return too_many_stages(&mut *st_out);
     }
+    if let Some(refusal) = flow_refused(&mut *st_out, &*arena, &doc, src, pkg, &pipe) {
+        return refusal;
+    }
     for k in 0..pipe.n_stages as usize {
         let st = arena.stages[pipe.first_stage as usize + k];
+        // Every branch below adds at least one graph stage; a transformation
+        // checks its guards' share again where it expands them.
+        if n_stages >= MAX_LOWERED_STAGES {
+            return too_many_lowered(&mut *st_out);
+        }
+        begins[k] = n_stages;
+        for o in owner.iter_mut().skip(n_stages) {
+            *o = k;
+        }
+        route_to[k] = match route_target(&*arena, &doc, src, pkg, &pipe, k) {
+            Ok(t) => t,
+            Err(why) => return route_refused(&mut *st_out, src, &st, why),
+        };
         let target_name = if st.kind == STAGE_EFFECT {
             st.target.of(src)
         } else {
@@ -1784,6 +2892,11 @@ pub fn graph_document(
         // The document deliberately does not, so an unbound resource is a
         // deployment error and says so.
         if st.kind == STAGE_EFFECT {
+            // What the document says of the resource first, as `author` checks
+            // it; then what the deployment binds it to.
+            if let Some(refusal) = effect_refused(&mut *st_out, &*arena, &doc, src, &st) {
+                return refusal;
+            }
             let Some(connector) = resolve_binding(bindings, target_name) else {
                 let mut p = append(&mut *st_out, 0, b"error: resource '");
                 p = append(&mut *st_out, p, target_name);
@@ -1795,7 +2908,44 @@ pub fn graph_document(
                 );
                 return (p, 1);
             };
-            effects[n_stages] = Some(*connector);
+            // The method each request asks: the contract's for the operation
+            // named, which a binding that states one must agree with, or the
+            // binding's alone where no contract declares the operation.
+            let mut c = *connector;
+            let op_decl = resource_named(&*arena, &doc, src, target_name)
+                .and_then(|r| contract_op(&*arena, src, &r, st.operation.of(src)));
+            // `contracts_refused` has held every contract method to one
+            // `binding_method` reads.
+            let declared = op_decl.and_then(|o| binding_method(o.method.of(src)));
+            match declared {
+                Some((op, method)) if c.op == 0 => {
+                    c.op = op;
+                    c.method = method;
+                }
+                Some(want) if (c.op, c.method) != want => {
+                    let mut p = append(&mut *st_out, 0, b"error: the binding for '");
+                    p = append(&mut *st_out, p, target_name);
+                    p = append(
+                        &mut *st_out,
+                        p,
+                        b"' asks a different method from its contract's operation '",
+                    );
+                    p = append(&mut *st_out, p, st.operation.of(src));
+                    return (append(&mut *st_out, p, b"'\n"), 1);
+                }
+                None if c.op == 0 => {
+                    let mut p = append(&mut *st_out, 0, b"error: the binding for '");
+                    p = append(&mut *st_out, p, target_name);
+                    p = append(
+                        &mut *st_out,
+                        p,
+                        b"' states no method, and no contract operation gives one\n",
+                    );
+                    return (p, 1);
+                }
+                _ => {}
+            }
+            effects[n_stages] = Some(c);
             kinds[n_stages] = EFFECT;
             spans[n_stages] = (used, 0);
             n_stages += 1;
@@ -1810,6 +2960,24 @@ pub fn graph_document(
             let f = arena.transformations[i];
             if f.name.of(src) != target_name {
                 continue;
+            }
+            if n_guards(&f) > MAX_GUARDS {
+                return too_many_guards(&mut *st_out);
+            }
+            if n_stages + 1 + n_guards(&f) > MAX_LOWERED_STAGES {
+                return too_many_lowered(&mut *st_out);
+            }
+            // The `requires` guards run on the input, before the stage.
+            for g in 0..f.n_requires as usize {
+                match guard_stage(&*arena, &doc, src, schema, &f, g, &mut st_cont[used..]) {
+                    Ok(n) => {
+                        spans[n_stages] = (used, n);
+                        kinds[n_stages] = STAGE_KIND_GUARD;
+                        used += n;
+                        n_stages += 1;
+                    }
+                    Err(e) => return e.refuse(&mut *st_out, &*arena, src, &f, g),
+                }
             }
             let (irn, is_msg) = match compile_ir(
                 schema,
@@ -1836,6 +3004,18 @@ pub fn graph_document(
             kinds[n_stages] = STAGE_KIND_COMPUTE;
             used += irn;
             n_stages += 1;
+            // The `ensures` guards run on its output, after it.
+            for g in f.n_requires as usize..n_guards(&f) {
+                match guard_stage(&*arena, &doc, src, schema, &f, g, &mut st_cont[used..]) {
+                    Ok(n) => {
+                        spans[n_stages] = (used, n);
+                        kinds[n_stages] = STAGE_KIND_GUARD;
+                        used += n;
+                        n_stages += 1;
+                    }
+                    Err(e) => return e.refuse(&mut *st_out, &*arena, src, &f, g),
+                }
+            }
             done = true;
             break;
         }
@@ -1921,9 +3101,87 @@ pub fn graph_document(
                     );
                 }
             };
+            let room = decision_cont_buf_for(target_class_of(target));
+            if dn > room {
+                return (
+                    too_large_for(&mut *st_out, b"decision '", target_name, dn, room, target),
+                    1,
+                );
+            }
             spans[n_stages] = (used, dn);
             kinds[n_stages] = STAGE_KIND_DECISION;
             used += dn;
+            n_stages += 1;
+            done = true;
+            break;
+        }
+        if done {
+            continue;
+        }
+
+        // An aggregation is its own instance: its IR container, lowered by
+        // the `aggregation` module at load. Its `emit` reads a context type
+        // synthesized past the document's schema, so it compiles against a
+        // copy of the schema in `scratch`.
+        for i in 0..doc.n_aggregations {
+            let ag = arena.aggregations[i];
+            if ag.name.of(src) != target_name {
+                continue;
+            }
+            if st_scratch.len() < slen {
+                return (append(&mut *st_out, 0, b"error: schema too large\n"), 1);
+            }
+            st_scratch[..slen].copy_from_slice(schema);
+            if let Some(refusal) = agg_fit_refused(&mut *st_out, src, &ag, target) {
+                return refusal;
+            }
+            let n = match agg_ir_container(
+                src,
+                &ag,
+                &*arena,
+                pkg,
+                &mut *st_scratch,
+                slen,
+                &mut *st_code,
+                &mut st_cont[used..],
+            ) {
+                Ok(n) => n,
+                Err(AggIrError::Body(part, plen, why, body)) => {
+                    let mut p = append(&mut *st_out, 0, b"error: aggregation '");
+                    p = append(&mut *st_out, p, target_name);
+                    p = append(&mut *st_out, p, b"' ");
+                    p = append(&mut *st_out, p, &part[..plen]);
+                    p = append(&mut *st_out, p, b" did not compile: ");
+                    p = append_compile_why(&mut *st_out, p, why, src, body.start as usize);
+                    return (append(&mut *st_out, p, b"\n"), 1);
+                }
+                Err(AggIrError::TooLarge) => {
+                    let mut p = append(&mut *st_out, 0, b"error: aggregation '");
+                    p = append(&mut *st_out, p, target_name);
+                    p = append(&mut *st_out, p, b"' is too large\n");
+                    return (p, 1);
+                }
+            };
+            // The `ir` param arrives in, and lowers into, buffers of the
+            // target's size.
+            let room = agg_cont_buf_for(target_class_of(target));
+            let lowered = lower_def(&st_cont[used..used + n], &mut *st_code).unwrap_or(usize::MAX);
+            if n > room || lowered > room {
+                return (
+                    too_large_for(
+                        &mut *st_out,
+                        b"aggregation '",
+                        target_name,
+                        n.max(lowered),
+                        room,
+                        target,
+                    ),
+                    1,
+                );
+            }
+            spans[n_stages] = (used, n);
+            kinds[n_stages] = AGGREGATION;
+            used += n;
             n_stages += 1;
             done = true;
             break;
@@ -1939,7 +3197,16 @@ pub fn graph_document(
         }
     }
 
-    let mut graph_stages = [GraphStage::Compute { stage_ir: b"" }; MAX_PIPELINE_STAGES];
+    // Every graph stage of a declared stage takes its route, to the first
+    // graph stage of the stage routed to: a guard that does not hold fails
+    // the call it guards.
+    let mut routes = [ROUTE_NONE; MAX_LOWERED_STAGES];
+    for (g, r) in routes.iter_mut().enumerate().take(n_stages) {
+        if let Some(t) = route_to[owner[g]] {
+            *r = begins[t] as u8;
+        }
+    }
+    let mut graph_stages = [GraphStage::Compute { stage_ir: b"" }; MAX_LOWERED_STAGES];
     for i in 0..n_stages {
         let (off, len) = spans[i];
         let bytes = &st_cont[off..off + len];
@@ -1947,6 +3214,8 @@ pub fn graph_document(
             STAGE_KIND_COMPUTE => GraphStage::Compute { stage_ir: bytes },
             STAGE_KIND_DECISION => GraphStage::Decision { container: bytes },
             STAGE_KIND_MAP => GraphStage::Map { container: bytes },
+            STAGE_KIND_GUARD => GraphStage::Guard { stage_ir: bytes },
+            AGGREGATION => GraphStage::Aggregation { container: bytes },
             // Resolved above from the deployment's bindings; an effect stage
             // without one cannot reach here, and is refused rather than
             // silently lowered as compute if it ever does.
@@ -1973,6 +3242,7 @@ pub fn graph_document(
     };
     match lower_pipeline_with(
         &graph_stages[..n_stages],
+        &routes[..n_stages],
         &profile,
         1000,
         &mut *st_out,
@@ -1983,16 +3253,37 @@ pub fn graph_document(
         // to a pointer table, which does not relocate in a PIC module.
         Err(GraphError::RunTooLong) => run_too_long(&mut *st_out),
         Err(GraphError::TooLarge) => (append(&mut *st_out, 0, b"error: graph too large\n"), 1),
+        Err(GraphError::RouteOutsideRun) => (
+            append(
+                &mut *st_out,
+                0,
+                b"error: a failure route leaves its compute run\n",
+            ),
+            1,
+        ),
         Err(GraphError::EffectUnbound) => (
             append(&mut *st_out, 0, b"error: an effect stage has no binding\n"),
             1,
         ),
+        Err(GraphError::RunIrTooLarge) => {
+            let mut p = append(
+                &mut *st_out,
+                0,
+                b"error: a compute run's stages pack to more than the ",
+            );
+            p = append_u32(&mut *st_out, p, PIPE_PROG_BUF as u32);
+            (
+                append(&mut *st_out, p, b" bytes a pipeline instance loads\n"),
+                1,
+            )
+        }
     }
 }
 
 /// Assemble the aggregation IR container from CLI argv: the window
-/// scalars, the key / event-time / emit programs and each operator with its
-/// selector. Flat over caller buffers.
+/// scalars, the early-firing trigger, the key / event-time / emit programs and
+/// each operator with its selector and optional filter. Flat over caller
+/// buffers.
 #[allow(
     clippy::too_many_arguments,
     reason = "the CLI State buffers, passed explicitly so the core stays a flat function (`agg_from_argv`)"
@@ -2005,17 +3296,48 @@ pub fn agg_from_argv(
     st_cont: &mut [u8],
     st_out: &mut [u8],
 ) -> (usize, i32) {
-    if argc < 9 {
+    if argc < 10 {
         return (
             append(
                 &mut *st_out,
                 0,
-                b"error: agg needs <window> <lateness> <lanes> <step> <horizon> \
-                  <key_ir> <time_ir> <emit_ir> [<kind>[/<param>]:<sel_ir>]...\n",
+                b"error: agg needs <window> <lateness> <lanes> <step> <horizon> <trigger> \
+                  <key_ir> <time_ir> <emit_ir> [<kind>[/<param>]:<sel_ir>[:<filter_ir>]]...\n",
             ),
             1,
         );
     }
+    // The trigger: `close`, `continuous`, `count/<n>` or `events/<n>`.
+    let trigger = {
+        let (a, b) = argv[6];
+        let t = &arec[a..b];
+        let counted = |prefix: &[u8], kind: u8| -> Option<AggTrigger> {
+            let n = t.strip_prefix(prefix)?;
+            let n = parse_i64(n).filter(|v| (1..=u32::MAX as i64).contains(v))?;
+            Some(AggTrigger {
+                kind,
+                count: n as u32,
+            })
+        };
+        let parsed = match t {
+            b"close" => Some(AggTrigger::ON_CLOSE),
+            b"continuous" => Some(AggTrigger { kind: 1, count: 0 }),
+            _ => counted(b"count/", 2).or_else(|| counted(b"events/", 3)),
+        };
+        match parsed {
+            Some(t) => t,
+            None => {
+                return (
+                    append(
+                        &mut *st_out,
+                        0,
+                        b"error: trigger must be close, continuous, count/<n> or events/<n> (n 1..4294967295)\n",
+                    ),
+                    1,
+                )
+            }
+        }
+    };
     let mut nums = [0i64; 5];
     for (k, slot) in nums.iter_mut().enumerate() {
         let (a, b) = argv[1 + k];
@@ -2052,7 +3374,7 @@ pub fn agg_from_argv(
     // key / time / emit, each a flat checked IR.
     // Each program decodes into `st_ir` (module state) before it is framed.
     for k in 0..3 {
-        let (a, b) = argv[6 + k];
+        let (a, b) = argv[7 + k];
         let Some(ilen) = hex_decode(&arec[a..b], &mut *st_ir) else {
             return (
                 append(&mut *st_out, 0, b"error: a program is not valid IR hex\n"),
@@ -2064,9 +3386,10 @@ pub fn agg_from_argv(
         }
     }
 
-    // Operators: `<kind>[/<param>]:<selector_ir_hex>`, selector optionally
-    // empty. TopK (6) and Quantile (7) take their parameter; no other kind does.
-    let nops = argc - 9;
+    // Operators: `<kind>[/<param>]:<selector_ir_hex>[:<filter_ir_hex>]`, the
+    // selector optionally empty. TopK (6) and Quantile (7) take their
+    // parameter; no other kind does.
+    let nops = argc - 10;
     if nops > 255 {
         return (append(&mut *st_out, 0, b"error: too many operators\n"), 1);
     }
@@ -2079,14 +3402,14 @@ pub fn agg_from_argv(
     // Distinct (5), TopK (6) or Quantile (7) at load; refused here first.
     let mut has_collection = false;
     for k in 0..nops {
-        let (a, b) = argv[9 + k];
+        let (a, b) = argv[10 + k];
         let arg = &arec[a..b];
         let Some(colon) = arg.iter().position(|c| *c == b':') else {
             return (
                 append(
                     &mut *st_out,
                     0,
-                    b"error: an operator must be <kind>[/<param>]:<sel_ir>\n",
+                    b"error: an operator must be <kind>[/<param>]:<sel_ir>[:<filter_ir>]\n",
                 ),
                 1,
             );
@@ -2131,7 +3454,11 @@ pub fn agg_from_argv(
                 }
             },
         };
-        let sel = &arg[colon + 1..];
+        let progs = &arg[colon + 1..];
+        let (sel, filter) = match progs.iter().position(|c| *c == b':') {
+            Some(c) => (&progs[..c], &progs[c + 1..]),
+            None => (progs, &progs[progs.len()..]),
+        };
         let ilen = if sel.is_empty() {
             0
         } else {
@@ -2163,7 +3490,27 @@ pub fn agg_from_argv(
         if !put_ir_prog(&mut *st_cont, &mut w, &st_ir[..ilen]) {
             return (append(&mut *st_out, 0, b"error: container too large\n"), 1);
         }
+        let flen = if filter.is_empty() {
+            0
+        } else {
+            match hex_decode(filter, &mut *st_ir) {
+                Some(n) => n,
+                None => {
+                    return (
+                        append(&mut *st_out, 0, b"error: a filter is not valid IR hex\n"),
+                        1,
+                    )
+                }
+            }
+        };
+        if !put_ir_prog(&mut *st_cont, &mut w, &st_ir[..flen]) {
+            return (append(&mut *st_out, 0, b"error: container too large\n"), 1);
+        }
     }
+    w = match pk_trigger(&mut *st_cont, w, trigger) {
+        Ok(p) => p,
+        Err(_) => return (append(&mut *st_out, 0, b"error: container too large\n"), 1),
+    };
     emit_hex_buf(st_cont, w, &mut *st_out)
 }
 
@@ -2368,7 +3715,13 @@ pub fn parse_bindings<'a>(
         if split_on(spec, b',', &mut f) != 6 {
             return None;
         }
-        methods[b] = binding_method(f[4])?;
+        // An empty method is the contract's: `graph` takes it from the
+        // operation the effect names. Op 0 is no exchange op, so it marks it.
+        methods[b] = if f[4].is_empty() {
+            (0, 0)
+        } else {
+            binding_method(f[4])?
+        };
         fields[b] = f;
 
         let mut kvs = [b"".as_slice(); MAX_BINDING_PARAMS];

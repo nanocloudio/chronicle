@@ -68,7 +68,7 @@ elements a map stage reads are messages. `encode_frame` and `decode_frame` in
 
 <p align="center">
   <img src="../diagrams/pipeline.svg"
-       alt="A record arrives on record_in or request_in. The optional decode program parses bytes into a frame. Field 255 selects one of up to eight loaded versions, or the default. The selected version's stages run in order, each a compute, decision or map stage. The optional encode program renders the result. An unknown version is refused and answered 503; a failing stage takes its failure route or fails, answered 500. A control port adds, flips and removes versions."
+       alt="A record arrives on record_in or request_in. The optional decode program parses bytes into a frame. Field 255 selects one of up to eight loaded versions, or the default. The selected version's stages run in order, each a compute, decision, map or guard stage. The optional encode program renders the result. An unknown version is refused and answered 503; a failing stage takes its failure route or fails, answered 500. A control port adds, flips and removes versions."
        width="920">
 </p>
 
@@ -98,9 +98,13 @@ any pipeline:
 [nstages:u8] then nstages × [route:u8][max_cost:u32 LE][code_len:u16 LE][code]
 ```
 
-`route` is the index of the stage a failure goes to, or `0xff` for none. A
-stage that fails with no route fails the record, which is counted, and its
-exchange is answered 500. A route walk is bounded, so a route cycle ends rather
+`route` is the index of the stage a failure goes to, or `0xff` for none. The
+stage routed to is handed what the failed stage read, and the chain continues
+from it. A `.plan` states a route as `call x = f(a) else y;`, and the lowering
+writes it only within one compute run (see
+[authoring.md](../guides/authoring.md#failure-routes-and-guards)). A stage that
+fails with no route fails the record, which is counted, and its exchange is
+answered 500. A route walk is bounded, so a route cycle ends rather
 than hangs. An `ir` param is checked IR that the module lowers at load
 into a single default-version table; a `versions` param supplies a ready-made
 multi-version table.
@@ -121,12 +125,14 @@ Transformation bytecode by default. The optional
 | `00` compute | Transformation bytecode | the expression evaluator |
 | `01` decision | a [Decision](model.md) container | the decision driver |
 | `02` map | a map container (`MAP_HEADER` and a predicate) | the bounded map driver |
+| `03` guard | a bool program over the record | the expression evaluator; true passes the record on unchanged, false or unknown fails the stage (`GuardFailed`) |
 
 Any other kind fails the load whole (`LowerError::BadKind`, the module's FAULT);
 a stage is never run as a kind it does not declare. The kinds travel beside the
 container rather than inside it, so a container read on its own is all compute.
 Each kind is checked at load by its own scanner: an unknown opcode fails a
-compute stage and a malformed container fails a decision stage. A stage whose
+compute or guard stage and a malformed container fails a decision or map
+stage. A stage whose
 kind is not declared is scanned as compute, so a decision body is never
 admitted unchecked.
 
@@ -184,8 +190,17 @@ and allocation-free:
   correct window.
 - **Watermark**: `max_event_time − lateness`. A pane finalises when its end
   falls at or below the watermark.
-- **Lanes**: bounded keyed cardinality. A new key past the ceiling is dropped
-  and counted, deterministically.
+- **Lanes**: bounded keyed cardinality, counted in keys held at once. A lane
+  is released once every window of its key has closed and passed the
+  correction horizon. A key that finds every lane held is counted in
+  `lane_overflows` and each of its event's open windows is emitted with its
+  state absent. The key's bucket in a small refusal record keeps the event's
+  time, so a lane the key takes later emits absent for any window that may
+  hold the refused event.
+- **Pane budget**: a lane holds `MAX_PANES` panes, and a definition needing
+  more than `ceil((size + lateness + horizon) / step)` of them is refused at
+  load. Panes the new watermark closes are finalised and reclaimed before an
+  event is routed, so within the budget an event always finds its panes.
 - **Fixed-size operators**: `Count`, `Sum`, `Min`, `Max` and `Avg`, each
   retractable.
 - **Corrections**: a late event within `correction_horizon` folds into its

@@ -31,6 +31,13 @@ pub enum GraphError {
     /// instance runs (`MAX_INSTANCE_STAGES`). The run lowers to a single instance, so a
     /// longer one would build an instance that fails every record.
     RunTooLong,
+    /// A stage's failure route names a stage outside its own compute run.
+    /// A route is an index into one instance's stage table, so it cannot
+    /// reach a stage another instance runs.
+    RouteOutsideRun,
+    /// A compute run packs to a larger `ir` param than a pipeline instance
+    /// loads (`PIPE_PROG_BUF`).
+    RunIrTooLarge,
 }
 
 /// One module instance in the graph: an instance name, an optional module type

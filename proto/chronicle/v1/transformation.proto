@@ -1,6 +1,6 @@
-// Artefact 3: TRANSFORMATION — maps typed input values to typed output values.
-// Construction is a checked CEL expression (or a canonical field mapping) that
-// builds the output message. Reuses the Expression evaluator at runtime.
+// Artefact 3: TRANSFORMATION — maps one typed input value to one typed output
+// value. Construction is a checked CEL expression that builds the output
+// message. Reuses the Expression evaluator at runtime.
 syntax = "proto3";
 
 package chronicle.v1;
@@ -12,37 +12,17 @@ message Transformation {
 
   TypeRef input = 2;
   TypeRef output = 3;
-  Cardinality cardinality = 4;
 
-  // Exactly one construction strategy.
-  oneof construction {
-    // Compiled expression constructing an `output` message from `input`.
-    CompiledExpression compiled = 5;
-    // Canonical field-by-field mapping (declarative alternative to CEL).
-    Mapping mapping = 6;
-  }
+  // Compiled expression constructing an `output` message from `input`.
+  CompiledExpression compiled = 4;
 
-  // Optional pre/post validation via Expression references returning bool.
-  repeated ArtefactRef validation = 7;
+  // Guards: Expressions returning bool. Each `requires` reads the input and
+  // runs before the construction; each `ensures` reads the output and runs
+  // after it. A guard that does not hold (false, or unknown because it read an
+  // absent value) fails the stage, which then takes its failure route if it
+  // has one.
+  repeated ArtefactRef requires = 5;
+  repeated ArtefactRef ensures = 6;
 
-  uint64 max_cost = 8;
-  StructuredError on_error = 9; // template for structured failure
-}
-
-enum Cardinality {
-  CARDINALITY_UNSPECIFIED = 0;
-  CARDINALITY_ONE = 1;        // one input -> one output
-  CARDINALITY_OPTIONAL = 2;   // one input -> zero or one output (filter)
-  CARDINALITY_MANY = 3;       // one input -> zero or more outputs (fan-out)
-}
-
-// A declarative field mapping: each entry sets an output field from a checked
-// CEL expression over the input. Ordered for canonical representation.
-message Mapping {
-  repeated FieldMapping fields = 1;
-}
-
-message FieldMapping {
-  string output_field_path = 1;   // e.g. "customer_id" or "totals.gross"
-  CompiledExpression value = 2;   // compiled expression over `input`
+  uint64 max_cost = 7;
 }

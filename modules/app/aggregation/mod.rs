@@ -2,9 +2,14 @@
 //!
 //! PARAM-DRIVEN: the aggregation definition is NOT baked — it arrives as the
 //! `program` param (a `blob`), a serialised container:
-//!   [window_size:i64][lateness:i64][max_lanes:u32]
+//!   [window_size:i64][lateness:i64][max_lanes:u32][window_step:i64]
+//!   [correction_horizon:i64]
 //!   [key prog][time prog][emit prog]           (prog = [cost:u32][len:u16][code])
-//!   [nops:u8] then per op [kind:u8][selector prog]
+//!   [nops:u8] then per op
+//!     [kind:u8][param:u16, TopK and Quantile only][selector prog][filter prog]
+//!   [trigger: none | 1 | 2 count:u32 | 3 count:u32]
+//! or the same definition as the `ir` param, its programs as flat checked IR,
+//! which this module lowers at load (`lower_core::lower_def`).
 //! So one aggregation binary runs ANY Aggregation: the compiler emits the
 //! bytecode, a config packs the container, this module runs the event-time
 //! engine over it. The bounded, no-alloc engine + container readers live in
@@ -41,13 +46,13 @@ pub mod agg {
     // either size: `lane_overflows` and `pane_overflows` mean the same thing on an
     // RP2040 as on a Pi 5.
     //
-    // `super::TINY` is the class the module's own buffers are keyed on, named
-    // once at the crate root.
-    use super::TINY;
-    const AGG_CAP_LANES: usize = if TINY { 4 } else { 16 };
-    const AGG_CAP_PANES: usize = if TINY { 4 } else { 8 };
-    const AGG_CAP_OPS: usize = if TINY { 4 } else { 8 };
-    const AGG_CAP_COLL: usize = if TINY { 4 } else { 16 };
+    // What each class holds is defined once, in `pipeline_core`, where
+    // `chronicle graph` reads it for the target it lowers for.
+    use super::CLASS;
+    const AGG_CAP_LANES: usize = agg_lanes_for(CLASS);
+    const AGG_CAP_PANES: usize = agg_panes_for(CLASS);
+    const AGG_CAP_OPS: usize = agg_ops_for(CLASS);
+    const AGG_CAP_COLL: usize = agg_coll_for(CLASS);
 
     include!("../../common/vm_core.rs");
     include!("../../common/pipeline_core.rs");
@@ -68,7 +73,7 @@ use agg::{
     admit_frame, agg_op_read, drain_all, frame_len, ingest, lower_def, read_prog, Accounting,
     Admit, AggSpec, AggState, BarrierGate, BlobIn, Durability, EmitTrigger, Mode, OpSpec, Pending,
     Staged, SysChan, ACCT_IS_GAUGE, ACCT_METRIC_COUNT, COLL_CAP, KEY_CAP, MAX_LANES, MAX_OPS,
-    MAX_PANES,
+    MAX_PANES, REFUSED_BUCKETS,
 };
 use agg::{proposal_reply_action, ReplyAction};
 
@@ -89,6 +94,13 @@ include!("../../common/telemetry_core.rs");
 ///
 /// RP2040 class: the whole arena is 64 KiB.
 const TINY: bool = abi::config::TARGET_CLASS == abi::config::target_class::TINY;
+/// This target's class, as `pipeline_core` numbers the classes it sizes by.
+const CLASS: u8 = abi::config::TARGET_CLASS;
+const _: () = assert!(
+    abi::config::target_class::TINY == agg::CLASS_TINY
+        && abi::config::target_class::SMALL == agg::CLASS_SMALL
+        && abi::config::target_class::HOST == agg::CLASS_HOST
+);
 /// RP2350 class: an MCU, but not that one (or the tiny one).
 const SMALL: bool = abi::config::TARGET_CLASS <= abi::config::target_class::SMALL;
 
@@ -109,7 +121,7 @@ const fn by_arena(tiny: usize, small: usize, host: usize) -> usize {
     }
 }
 
-const CONT_BUF: usize = by_arena(1024, 2048, 4096);
+const CONT_BUF: usize = agg::agg_cont_buf_for(CLASS);
 /// Input event buffer, sized to the port max_record so a whole typed event frame
 /// from an upstream pipeline/decision module is admitted — never a partial.
 const REC_BUF: usize = by_arena(512, 1024, 4096);
@@ -145,19 +157,21 @@ const EMIT_Q_CAP: usize = EMIT_FRAMES_PER_EVENT * (2 + EMIT_FRAME_MAX);
 /// declares, so the three cannot drift apart:
 ///
 /// - global: `[ver:u8][max_ops:u8][max_panes:u8][max_event_time:i64]` + seven
-///   `u32` counters + `[nlanes:u8]` + `[processing_clock:u64]`;
-/// - per lane: `[key_is_int:u8][key_len:u16][key…KEY_CAP][finalized_high:i64][npanes:u8]`;
+///   `u32` counters + `[refused:i64 × REFUSED_BUCKETS]` + `[nlanes:u8]` +
+///   `[processing_clock:u64]`;
+/// - per lane: `[slot:u8][key_is_int:u8][key_len:u16][key…KEY_CAP][refused_at:i64][npanes:u8]`
+///   (an int key's 8 bytes are fewer than a full byte key's);
 /// - per pane: `[finalized:u8][window_start:i64]` + `[a:i64][b:i64]×MAX_OPS`
 ///   + `[since_emit:u32][coll_len:u8]` + `[i64 × COLL_CAP]`.
-const SNAPSHOT_GLOBAL_BYTES: usize = 3 + 8 + 7 * 4 + 1 + 8;
-const SNAPSHOT_LANE_BYTES: usize = 1 + 2 + KEY_CAP + 8 + 1;
+const SNAPSHOT_GLOBAL_BYTES: usize = 3 + 8 + 7 * 4 + 8 * REFUSED_BUCKETS + 1 + 8;
+const SNAPSHOT_LANE_BYTES: usize = 1 + 1 + 2 + KEY_CAP + 8 + 1;
 const SNAPSHOT_PANE_BYTES: usize = 1 + 8 + 16 * MAX_OPS + 4 + 1 + 8 * COLL_CAP;
 // One line, and pinned that way: the limit register extracts a constant's
 // right-hand side per line, so a rustfmt wrap would read as an empty value.
 #[rustfmt::skip]
 const SNAPSHOT_EXACT: usize = SNAPSHOT_GLOBAL_BYTES + MAX_LANES * (SNAPSHOT_LANE_BYTES + MAX_PANES * SNAPSHOT_PANE_BYTES);
 /// The largest snapshot the module will stage, so EVERY admitted state is
-/// checkpointable. `SNAPSHOT_EXACT` plus 15% headroom, rounded up to a 4 KiB
+/// checkpointable. `SNAPSHOT_EXACT` plus 10% headroom, rounded up to a 4 KiB
 /// boundary: 40,960 at the full capacities, 4,096 at `TINY`. The
 /// checkpoint buffer and the `checkpoint_out` record are both sized to this, so a
 /// full snapshot travels as one retained record — delivered atomically, retained
@@ -166,7 +180,7 @@ const SNAPSHOT_EXACT: usize = SNAPSHOT_GLOBAL_BYTES + MAX_LANES * (SNAPSHOT_LANE
 /// The headroom is there because `SNAPSHOT_EXACT` is exact for the LAYOUT, and a
 /// rounded staging buffer costs nothing a 4 KiB granule was not going to spend
 /// anyway.
-const MAX_SNAPSHOT: usize = ((SNAPSHOT_EXACT * 115) / 100).div_ceil(4096) * 4096;
+const MAX_SNAPSHOT: usize = ((SNAPSHOT_EXACT * 110) / 100).div_ceil(4096) * 4096;
 /// The point of deriving it: a capacity change that outgrows the staging buffer
 /// fails the build instead of returning `None` from `snapshot` at runtime and
 /// skipping every checkpoint.
@@ -411,6 +425,25 @@ pub extern "C" fn module_new(
             };
         } else if let Some(n) = s.prog_in.whole() {
             s.cont_len = n as u16;
+        }
+        // A definition that was given but does not lower or read as a spec
+        // (a window shape this target cannot fold, more operators than it
+        // holds, a trigger it cannot read) is a terminal fault, named here,
+        // not an instance that silently takes no events.
+        if !cut && (s.ir_in.given() || s.prog_in.given()) {
+            let mut ops = [OpSpec {
+                kind: agg::AggOp::Count,
+                selector: &[],
+                sel_cost: 0,
+                predicate: &[],
+                pred_cost: 0,
+            }; MAX_OPS];
+            if build_spec(&s.cont[..s.cont_len as usize], &mut ops).is_none() {
+                s.faulted = true;
+                let m: &'static [u8] =
+                    b"[aggregation] FAULT: the definition does not load on this target";
+                dev_log(sys, 1, m.as_ptr(), m.len());
+            }
         }
         // Resume from a checkpoint if one was supplied — durable deterministic
         // state, restored in place from the checkpoint stage over the fresh
@@ -737,6 +770,22 @@ fn build_spec<'a>(
     let correction_horizon = i64::from_le_bytes([
         cont[28], cont[29], cont[30], cont[31], cont[32], cont[33], cont[34], cont[35],
     ]);
+    // A sliding window's step is at most its size, and a key's windows fit
+    // the panes a lane holds on this target, so none is ever left unopened.
+    if window_size <= 0 || window_step < 0 || window_step > window_size {
+        return None;
+    }
+    let step = if window_step > 0 {
+        window_step
+    } else {
+        window_size
+    };
+    if lateness < 0
+        || correction_horizon < 0
+        || agg::agg_panes_needed(window_size, step, lateness, correction_horizon) > MAX_PANES as i64
+    {
+        return None;
+    }
     let (key_cost, key_code, o1) = read_prog(cont, 36)?;
     let (time_cost, time_code, o2) = read_prog(cont, o1)?;
     let (emit_cost, emit_code, o3) = read_prog(cont, o2)?;
@@ -753,12 +802,15 @@ fn build_spec<'a>(
     let mut i = 0usize;
     while i < nops {
         let (kind, after) = agg_op_read(cont, off)?;
-        let (sel_cost, selector, next) = read_prog(cont, after)?;
+        let (sel_cost, selector, after_sel) = read_prog(cont, after)?;
+        let (pred_cost, predicate, next) = read_prog(cont, after_sel)?;
         off = next;
         ops[i] = OpSpec {
             kind,
             selector,
             sel_cost,
+            predicate,
+            pred_cost,
         };
         i += 1;
     }
@@ -970,6 +1022,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             kind: agg::AggOp::Count,
             selector: &[],
             sel_cost: 0,
+            predicate: &[],
+            pred_cost: 0,
         }; MAX_OPS];
         let cont = core::slice::from_raw_parts(s.cont.as_ptr(), cont_len);
         let Some((spec, _nops)) = build_spec(cont, &mut ops) else {

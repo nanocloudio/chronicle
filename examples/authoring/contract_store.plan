@@ -1,0 +1,39 @@
+// A resource with a contract, and a plan that imports another.
+//
+// `orders_store` declares what it is (an upstream) and the operations an
+// effect may ask of it, each with the exchange method it asks and the types
+// it carries. `chronicle author` seals that as a ResourceContract the Plan
+// references; an effect naming no declared operation is refused. A binding
+// may then leave its method empty and `chronicle graph` takes the
+// operation's. The import pins the plan this one depends on by digest:
+// activation refuses this plan on a node that does not hold it.
+// tools/e2e/resource-contract.sh drives all of it.
+plan t.contract_store {
+
+  import t.base @ sha256:5f0c7a3e1d2b4968a7c3e5f1d9b2a4c6e8f0a1b3c5d7e9f2a4b6c8d0e1f3a5b7;
+
+  message t.Order {
+    id: string = 1;
+    amount: int = 2;
+  }
+
+  transformation stamp(o: t.Order) -> t.Order {
+    t.Order { id: o.id, amount: o.amount }
+  }
+
+  resource orders_store required {
+    kind upstream;
+    operation put PUT t.Order -> t.Order;
+    operation notify PUBLISH t.Order -> t.Order;
+  }
+
+  pipeline process(o: t.Order) -> t.Order {
+    call stamped = stamp(o);
+    effect stored = @orders_store.put(stamped);
+    return stamped;
+  }
+
+  entry process = process;
+
+  provenance revision "example" toolchain "chronicle";
+}

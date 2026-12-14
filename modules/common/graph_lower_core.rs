@@ -1,20 +1,25 @@
 // Pipeline -> module graph lowering, on device.
 //
 // This is the layer that removes judgment from graph construction. Given an
-// ordered list of graph stages — each pure COMPUTE, a MAP, a DECISION, or a connector
-// EFFECT — the graph is a PURE FUNCTION of the stage kinds. No human decides
+// ordered list of graph stages — each pure COMPUTE, a MAP, a DECISION, an
+// AGGREGATION or a connector EFFECT — the graph is a PURE FUNCTION of the stage
+// kinds. No human decides
 // what becomes an instance; the policy is fixed:
 //
-//   * a maximal run of consecutive COMPUTE and MAP stages collapses into ONE
-//     `pipeline` instance whose `ir` param runs them as a bytecode chain
-//     (a `stage_kinds` param names the maps), so pure compute never touches a
-//     channel;
+//   * a maximal run of consecutive COMPUTE, MAP and GUARD stages collapses
+//     into ONE `pipeline` instance whose `ir` param runs them as a bytecode
+//     chain (a `stage_kinds` param names the maps and guards), so pure compute
+//     never touches a channel. A failure route stays inside its run: it is
+//     written as an index into that instance's stage table;
 //   * a DECISION becomes its own instance, which also breaks the surrounding
 //     compute run. Not for control flow — a decision chooses a value, and the
 //     pipeline runtime can run one as a stage — but because a stage table is
 //     bounded by PROG_BUF and MAX_INSTANCE_STAGES while a decision container is
 //     not, and the decision module reports an audit a stage does not
 //     (docs/bytecode_policy.md, rule 4);
+//   * an AGGREGATION becomes its own `aggregation` instance, carrying its
+//     definition as an `ir` container: it holds state across records and emits
+//     when its windows fire, so it cannot be a stage of a run;
 //   * each EFFECT becomes a genuine connector instance — the provider module its
 //     binding names — wired into the transport;
 //   * dataflow is threaded in stage order, `cli_in -> ... -> cli_out` on a host
@@ -154,6 +159,14 @@ pub enum GraphStage<'a> {
     /// predicate). It does not branch, so it joins the surrounding compute
     /// run in one pipeline instance, named by that instance's `stage_kinds`.
     Map { container: &'a [u8] },
+    /// A guard's flat checked IR: a bool program that passes the record on
+    /// when it holds and fails the stage when it does not. It joins the
+    /// surrounding compute run, named by `stage_kinds` like a map.
+    Guard { stage_ir: &'a [u8] },
+    /// An aggregation's IR container (`pack_core::pack_agg_ir_def`). It holds
+    /// state across records and emits on its own schedule, so it is its own
+    /// `aggregation` instance, like a decision.
+    Aggregation { container: &'a [u8] },
     /// A connector effect.
     Effect(Connector<'a>),
 }
@@ -331,7 +344,7 @@ pub fn lower_pipeline(
 ) -> Result<usize, GraphError> {
     let mut profile = TargetProfile::host();
     profile.target = target;
-    lower_pipeline_with(stages, &profile, tick_us, out, scratch)
+    lower_pipeline_with(stages, &[], &profile, tick_us, out, scratch)
 }
 
 /// Lower `stages` into fluxor graph YAML for `profile`.
@@ -339,8 +352,15 @@ pub fn lower_pipeline(
 /// `scratch` holds the packed `ir` container for the largest compute run
 /// before it is hex-encoded; it must be at least as large as that container.
 /// Pure and deterministic: identical inputs render identical bytes.
+///
+/// `routes` is parallel to `stages`: entry `i` is the index in `stages` that
+/// stage `i` continues from when it fails, or `ROUTE_NONE`. A shorter slice
+/// leaves the remaining stages unrouted. A route must stay inside its stage's
+/// compute run ([`GraphError::RouteOutsideRun`]); it is written as the index
+/// within that run's instance.
 pub fn lower_pipeline_with(
     stages: &[GraphStage],
+    routes: &[u8],
     profile: &TargetProfile,
     tick_us: u32,
     out: &mut [u8],
@@ -351,7 +371,7 @@ pub fn lower_pipeline_with(
     let mut needs_net = false;
 
     // Per-kind instance counts, so repeated instances get stable unique names.
-    let (mut pipe_n, mut decision_n) = (0usize, 0usize);
+    let (mut pipe_n, mut decision_n, mut agg_n) = (0usize, 0usize, 0usize);
     // Per-KIND instance counters, keyed by the document's own word for the
     // effect: a second `redis` is `redis2`, while the first `kafka` starts
     // fresh. The kinds are whatever the bindings name, so the table is
@@ -383,15 +403,18 @@ pub fn lower_pipeline_with(
     // Per pipeline instance: the provider instance it asks, when it carries an effect.
     let mut requester_of = [None::<usize>; MAX_CHAIN];
     let mut ir_spans = [(0usize, 0usize); MAX_CHAIN];
-    // Per chain NODE (not per stage): 0 pipeline, 1 decision, 2 effect.
+    // Per chain instance (not per stage): 0 pipeline, 1 decision, 2 effect,
+    // 3 aggregation.
     let mut kinds = [0u8; MAX_CHAIN];
+    // A decision's or an aggregation's container, by chain position.
     let mut decisions = [&[] as &[u8]; MAX_CHAIN];
-    // Per pipeline instance: its stages' kinds (`STAGE_KIND_COMPUTE` or
-    // `STAGE_KIND_MAP`), and whether any is a map — only then does the instance
-    // carry a `stage_kinds` param.
+    // Per pipeline instance: its stages' kinds (`STAGE_KIND_COMPUTE`,
+    // `STAGE_KIND_MAP` or `STAGE_KIND_GUARD`).
     let mut run_kinds = [[0u8; MAX_INSTANCE_STAGES]; MAX_CHAIN];
     let mut run_lens = [0usize; MAX_CHAIN];
-    let mut run_maps = [false; MAX_CHAIN];
+    // Whether any stage of the run is not compute, so the instance needs
+    // `stage_kinds` to tell them apart.
+    let mut run_kinded = [false; MAX_CHAIN];
 
     // The packed stage IR containers for each compute run live end to end in
     // `scratch`; `ir_spans` records where each one is.
@@ -403,17 +426,19 @@ pub fn lower_pipeline_with(
             return Err(GraphError::TooLarge);
         }
         match &stages[i] {
-            GraphStage::Compute { .. } | GraphStage::Map { .. } => {
+            GraphStage::Compute { .. } | GraphStage::Map { .. } | GraphStage::Guard { .. } => {
                 // Collapse the maximal run of consecutive compute (and map)
                 // stages into one pipeline instance — the policy that keeps pure
                 // compute off the wire. A map's container rides in its stage
                 // slot verbatim; `stage_kinds` tells the instance which it is.
                 let mut run = [&[] as &[u8]; MAX_INSTANCE_STAGES];
                 let mut n_run = 0usize;
+                let run_start = i;
                 loop {
                     let (bytes, kind) = match stages.get(i) {
                         Some(GraphStage::Compute { stage_ir }) => (*stage_ir, STAGE_KIND_COMPUTE),
                         Some(GraphStage::Map { container }) => (*container, STAGE_KIND_MAP),
+                        Some(GraphStage::Guard { stage_ir }) => (*stage_ir, STAGE_KIND_GUARD),
                         _ => break,
                     };
                     if n_run >= MAX_INSTANCE_STAGES {
@@ -421,13 +446,30 @@ pub fn lower_pipeline_with(
                     }
                     run[n_run] = bytes;
                     run_kinds[n_chain][n_run] = kind;
-                    run_maps[n_chain] |= kind == STAGE_KIND_MAP;
+                    run_kinded[n_chain] |= kind != STAGE_KIND_COMPUTE;
                     n_run += 1;
                     i += 1;
                 }
                 run_lens[n_chain] = n_run;
-                let packed = pack_ir_stages(&mut scratch[scratch_used..], &run[..n_run], &[])
-                    .map_err(|_| GraphError::TooLarge)?;
+                // Each route, as an index into this run's stage table.
+                let mut local = [ROUTE_NONE; MAX_INSTANCE_STAGES];
+                for (k, slot) in local.iter_mut().enumerate().take(n_run) {
+                    let r = routes.get(run_start + k).copied().unwrap_or(ROUTE_NONE);
+                    if r == ROUTE_NONE {
+                        continue;
+                    }
+                    let t = r as usize;
+                    if t < run_start || t >= i {
+                        return Err(GraphError::RouteOutsideRun);
+                    }
+                    *slot = (t - run_start) as u8;
+                }
+                let packed =
+                    pack_ir_stages(&mut scratch[scratch_used..], &run[..n_run], &local[..n_run])
+                        .map_err(|_| GraphError::TooLarge)?;
+                if packed > PIPE_PROG_BUF {
+                    return Err(GraphError::RunIrTooLarge);
+                }
                 ir_spans[n_chain] = (scratch_used, packed);
                 scratch_used += packed;
 
@@ -446,6 +488,19 @@ pub fn lower_pipeline_with(
                 let nl = instance_name(b"decision", decision_n, &mut name)?;
                 decision_n += 1;
                 kinds[n_chain] = 1;
+                decisions[n_chain] = container;
+                let c = &mut chain[n_chain];
+                set(&mut c.name, &mut c.name_len, &name[..nl])?;
+                set(&mut c.in_port, &mut c.in_len, b"record_in")?;
+                set(&mut c.out_port, &mut c.out_len, b"result_out")?;
+                n_chain += 1;
+                i += 1;
+            }
+            GraphStage::Aggregation { container } => {
+                let mut name = [0u8; NAME_CAP];
+                let nl = instance_name(b"aggregation", agg_n, &mut name)?;
+                agg_n += 1;
+                kinds[n_chain] = 3;
                 decisions[n_chain] = container;
                 let c = &mut chain[n_chain];
                 set(&mut c.name, &mut c.name_len, &name[..nl])?;
@@ -581,7 +636,7 @@ pub fn lower_pipeline_with(
                     p = gput_u32(out, p, c.method as u32)?;
                     p = gput(out, p, b"\n")?;
                 }
-                if run_maps[k] {
+                if run_kinded[k] {
                     p = gput(out, p, b"      stage_kinds: {hex: \"")?;
                     p = put_hex(out, p, &run_kinds[k][..run_lens[k]])?;
                     p = gput(out, p, b"\"}\n")?;
@@ -595,6 +650,16 @@ pub fn lower_pipeline_with(
                     p = gput(out, p, b"    type: decision\n")?;
                 }
                 p = gput(out, p, b"    params:\n      program: {hex: \"")?;
+                p = put_hex(out, p, decisions[k])?;
+                p = gput(out, p, b"\"}\n")?;
+            }
+            3 => {
+                // The same naming rule: the first is `aggregation`. Its
+                // definition travels as IR, which the module lowers at load.
+                if chain[k].name() != b"aggregation" {
+                    p = gput(out, p, b"    type: aggregation\n")?;
+                }
+                p = gput(out, p, b"    params:\n      ir: {hex: \"")?;
                 p = put_hex(out, p, decisions[k])?;
                 p = gput(out, p, b"\"}\n")?;
             }

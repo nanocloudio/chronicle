@@ -1,0 +1,35 @@
+// A guarded transformation with a failure route, lowered to a running graph.
+//
+// `price` requires `in_range`: an order whose amount is out of range fails the
+// guard, and `else review` continues the pipeline at `review`, which is handed
+// the order exactly as `price` was. An order in range is priced (tier 1) and
+// then reviewed (tier + 10 = 11); one out of range is only reviewed (tier 10).
+// tools/e2e/guarded-route.sh drives both through the running graph.
+plan t.guarded_route {
+
+  message t.Order {
+    id: string = 1;
+    amount: int = 2;
+    tier: int = 3;
+  }
+
+  expression in_range(o: t.Order) -> bool { o.amount > 0 && o.amount < 10000 }
+
+  transformation price(o: t.Order) -> t.Order requires in_range {
+    t.Order { id: o.id, amount: o.amount, tier: 1 }
+  }
+
+  transformation review(o: t.Order) -> t.Order {
+    t.Order { id: o.id, amount: o.amount, tier: o.tier + 10 }
+  }
+
+  pipeline process(o: t.Order) -> t.Order {
+    call priced = price(o) else reviewed;
+    call reviewed = review(priced);
+    return reviewed;
+  }
+
+  entry process = process;
+
+  provenance revision "example" toolchain "chronicle";
+}
