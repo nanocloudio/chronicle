@@ -226,7 +226,7 @@ pub const MAX_SET: usize = 8;
 ///
 /// Sized for the largest artefact kind, which is a decision: a packed
 /// container grows with its arms, and the shipping examples measure 74-138
-/// bytes per arm depending on how many fields the outcome constructs. A full
+/// bytes per arm depending on how many fields the result constructs. A full
 /// `MAX_RULE` table is therefore ~4.5 KB at the richer end, so 16 KiB leaves
 /// the arm count as the bound an author meets rather than the buffer.
 pub const BIN_BUF: usize = 16384;
@@ -241,9 +241,9 @@ pub const BIN_BUF: usize = 16384;
 /// CLI cannot produce; in the other, an engine sizing for artefacts no author can
 /// emit. Neither is detectable from either file alone.
 ///
-/// Held against the FULL tier, which is the one a full-arena engine sizes to:
-/// equality there means such an engine loads anything assembled here. The floor
-/// tier is deliberately below this — an RP2040-class target admits less than the
+/// Held against `HOST`, which is the one a full-arena engine sizes to:
+/// equality there means such an engine loads anything assembled here. `TINY` is
+/// deliberately below this — an RP2040-class target admits less than the
 /// CLI can produce, and that gap is a property of the target rather than a
 /// mistake, so it is not what this assert guards.
 const _: () = assert!(BIN_BUF >= MAX_CONTAINER_BIN_FULL);
@@ -270,11 +270,11 @@ fn too_many_stages(out: &mut [u8]) -> (usize, i32) {
     (append(out, p, b" stages\n"), 1)
 }
 
-/// `error:` for a run of compute and map stages longer than one pipeline node
-/// runs: the run lowers to one node, which runs at most `MAX_NODE_STAGES`.
+/// `error:` for a run of compute and map stages longer than one pipeline instance
+/// runs: the run lowers to one instance, which runs at most `MAX_INSTANCE_STAGES`.
 fn run_too_long(out: &mut [u8]) -> (usize, i32) {
-    let mut p = append(out, 0, b"error: a pipeline node runs at most ");
-    p = append_u32(out, p, MAX_NODE_STAGES as u32);
+    let mut p = append(out, 0, b"error: a pipeline instance runs at most ");
+    p = append_u32(out, p, MAX_INSTANCE_STAGES as u32);
     (append(out, p, b" consecutive compute or map stages\n"), 1)
 }
 
@@ -294,9 +294,9 @@ fn stage_calls_expression(out: &mut [u8], target: &[u8]) -> (usize, i32) {
     )
 }
 
-/// Bytecode one arm's `when` or outcome program may compile to.
+/// Bytecode one arm's `when` or result program may compile to.
 ///
-/// 512 bytes because the long arm is not the predicate but the outcome: a
+/// 512 bytes because the long arm is not the predicate but the result: a
 /// pass-through arm in a chained decision constructs every field of its
 /// record, and a predicate testing a discriminant against several values
 /// compiles longer than one testing it against a single value.
@@ -553,7 +553,7 @@ pub fn compile_failed(
 /// `error: <what><name>' did not compile[ (<part>)]: <why>`. The call compiled
 /// `items` sources and `body` is the document span of the one the refusal
 /// names ([`RegError::item`]); with more than one the part is named — a
-/// decision's `rule k when`, `rule k outcome`, or `the default` for the last.
+/// decision's `rule k when`, `rule k result`, or `the default` for the last.
 #[allow(
     clippy::too_many_arguments,
     reason = "a flat reply renderer over the caller's buffers: the refusal, its document and the body it names"
@@ -579,7 +579,7 @@ pub fn reg_refused(
             rule_part(
                 &mut part,
                 i / 2,
-                if i % 2 == 0 { b" when" } else { b" outcome" },
+                if i % 2 == 0 { b" when" } else { b" result" },
             )
         };
         p = append(out, p, b" (");
@@ -640,8 +640,6 @@ pub fn scratch_refused(out: &mut [u8], name: &[u8], what: &[u8], floor: usize) -
     append(out, p, b" B\n")
 }
 
-/// `ArtefactKind::Resource` — the kind an `effect` stage targets.
-pub const KIND_RESOURCE: i32 = 8;
 pub fn agg_kind_to_op(kind: u8) -> i32 {
     match kind {
         AGG_SUM => OP_SUM,
@@ -819,7 +817,7 @@ pub fn append_plan_reason(out: &mut [u8], at: usize, k: PlanErrorKind) -> usize 
         PlanErrorKind::UnterminatedBody => append(out, at, b"unterminated body"),
         PlanErrorKind::TrailingInput => append(out, at, b"content after the plan's closing brace"),
         PlanErrorKind::MissingClause => append(out, at, b"a required clause is missing"),
-        PlanErrorKind::TooMany => append(out, at, b"too many declarations for this node"),
+        PlanErrorKind::TooMany => append(out, at, b"more entries than the plan arena holds"),
         PlanErrorKind::DuplicateClause => {
             append(out, at, b"a clause appears twice in one declaration")
         }
@@ -1066,7 +1064,7 @@ pub fn author_document(
         out_p = emit(&mut *st_out, out_p, d.name.of(src), &digest);
     }
 
-    // ---- Decisions: a compiled when + outcome per rule, plus a default ----
+    // ---- Decisions: a compiled when + result per rule, plus a default ----
     for i in 0..doc.n_decisions {
         let d = arena.decisions[i];
         let mut params = [0u8; 256];
@@ -1075,7 +1073,7 @@ pub fn author_document(
         };
         if d.n_rules as usize > MAX_RULE {
             return (
-                append(&mut *st_out, 0, b"error: too many rules for this node\n"),
+                append(&mut *st_out, 0, b"error: too many rules in one decision\n"),
                 1,
             );
         }
@@ -1124,7 +1122,7 @@ pub fn author_document(
             match compile_one(
                 &st_prog[..slen],
                 &params[..plen],
-                r.outcome.of(src),
+                r.result.of(src),
                 &mut *st_code,
                 &mut ocode[k],
             ) {
@@ -1134,10 +1132,10 @@ pub fn author_document(
                 }
                 Err(why) => {
                     let mut part = [0u8; 24];
-                    let q = rule_part(&mut part, k, b" outcome");
+                    let q = rule_part(&mut part, k, b" result");
                     let name = d.name.of(src);
                     return (
-                        compile_failed(&mut *st_out, name, &part[..q], why, src, r.outcome),
+                        compile_failed(&mut *st_out, name, &part[..q], why, src, r.result),
                         1,
                     );
                 }
@@ -1146,7 +1144,7 @@ pub fn author_document(
                 let mut what = [0u8; 24];
                 let q = append(&mut what, 0, b"rule ");
                 let q = append_u32(&mut what, q, k as u32);
-                let q = append(&mut what, q, b" outcome");
+                let q = append(&mut what, q, b" result");
                 return (
                     scratch_refused(&mut *st_out, d.name.of(src), &what[..q], f),
                     1,
@@ -1187,9 +1185,9 @@ pub fn author_document(
             when_source: b"",
             when_code: b"",
             when_cost: 0,
-            outcome_source: b"",
-            outcome_code: b"",
-            outcome_cost: 0,
+            result_source: b"",
+            result_code: b"",
+            result_cost: 0,
         }; MAX_RULE];
         // Rules are named `rule_<i>` in declaration order, which is also their
         // precedence: the first whose `when` holds wins.
@@ -1207,9 +1205,9 @@ pub fn author_document(
                 when_source: r.when.of(src),
                 when_code: &wcode[k][..wlen[k]],
                 when_cost: wcost[k],
-                outcome_source: r.outcome.of(src),
-                outcome_code: &ocode[k][..olen[k]],
-                outcome_cost: ocost[k],
+                result_source: r.result.of(src),
+                result_code: &ocode[k][..olen[k]],
+                result_cost: ocost[k],
             };
         }
         let header = HeaderSpec {
@@ -1253,7 +1251,7 @@ pub fn author_document(
         if pl.n_stages as usize > MAX_PIPELINE_STAGES {
             return too_many_stages(&mut *st_out);
         }
-        // Consecutive compute and map stages so far: they lower to one node.
+        // Consecutive compute and map stages so far: they lower to one instance.
         let mut run = 0usize;
         let mut stages = [StageSpec {
             name: b"",
@@ -1300,13 +1298,13 @@ pub fn author_document(
                 return stage_calls_expression(&mut *st_out, target);
             }
             // A decision or an effect ends the run; the graph gives each its
-            // own node.
+            // own instance.
             run = if st.kind == STAGE_EFFECT || target_kind == KIND_DECISION {
                 0
             } else {
                 run + 1
             };
-            if run > MAX_NODE_STAGES {
+            if run > MAX_INSTANCE_STAGES {
                 return run_too_long(&mut *st_out);
             }
             // A Stage carries ONE binding; a call naming more arguments would
@@ -1380,7 +1378,7 @@ pub fn author_document(
                 append(
                     &mut *st_out,
                     0,
-                    b"error: too many operators for this node\n",
+                    b"error: too many operators in one aggregation\n",
                 ),
                 1,
             );
@@ -1805,7 +1803,7 @@ pub fn graph_document(
         }
 
         // A Call names a transformation (a compute stage), a map (a stage of
-        // the compute run) or a decision (its own node). The parser refuses two
+        // the compute run) or a decision (its own instance). The parser refuses two
         // declarations sharing a name (`DuplicateName`), so at most one matches.
         let mut done = false;
         for i in 0..doc.n_transformations {
@@ -1845,7 +1843,7 @@ pub fn graph_document(
             continue;
         }
 
-        // A map is a stage of the compute run, not a node of its own: it does
+        // A map is a stage of the compute run, not an instance of its own: it does
         // not branch. Its container is built now, resolved against the schema.
         if let Some(m) = find_map(&*arena, &doc, src, target_name) {
             match map_container(schema, src, &m, &mut *st_code, &mut st_cont[used..]) {
@@ -1873,7 +1871,7 @@ pub fn graph_document(
             }
             let mut rules = [RuleSource {
                 when: b"",
-                outcome: b"",
+                result: b"",
             }; MAX_ITEMS];
             let nr = d.n_rules as usize;
             if nr > MAX_ITEMS {
@@ -1888,7 +1886,7 @@ pub fn graph_document(
             {
                 rules[r] = RuleSource {
                     when: rd.when.of(src),
-                    outcome: rd.outcome.of(src),
+                    result: rd.result.of(src),
                 };
             }
             let dn = match compile_decision(
@@ -1909,11 +1907,11 @@ pub fn graph_document(
                 }
                 Err(e) => {
                     // The item a refusal names is rule k's `when` (2k), its
-                    // outcome (2k + 1) or the default (2 * rules).
+                    // result (2k + 1) or the default (2 * rules).
                     let i = e.item().map_or(2 * nr, |i| i as usize);
                     let body = match arena.rules.get(d.first_rule as usize + i / 2) {
                         Some(rd) if i < 2 * nr && i % 2 == 0 => rd.when,
-                        Some(rd) if i < 2 * nr => rd.outcome,
+                        Some(rd) if i < 2 * nr => rd.result,
                         _ => d.default,
                     };
                     let n = 2 * nr + 1;
@@ -1992,7 +1990,7 @@ pub fn graph_document(
     }
 }
 
-/// Assemble the aggregation IR-`def` container from CLI argv: the window
+/// Assemble the aggregation IR container from CLI argv: the window
 /// scalars, the key / event-time / emit programs and each operator with its
 /// selector. Flat over caller buffers.
 #[allow(

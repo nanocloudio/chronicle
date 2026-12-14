@@ -17,7 +17,7 @@
 // drained a previously-pending output. Every mutator is expressed so that, called
 // in a legal order, the three identities above hold after each call.
 //
-// Mounted after outcome_core/io_core (it names no other core, but keeps their
+// Mounted after disposition_core/io_core (it names no other core, but keeps their
 // company as a pure no_std/alloc-free table).
 
 /// The baseline record-accounting instruments. Monotonic totals are `u64`; the two

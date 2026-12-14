@@ -230,8 +230,8 @@ pub mod vctl {
                                          // Same as ADD_VERSION, but the program is an IR-stages container the target
                                          // LOWERS at apply-time (`version_apply_ir`), so a running instance re-derives
                                          // the bytecode itself instead of trusting a pre-lowered program — the same
-                                         // self-validation the `ir_stages` param gets at module load, now for hot reload.
-    pub const ADD_VERSION_IR: u8 = 0x04; // [digest:8][tag_len:u8][tag][ir_len:u16 LE][ir_stages]
+                                         // self-validation the `ir` param gets at module load, now for hot reload.
+    pub const ADD_VERSION_IR: u8 = 0x04; // [digest:8][tag_len:u8][tag][ir_len:u16 LE][stage_ir]
 }
 
 /// Deterministic hot-reload outcomes.
@@ -380,7 +380,7 @@ pub fn version_apply(
 /// program slot here, at apply-time, via `lower_stages`. So a hot reload into a
 /// running instance ships the checked IR and the target re-derives the bytecode
 /// itself — a version that will not lower is rejected (`Overflow`/`BadMessage`)
-/// rather than stored, exactly as an unrunnable `ir_stages` param fails at load.
+/// rather than stored, exactly as an unrunnable `ir` param fails at load.
 ///
 /// The IR lowers straight into `bin` at the program offset (no intermediate
 /// buffer): the header is written afterward with the re-derived program length.

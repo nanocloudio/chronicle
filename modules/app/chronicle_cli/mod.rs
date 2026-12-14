@@ -6,10 +6,10 @@
 //! (→ cli_out.exit_in), and returns Done so the run-to-completion CLI exits.
 //!
 //!   chronicle compile <schema> <params> <src>  CEL → checked-IR hex (no-alloc front end)
-//!   chronicle stages <ir_hex>...            wrap stage IRs into an ir_stages container
-//!   chronicle decision <when> <out>… <def>  first-hit Decision container
+//!   chronicle stages <ir_hex>...            wrap stage IRs into a stage IR container
+//!   chronicle decision <when> <out>… <default>  first-hit Decision container
 //!   chronicle agg <win> <late> <lanes> <step> <horizon> <key> <time> <emit> [k:sel]…
-//!   chronicle check <ir_hex>                validate + lower an ir_stages container
+//!   chronicle check <ir_hex>                validate + lower a stage IR container
 //!   chronicle eval <ir_hex> <record_hex>    dry-run a record through the stages
 //!   chronicle decide <dec_hex> <record_hex> dry-run a record through a decision
 //!   chronicle seal <schema> <params> <src> …   seal an Expression artefact
@@ -194,8 +194,8 @@ use tc::{
     MAX_ARGV,
     MAX_BINDINGS,
     MAX_BINDING_PARAMS,
+    MAX_INSTANCE_STAGES,
     MAX_ITEMS,
-    MAX_NODE_STAGES,
     MAX_PIPE_FIELDS,
     MAX_SET,
     MEDIA_TYPE_PLAN,
@@ -242,12 +242,12 @@ const PLAN_BUF: usize = 65536;
 /// The SAME derivation as the `decision`, `pipeline` and `expression`
 /// engines' `REC_BUF` (the `limit-register` gate couples them), because these
 /// commands are the diagnosis path for those engines: a dry run holding less
-/// than the node refuses records and outcomes the node carries, and one
-/// holding more passes what the node refuses. The stage scratch the run
+/// than the instance refuses records and results the instance carries, and one
+/// holding more passes what the instance refuses. The stage scratch the run
 /// builds strings in is `STAGE_SCRATCH_CAP`, the engines' own constant.
 const TINY: bool = abi::config::TARGET_CLASS == abi::config::target_class::TINY;
 const REC_BUF: usize = if TINY { 512 } else { 4096 };
-// A record and its outcome print as hex into stdout.
+// A record and its result print as hex into stdout.
 const _: () = assert!(2 * REC_BUF + 64 <= OUT_BUF);
 /// The CLI's stdout buffer, in module state.
 ///
@@ -376,10 +376,10 @@ fn cmd_help(out: &mut [u8]) -> usize {
         0,
         b"chronicle - the deterministic-processing toolchain applet\n\
           \x20 chronicle compile <schema> <params> <source>   CEL -> checked-IR hex\n\
-          \x20 chronicle stages <ir_hex>...           wrap stage IRs into an ir_stages container\n\
+          \x20 chronicle stages <ir_hex>...           wrap stage IRs into a stage IR container\n\
           \x20 chronicle decision <when_ir> <out_ir>... <default_ir>   first-hit decision container\n\
           \x20 chronicle agg <win> <late> <lanes> <step> <horizon> <key_ir> <time_ir> <emit_ir> [<kind>[/<param>]:<sel_ir>]...\n\
-          \x20 chronicle check <ir_hex>               validate + lower an ir_stages container\n\
+          \x20 chronicle check <ir_hex>               validate + lower a stage IR container\n\
           \x20 chronicle eval <ir_hex> <record_hex>   dry-run a record through the stages\n\
           \x20 chronicle decide <dec_hex> <record_hex>  dry-run a record through a decision\n\
           \x20 chronicle seal <schema> <params> <src> <pkg> <sym> <param> <param_msg> <result_ty>\n\
@@ -398,7 +398,7 @@ fn cmd_help(out: &mut [u8]) -> usize {
           \x20 chronicle compile-source <schema> <param> <type> <source>\n\
           \x20                                        type-check source at runtime -> ir hex\n\
           \x20 chronicle compile-stages <schema> <param> <type> <source>...\n\
-          \x20                                        ...as a chain -> ir_stages hex\n\
+          \x20                                        ...as a chain -> stage IR hex\n\
           \x20 chronicle release <default_tag> <tag>:<prog_hex>...\n\
           \x20                                        build the multi-version `versions` param\n\
           \x20 chronicle release-ctl add|default|remove <tag> [prog_hex]\n\
@@ -424,7 +424,7 @@ fn cmd_help(out: &mut [u8]) -> usize {
 
 /// `compile <schema> <params> <source>`: the no-alloc CEL front end. Emits the
 /// flat checked IR (RET appended for a scalar result), ready for
-/// `stages`/`check`/`eval` or an `ir`/`ir_stages` param.
+/// `stages`/`check`/`eval` or an `ir` param.
 fn cmd_compile(s: &mut Work, schema: &[u8], params: &[u8], src: &[u8]) -> (usize, i32) {
     match celc_compile_auto(schema, params, src, &mut s.cont) {
         Ok(n) => emit_hex_buf(&s.cont, n, &mut s.out),
@@ -437,11 +437,11 @@ fn cmd_compile(s: &mut Work, schema: &[u8], params: &[u8], src: &[u8]) -> (usize
     }
 }
 
-/// `stages <ir_hex>...`: assemble stage IRs into the `ir_stages` container the
+/// `stages <ir_hex>...`: assemble stage IRs into the `ir` container the
 /// pipeline module loads: `[nstages:u8]` then per stage `[len:u16 LE][ir]`.
 fn cmd_stages(s: &mut Work, arec: &[u8], argv: &[(usize, usize)], argc: usize) -> (usize, i32) {
     let n = argc - 1;
-    if n == 0 || n > MAX_NODE_STAGES {
+    if n == 0 || n > MAX_INSTANCE_STAGES {
         return (
             append(&mut s.out, 0, b"error: stages needs 1..8 <ir_hex> args\n"),
             1,
@@ -474,14 +474,14 @@ fn cmd_stages(s: &mut Work, arec: &[u8], argv: &[(usize, usize)], argc: usize) -
 
 /// `decision <when_ir> <outcome_ir> ... <default_ir>`: assemble the first-hit
 /// Decision container `run_decision` consumes — `[nrules:u8]` then per rule
-/// `[when prog][outcome prog]`, then the default outcome's prog. Each IR is
+/// `[when prog][result prog]`, then the default result's prog. Each IR is
 /// lowered HERE with the device lowerer, so every embedded cost bound is the
 /// one the device would derive; a rule that will not lower fails the whole
 /// command rather than shipping a container the engine would reject.
 fn cmd_decision(s: &mut Work, arec: &[u8], argv: &[(usize, usize)], argc: usize) -> (usize, i32) {
     let n = argc - 1;
     // 2 programs per rule + 1 default: an odd, non-zero count.
-    if n == 0 || n.is_multiple_of(2) || n > 2 * MAX_NODE_STAGES + 1 {
+    if n == 0 || n.is_multiple_of(2) || n > 2 * MAX_INSTANCE_STAGES + 1 {
         return (
             append(
                 &mut s.out,
@@ -517,7 +517,7 @@ fn cmd_decision(s: &mut Work, arec: &[u8], argv: &[(usize, usize)], argc: usize)
 
 /// `agg <window> <lateness> <lanes> <step> <horizon> <key_ir> <time_ir>
 /// <emit_ir> [<kind>[/<param>]:<selector_ir>]...`: assemble the aggregation
-/// IR-def container the engine lowers at load (`lower_def`). Programs stay as IR
+/// aggregation IR container the engine lowers at load (`lower_def`). Programs stay as IR
 /// here — unlike `decision`, the aggregation module re-derives every cost
 /// itself. An operator with no selector (e.g. COUNT) takes an empty selector:
 /// `0:`. TopK and Quantile carry their parameter: `6/3:<sel>` is the sum of the
@@ -1020,7 +1020,7 @@ fn cmd_compile_source(
 }
 
 /// `compile-stages <schema> <param> <type> <source>...`: type-check a chain of
-/// stage sources and emit the `ir_stages` param the pipeline module lowers.
+/// stage sources and emit the `ir` param the pipeline module lowers.
 ///
 /// Every stage must construct a message — the executor hands one stage's output
 /// frame to the next, so a scalar has nothing to pass on. Each stage after the
@@ -1710,7 +1710,7 @@ fn cmd_check(s: &mut Work, ir_hex: &[u8]) -> (usize, i32) {
             let p = append(
                 &mut s.out,
                 0,
-                b"error: ir_stages container failed to lower (a device would reject this param)\n",
+                b"error: stage IR container failed to lower (a device would reject this param)\n",
             );
             (p, 1)
         }
@@ -1737,7 +1737,7 @@ fn cmd_eval(s: &mut Work, ir_hex: &[u8], rec_hex: &[u8]) -> (usize, i32) {
             let p = append(
                 &mut s.out,
                 0,
-                b"error: ir_stages container failed to lower\n",
+                b"error: stage IR container failed to lower\n",
             );
             return (p, 1);
         }
@@ -1747,9 +1747,9 @@ fn cmd_eval(s: &mut Work, ir_hex: &[u8], rec_hex: &[u8]) -> (usize, i32) {
         max_cost: 0,
         on_failure: None,
         kind: STAGE_KIND_COMPUTE,
-    }; MAX_NODE_STAGES];
+    }; MAX_INSTANCE_STAGES];
     let n = stage_count(&s.prog[..plen]);
-    if n > MAX_NODE_STAGES {
+    if n > MAX_INSTANCE_STAGES {
         return (append(&mut s.out, 0, b"error: too many stages\n"), 1);
     }
     let prog = &s.prog[..plen];
@@ -1793,8 +1793,8 @@ fn cmd_eval(s: &mut Work, ir_hex: &[u8], rec_hex: &[u8]) -> (usize, i32) {
 /// `decide <decision_hex> <record_hex>`: dry-run ONE record through a
 /// first-hit decision container — the decision module's own path (decode the
 /// frame, `run_decision_metered`, encode against the same arena). Prints which
-/// arm fired (`rule <i>` or `default`) and the outcome frame, `drop` for an
-/// empty outcome, or the branch a failed run stopped at and why — the same
+/// arm fired (`rule <i>` or `default`) and the result frame, `drop` for an
+/// empty result, or the branch a failed run stopped at and why — the same
 /// account the decision module logs.
 fn cmd_decide(s: &mut Work, dec_hex: &[u8], rec_hex: &[u8]) -> (usize, i32) {
     let Some(dlen) = hex_decode(dec_hex, &mut s.prog) else {
@@ -1814,7 +1814,7 @@ fn cmd_decide(s: &mut Work, dec_hex: &[u8], rec_hex: &[u8]) -> (usize, i32) {
     };
     match scan_decision_container(&s.prog[..dlen]) {
         Ok(()) => {}
-        // The node's own load refusal, named as the node names it.
+        // The instance's own load refusal, named as the instance names it.
         Err(tc::DecisionError::Eval(tc::EvalError::ScratchOverflow)) => {
             let mut p = append(
                 &mut s.out,
@@ -1868,15 +1868,15 @@ fn cmd_decide(s: &mut Work, dec_hex: &[u8], rec_hex: &[u8]) -> (usize, i32) {
         p = append(&mut s.out, p, b" drop\n");
         return (p, 0);
     }
-    // `s.frame` is the node's `REC_BUF`: an outcome refused here is one the
-    // node refuses too (`errors_encode`), and nothing smaller is.
+    // `s.frame` is the decision module's `REC_BUF`: a result refused here is one the
+    // instance refuses too (`errors_encode`), and nothing smaller is.
     let flen = match encode_frame_scratch(&builder.message(), &scratch, &mut s.frame) {
         Ok(n) => n,
         Err(_) => {
             p = append(
                 &mut s.out,
                 p,
-                b"\nerror: outcome frame larger than a decision node's record (REC_BUF ",
+                b"\nerror: result frame larger than a decision instance's record (REC_BUF ",
             );
             p = append_u32(&mut s.out, p, REC_BUF as u32);
             p = append(&mut s.out, p, b" B)\n");

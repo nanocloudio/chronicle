@@ -137,7 +137,7 @@ dev_agg_plan=$(cli author "$(hex_of examples/authoring/customer_totals.plan)" 2>
   && ok "the aggregation plan digest matches its pinned digest" \
   || no author "agg plan: dev=$dev_agg_plan want=$PINNED_AGG_PLAN"
 
-# A run of compute stages lowers to ONE pipeline node, which runs at most eight
+# A run of compute stages lowers to ONE pipeline instance, which runs at most eight
 # stages, so `author` refuses the pipeline `graph` could not lower. A run of
 # exactly eight is the control: without it the refusal could be a bound set low.
 # A stage calling a plain expression is refused too: it yields a value, not a
@@ -166,7 +166,7 @@ PY2
 at=$(cli author "$(chain_doc 8)" 2>/dev/null)
 over=$(cli author "$(chain_doc 9)" 2>/dev/null | head -1)
 if printf '%s\n' "$at" | grep -q '^p ' \
-   && [ "$over" = "error: a pipeline node runs at most 8 consecutive compute or map stages" ]; then
+   && [ "$over" = "error: a pipeline instance runs at most 8 consecutive compute or map stages" ]; then
   ok "a compute run of eight stages authors and a ninth is refused"
 else
   no author "compute run: at-limit '$(printf '%s' "$at" | head -1)', over-limit '$over'"

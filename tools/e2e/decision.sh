@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Decision E2E: first-hit routing on device. The `decision` param is the
-# compiler-emitted [nrules][when,outcome][default] container: amount>1000 ->
+# Decision E2E: first-hit routing on device. The `program` param is the
+# compiler-emitted [nrules][when,result][default] container: amount>1000 ->
 # {1:100}, else -> {1:0}. Typed frame in, typed frame out.
 . "$(dirname "$0")/../lib.sh"
 modules_ready || { no decision "fluxor modules build failed"; finish; exit; }

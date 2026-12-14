@@ -22,14 +22,14 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphError {
     /// The graph exceeds a fixed capacity: the output buffer cannot hold it,
-    /// or it needs more than `MAX_CHAIN` nodes.
+    /// or it needs more than `MAX_CHAIN` instances.
     TooLarge,
     /// An effect stage reached lowering with no connector bound to it. The
     /// resource it names has no binding, so there is no provider to wire.
     EffectUnbound,
     /// A run of consecutive compute and map stages is longer than one pipeline
-    /// node runs (`MAX_NODE_STAGES`). The run lowers to a single node, so a
-    /// longer one would build a node that fails every record.
+    /// instance runs (`MAX_INSTANCE_STAGES`). The run lowers to a single instance, so a
+    /// longer one would build an instance that fails every record.
     RunTooLong,
 }
 
@@ -44,7 +44,7 @@ pub struct ModuleInst<'a> {
     pub params: &'a [(&'a [u8], &'a [u8])],
 }
 
-/// One directed connection between two module ports (`node.port`).
+/// One directed connection between two module ports (`instance.port`).
 #[derive(Clone, Copy)]
 pub struct Wire<'a> {
     pub from: &'a [u8],

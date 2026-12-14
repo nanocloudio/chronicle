@@ -5,7 +5,7 @@
 //
 //   provider   `request_in`: each request is collected whole and becomes a
 //              record; the exchange is answered once that record resolves
-//              (`ack`), or by whichever node downstream writes its response.
+//              (`ack`), or by whichever instance downstream writes its response.
 //   answer     `response_out`: a record becomes the response to the exchange
 //              its id field names.
 //   requester  `request_out` + `response_in`: a record becomes a request this
@@ -17,8 +17,8 @@
 //              requester and a body of any length streams. A request the relay
 //              cannot pass on — or whose stages name a status — it answers
 //              itself.
-//   response relay  `response_in` + `response_out` alone: another node's
-//              answers pass through, so several nodes answer one requester
+//   response relay  `response_in` + `response_out` alone: another instance's
+//              responses pass through, so several instances answer one requester
 //              through its single `response_in`.
 //
 // The parts of an exchange that are not its body — the id, method, target,

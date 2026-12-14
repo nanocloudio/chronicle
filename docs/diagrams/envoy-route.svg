@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="920" height="270" viewBox="0 0 920 270" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
   <title id="t">An Envoy route as a Decision</title>
-  <desc id="d">A request enters a route Decision. Its first rule, request.path_class == 1, chooses the API cluster; the default chooses the web cluster. The outcome feeds an effect, @clusters.dispatch(route), whose answer becomes the response, naming the cluster that served it. Routing, the filter chain and upstream selection are the same artefacts as any other processing.</desc>
+  <desc id="d">A request enters a route Decision. Its first rule, request.path_class == 1, chooses the API cluster; the default chooses the web cluster. The result feeds an effect, @clusters.dispatch(route), whose response is returned to the caller, naming the cluster that served it. Routing, the filter chain and upstream selection are the same artefacts as any other processing.</desc>
 
   <style>
     .band  { fill: #7d8590; font-size: 11px; letter-spacing: 2.2px; text-anchor: middle; }

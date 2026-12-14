@@ -1,13 +1,13 @@
-// Bounded, no_std, no-alloc OUTCOME vocabulary — the single truthful-disposition
+// Bounded, no_std, no-alloc DISPOSITION vocabulary — the single truthful-disposition
 // taxonomy every steady-state Chronicle module maps its result to. `include!`d by
 // every `.fmod` and by the test harness, so the modules and their tests name
-// outcomes identically.
+// dispositions identically.
 //
 // This is NOT a human error string and carries no unbounded labels. Each field is
-// a closed `#[repr(u8)]` enum so an outcome is four bytes, cheap to store in module
+// a closed `#[repr(u8)]` enum so a disposition is four bytes, cheap to store in module
 // state and to turn into a statically-interned instrument suffix
 // (e.g. `rejected_frame_malformed`). A wrapper maps its core's precise error enum
-// to an `Outcome` with an EXHAUSTIVE match, so a new core variant cannot silently
+// to a `Disposition` with an EXHAUSTIVE match, so a new core variant cannot silently
 // collapse into `Internal`.
 
 /// What kind of disposition a record reached. Decides retain-vs-dispose.
@@ -30,7 +30,7 @@ pub enum Class {
     InvariantFault = 6,
 }
 
-/// Where in the record lifecycle the outcome was produced.
+/// Where in the record lifecycle the disposition was reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Phase {
@@ -85,15 +85,15 @@ pub enum Reason {
 
 /// A complete disposition. `Copy`, four bytes. Bounded context (rule/stage index,
 /// generation, provider op) is carried separately by the wrapper where available;
-/// it is deliberately not embedded here so `Outcome` stays a metric-friendly key.
+/// it is deliberately not embedded here so `Disposition` stays a metric-friendly key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Outcome {
+pub struct Disposition {
     pub class: Class,
     pub phase: Phase,
     pub reason: Reason,
 }
 
-impl Outcome {
+impl Disposition {
     #[inline]
     pub const fn new(class: Class, phase: Phase, reason: Reason) -> Self {
         Self {
@@ -120,7 +120,7 @@ impl Outcome {
         matches!(self.class, Class::ResourceWait)
     }
 
-    /// Whether this outcome should move the module to `Mode::Faulted`.
+    /// Whether this disposition should move the module to `Mode::Faulted`.
     #[inline]
     pub const fn is_fault(&self) -> bool {
         matches!(

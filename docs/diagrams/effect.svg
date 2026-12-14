@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="920" height="372" viewBox="0 0 920 372" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
-  <title id="t">An effect: the node before it asks a provider</title>
-  <desc id="d">A pipeline node that carries an effect is a requester. Its result becomes a request on request_out, wired to a provider module's request_in; the provider answers on response_out, wired back to the requester's response_in. The requester keeps the record's carry, field 254, beside the open exchange, at most WINDOW exchanges at once. Each answer becomes a record on result_out with the decoded body, the carry restored at field 254 and the status at field 253, and the next stage continues from there. The provider, owned by another project and pinned from the Fluxor OCI store, speaks the protocol to its backend. It hangs off its requester and is not a link in the record chain.</desc>
+  <title id="t">An effect: the instance before it asks a provider</title>
+  <desc id="d">A pipeline instance that carries an effect is a requester. Its result becomes a request on request_out, wired to a provider module's request_in; the provider answers on response_out, wired back to the requester's response_in. The requester keeps the record's carry, field 254, beside the open exchange, at most WINDOW exchanges at once. Each response becomes a record on result_out with the decoded body, the carry restored at field 254 and the status at field 253, and the next stage continues from there. The provider, owned by another project and pinned from the Fluxor OCI store, speaks the protocol to its backend. It hangs off its requester and is not a link in the record chain.</desc>
 
   <style>
     .band  { fill: #7d8590; font-size: 11px; letter-spacing: 2.2px; text-anchor: middle; }
@@ -39,7 +39,7 @@
   <text class="sub" x="80" y="162">before</text>
   <rect class="core" x="198" y="92" width="200" height="96" rx="6"/>
   <text class="corename" x="298" y="120">REQUESTER</text>
-  <text class="sub" x="298" y="138">pipeline node</text>
+  <text class="sub" x="298" y="138">pipeline instance</text>
   <text class="sub" x="298" y="154">keeps the carry</text>
   <text class="sub" x="298" y="170">≤ WINDOW open</text>
   <rect class="box" x="482" y="92" width="124" height="96" rx="6"/>

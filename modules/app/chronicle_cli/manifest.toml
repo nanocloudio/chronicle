@@ -10,7 +10,7 @@ timer_class      = "agnostic"
 # Run: `fluxor exec chronicle -- <cmd>`.
 #
 #   chronicle stages|decision|agg <ir_hex>… assemble a device param container
-#   chronicle check <ir_hex>                validate + lower an ir_stages container
+#   chronicle check <ir_hex>                validate + lower a stage IR container
 #   chronicle eval <ir_hex> <record_hex>    dry-run a record through the stages
 #   chronicle seal|seal-tf …                seal an Expression / Transformation
 #   chronicle seal-plan …                 seal the deployment unit

@@ -42,7 +42,7 @@ fits=$(run_one fits)
 if [ "$fits" = "01010108006400000000000000" ]; then
   ok "arena admission: a graph sized to its exact need loads and decides"
 else
-  no arena "graph at its exact need produced '$fits', expected the decided outcome"
+  no arena "graph at its exact need produced '$fits', expected the decided result"
 fi
 
 # Build a graph's node image; prints the build's output (the state-arena

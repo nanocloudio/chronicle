@@ -1,5 +1,5 @@
-// RESOURCE MODEL — a logical runtime dependency. Content-addressed like an
-// artefact but explicitly NOT an eighth semantic artefact (spec). A Resource
+// RESOURCE MODEL — a logical runtime dependency. Referenced like an artefact
+// (ARTEFACT_KIND_RESOURCE) but not one of the seven artefacts. A Resource
 // CONTRACT describes portable identity (name/kind/typed operations/protocol +
 // security requirements/delivery guarantees/capability requirements). A Resource
 // BINDING maps the contract to an implementation and normally lives OUTSIDE

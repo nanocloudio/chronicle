@@ -1,5 +1,5 @@
-// Artefact 4: DECISION — evaluates ordered rules and selects deterministic
-// outcomes. Rules are CHILDREN of a Decision, not independent artefacts.
+// Artefact 4: DECISION — evaluates ordered rules and selects a deterministic
+// result. Rules are CHILDREN of a Decision, not independent artefacts.
 syntax = "proto3";
 
 package chronicle.v1;
@@ -13,14 +13,15 @@ message Decision {
   TypeRef output = 3;
 
   // Ordered rules: the first whose `when` holds wins, so order is the whole
-  // precedence. A Decision maps one input to one output.
+  // precedence. A `when` that is unknown (reads an absent value) fails the
+  // whole decision: no later rule and no default is tried. A Decision maps one
+  // input to one output.
   repeated Rule rules = 4;
 
-  // Default outcome when no rule matches (spec: defaults).
-  Outcome default = 5;
+  // The result when no rule matches.
+  DecisionResult default = 5;
 
-  // Whether to emit a structured explanation of which rule(s) fired and why
-  // (spec: structured explanation output).
+  // Whether to emit a structured explanation of which rule fired and why.
   bool explain = 6;
 }
 
@@ -28,11 +29,11 @@ message Rule {
   string name = 1;
   // `when` predicate: compiled expression over `input`, result type bool.
   CompiledExpression when = 2;
-  Outcome outcome = 3;
+  DecisionResult result = 3;
   Documentation documentation = 4;
 }
 
-message Outcome {
+message DecisionResult {
   // Compiled expression constructing an `output` message.
   CompiledExpression return_value = 1;
 }

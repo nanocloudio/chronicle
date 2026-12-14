@@ -23,16 +23,16 @@ produces it and no engine acts on it. *Not modelled* means no proto carries it.
 | Circuit breaker | a Resource operational policy | not modelled |
 | Rate limiting | Decision, Aggregation and Resource | Decision and Aggregation implemented |
 | Access logging | a telemetry Resource (`RESOURCE_KIND_TELEMETRY`) | defined |
-| xDS | Plan, with a Resource distribution binding | the OCI Plan implemented; no xDS transport |
+| xDS | Plan, distributed through OCI | the OCI Plan implemented; no xDS transport |
 
 ## A route
 
-A route is a Decision whose outcome names the cluster, and the cluster is the
-resource an effect targets:
+A route is a Decision whose result names the cluster; one effect passes it to
+a cluster resource whose provider dispatches on it:
 
 <p align="center">
   <img src="../diagrams/envoy-route.svg"
-       alt="A request enters a route Decision: path_class == 1 chooses the API cluster, the default the web cluster. The outcome feeds the effect @clusters.dispatch(route), whose answer is the response naming the cluster that served it."
+       alt="A request enters a route Decision: path_class == 1 chooses the API cluster, the default the web cluster. The result feeds the effect @clusters.dispatch(route), whose response is the response naming the cluster that served it."
        width="920">
 </p>
 

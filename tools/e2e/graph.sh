@@ -27,7 +27,7 @@ case "$got" in
   *) no graph "expected a graph document, got: '$(printf '%s' "$got" | head -1)'" ;;
 esac
 
-# A compute run must COLLAPSE into one pipeline node — the policy that keeps
+# A compute run must COLLAPSE into one pipeline instance — the policy that keeps
 # pure compute off the wire. Two nodes here would mean serializing between
 # stages that never needed to leave the module.
 n_nodes=$(printf '%s\n' "$got" | grep -c '^  - name: ')
@@ -35,9 +35,9 @@ n_nodes=$(printf '%s\n' "$got" | grep -c '^  - name: ')
   || no graph "expected 1 module node, got $n_nodes"
 
 # The stages must actually be IN there as a packed container, not a placeholder.
-printf '%s\n' "$got" | grep -q 'ir_stages: {hex: "[0-9a-f][0-9a-f]*"}' \
-  && ok "the node carries the compiled ir_stages container" \
-  || no graph "no ir_stages param in the emitted graph"
+printf '%s\n' "$got" | grep -q 'ir: {hex: "[0-9a-f][0-9a-f]*"}' \
+  && ok "the node carries the compiled stage IR container" \
+  || no graph "no stage_ir param in the emitted graph"
 
 # Deterministic: a graph is content-addressed like the bytecode it carries, so
 # the same document must lower to the same bytes.
@@ -98,7 +98,7 @@ case "$out" in
   *) no graph "expected an unquoted keepalive_s, got: '$(printf '%s' "$out" | grep keepalive_s | head -1)'" ;;
 esac
 
-# A decision splits the compute run, so the graph gets a SECOND pipeline node
+# A decision splits the compute run, so the graph gets a SECOND pipeline instance
 # whose name does not imply its module type: without `type: pipeline` fluxor
 # would look for a module named `pipeline2` and refuse the graph.
 SPLIT=$(hex_of examples/authoring/split_pipeline.plan)
@@ -106,7 +106,7 @@ split_yaml=$E2E_GEN/split-$E2E_RUN.yaml
 cli graph "$SPLIT" process linux > "$split_yaml" 2>/dev/null
 
 grep -q '^  - name: pipeline2$' "$split_yaml" \
-  && ok "a decision splits the compute run into two pipeline nodes" \
+  && ok "a decision splits the compute run into two pipeline instances" \
   || no graph "expected a pipeline2 node in the split graph"
 
 grep -A1 '^  - name: pipeline2$' "$split_yaml" | grep -q '^    type: pipeline$' \

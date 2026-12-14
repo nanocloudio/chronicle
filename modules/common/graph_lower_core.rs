@@ -3,19 +3,19 @@
 // This is the layer that removes judgment from graph construction. Given an
 // ordered list of graph stages — each pure COMPUTE, a MAP, a DECISION, or a connector
 // EFFECT — the graph is a PURE FUNCTION of the stage kinds. No human decides
-// what becomes a node; the policy is fixed:
+// what becomes an instance; the policy is fixed:
 //
 //   * a maximal run of consecutive COMPUTE and MAP stages collapses into ONE
-//     `pipeline` node whose `ir_stages` param runs them as a bytecode chain
+//     `pipeline` instance whose `ir` param runs them as a bytecode chain
 //     (a `stage_kinds` param names the maps), so pure compute never touches a
 //     channel;
-//   * a DECISION becomes its own node, which also breaks the surrounding
+//   * a DECISION becomes its own instance, which also breaks the surrounding
 //     compute run. Not for control flow — a decision chooses a value, and the
 //     pipeline runtime can run one as a stage — but because a stage table is
-//     bounded by PROG_BUF and MAX_NODE_STAGES while a decision container is
+//     bounded by PROG_BUF and MAX_INSTANCE_STAGES while a decision container is
 //     not, and the decision module reports an audit a stage does not
 //     (docs/bytecode_policy.md, rule 4);
-//   * each EFFECT becomes a genuine connector node — the provider module its
+//   * each EFFECT becomes a genuine connector instance — the provider module its
 //     binding names — wired into the transport;
 //   * dataflow is threaded in stage order, `cli_in -> ... -> cli_out` on a host
 //     profile, ends left open on an embedded one.
@@ -25,7 +25,7 @@
 //
 // WHY THIS EMITS YAML DIRECTLY rather than building a `graph_core::GraphSpec`:
 // a GraphSpec borrows its names, params and wires, and every one of those
-// strings has to be BUILT here (node suffixes, hex params, `node.port` wire
+// strings has to be BUILT here (instance suffixes, hex params, `instance.port` wire
 // endpoints). Handing back a GraphSpec would mean a struct holding both an arena
 // and slices into that same arena — self-referential, and not expressible safely.
 // The cost is that the YAML layout has two writers, so
@@ -33,7 +33,7 @@
 // asserts the result equals what `graph_to_yaml` produces for the equivalent
 // hand-built spec. If the two ever drift, that test fails.
 //
-// Requires `pack_core` (the `ir_stages` container), `hex_core` (param encoding)
+// Requires `pack_core` (the `ir` container), `hex_core` (param encoding)
 // and `graph_core` (the `GraphError` vocabulary and the layout it defines).
 
 /// Default version tag for a sibling-owned provider. Providers publish under
@@ -54,10 +54,10 @@ pub const PROVIDER_VERSION: &[u8] = b"0.1.0";
 /// -> provider choice is DATA, not judgment.
 #[derive(Clone, Copy)]
 pub struct Connector<'a> {
-    /// The DOCUMENT's word for this effect (`b"kafka"`), used as the base node
+    /// The DOCUMENT's word for this effect (`b"kafka"`), used as the base instance
     /// instance name and its `<kind>N` suffix. Not the provider's name.
     pub kind: &'a [u8],
-    /// The provider module that realizes the capability — the node's `type:`.
+    /// The provider module that realizes the capability — the instance's `type:`.
     /// A deployment's pin, not a choice made here.
     pub provider: &'a [u8],
     /// The version tag that provider publishes under. Per provider, because
@@ -71,7 +71,7 @@ pub struct Connector<'a> {
     /// about the call a binding chooses.
     pub op: u8,
     pub method: u8,
-    /// The node's params, in the provider manifest's order: `(name, value,
+    /// The instance's params, in the provider manifest's order: `(name, value,
     /// quoted)`. `quoted = false` emits the value bare, which a numeric param
     /// requires — a provider's `u32` decoder rejects `"167772161"`.
     ///
@@ -83,7 +83,7 @@ pub struct Connector<'a> {
 }
 
 impl Connector<'_> {
-    /// The connector's kind tag — the base node INSTANCE name.
+    /// The connector's kind tag — the base INSTANCE name.
     ///
     /// Appends into a caller buffer rather than returning a `&'static [u8]`:
     /// a match returning static references compiles to a table of
@@ -152,7 +152,7 @@ pub enum GraphStage<'a> {
     Decision { container: &'a [u8] },
     /// A map stage's container (`pipeline_core::MAP_HEADER` + its lowered
     /// predicate). It does not branch, so it joins the surrounding compute
-    /// run in one pipeline node, named by that node's `stage_kinds`.
+    /// run in one pipeline instance, named by that instance's `stage_kinds`.
     Map { container: &'a [u8] },
     /// A connector effect.
     Effect(Connector<'a>),
@@ -161,8 +161,8 @@ pub enum GraphStage<'a> {
 /// What the graph is being lowered FOR: the fluxor target, the connector
 /// transport, and whether the chain is `cli`-bracketed.
 ///
-/// The node policy is profile-independent — the profile only decides the target,
-/// the transport node the connectors reach the network through, and whether the
+/// The instance policy is profile-independent — the profile only decides the target,
+/// the transport instance the connectors reach the network through, and whether the
 /// chain's ends are wired to a CLI or left open for a surrounding graph.
 #[derive(Clone, Copy)]
 pub struct TargetProfile<'a> {
@@ -192,15 +192,15 @@ impl<'a> TargetProfile<'a> {
     }
 }
 
-/// The largest chain this can lower — nodes are named `<kind>N`, and the stages are
+/// The largest chain this can lower — instances are named `<kind>N`, and the stages are
 /// walked twice (once for modules, once for wiring), so the chain is recorded
 /// rather than rebuilt.
 pub const MAX_CHAIN: usize = 32;
 
-/// Longest node name plus port, e.g. `pipeline12.result_out`.
+/// Longest instance name plus port, e.g. `pipeline12.result_out`.
 const NAME_CAP: usize = 48;
 
-/// One node in the dataflow chain: its instance name and the ports the previous
+/// One instance in the dataflow chain: its instance name and the ports the previous
 /// and next stages connect to.
 #[derive(Clone, Copy)]
 struct ChainNode {
@@ -262,7 +262,7 @@ fn emit_param(out: &mut [u8], p: usize, key: &[u8], value: &[u8]) -> Result<usiz
     gput(out, p, b"\"\n")
 }
 
-/// Emit a connector node's params, in the order the caller gave them.
+/// Emit a connector instance's params, in the order the caller gave them.
 ///
 /// One loop, no provider knowledge. Every param name, value and quoting
 /// decision arrives on the binding — which is what makes adding a
@@ -336,7 +336,7 @@ pub fn lower_pipeline(
 
 /// Lower `stages` into fluxor graph YAML for `profile`.
 ///
-/// `scratch` holds the packed `ir_stages` container for the largest compute run
+/// `scratch` holds the packed `ir` container for the largest compute run
 /// before it is hex-encoded; it must be at least as large as that container.
 /// Pure and deterministic: identical inputs render identical bytes.
 pub fn lower_pipeline_with(
@@ -350,7 +350,7 @@ pub fn lower_pipeline_with(
     let mut n_chain = 0usize;
     let mut needs_net = false;
 
-    // Per-kind instance counts, so repeated nodes get stable unique names.
+    // Per-kind instance counts, so repeated instances get stable unique names.
     let (mut pipe_n, mut decision_n) = (0usize, 0usize);
     // Per-KIND instance counters, keyed by the document's own word for the
     // effect: a second `redis` is `redis2`, while the first `kafka` starts
@@ -378,22 +378,22 @@ pub fn lower_pipeline_with(
     // Two passes, because `scheduler.accept_cycles` and the `net` platform
     // capability both depend on whether ANY effect appears, and both are emitted
     // before the modules. Rather than buffer the module text somewhere and move
-    // it, the walk records what each node is and pass 2 renders it.
+    // it, the walk records what each instance is and pass 2 renders it.
     let mut effects = [None::<Connector>; MAX_CHAIN];
-    // Per pipeline node: the provider node it asks, when it carries an effect.
+    // Per pipeline instance: the provider instance it asks, when it carries an effect.
     let mut requester_of = [None::<usize>; MAX_CHAIN];
     let mut ir_spans = [(0usize, 0usize); MAX_CHAIN];
     // Per chain NODE (not per stage): 0 pipeline, 1 decision, 2 effect.
     let mut kinds = [0u8; MAX_CHAIN];
     let mut decisions = [&[] as &[u8]; MAX_CHAIN];
-    // Per pipeline node: its stages' kinds (`STAGE_KIND_COMPUTE` or
-    // `STAGE_KIND_MAP`), and whether any is a map — only then does the node
+    // Per pipeline instance: its stages' kinds (`STAGE_KIND_COMPUTE` or
+    // `STAGE_KIND_MAP`), and whether any is a map — only then does the instance
     // carry a `stage_kinds` param.
-    let mut run_kinds = [[0u8; MAX_NODE_STAGES]; MAX_CHAIN];
+    let mut run_kinds = [[0u8; MAX_INSTANCE_STAGES]; MAX_CHAIN];
     let mut run_lens = [0usize; MAX_CHAIN];
     let mut run_maps = [false; MAX_CHAIN];
 
-    // The packed ir_stages containers for each compute run live end to end in
+    // The packed stage IR containers for each compute run live end to end in
     // `scratch`; `ir_spans` records where each one is.
     let mut scratch_used = 0usize;
 
@@ -405,10 +405,10 @@ pub fn lower_pipeline_with(
         match &stages[i] {
             GraphStage::Compute { .. } | GraphStage::Map { .. } => {
                 // Collapse the maximal run of consecutive compute (and map)
-                // stages into one pipeline node — the policy that keeps pure
+                // stages into one pipeline instance — the policy that keeps pure
                 // compute off the wire. A map's container rides in its stage
-                // slot verbatim; `stage_kinds` tells the node which it is.
-                let mut run = [&[] as &[u8]; MAX_NODE_STAGES];
+                // slot verbatim; `stage_kinds` tells the instance which it is.
+                let mut run = [&[] as &[u8]; MAX_INSTANCE_STAGES];
                 let mut n_run = 0usize;
                 loop {
                     let (bytes, kind) = match stages.get(i) {
@@ -416,7 +416,7 @@ pub fn lower_pipeline_with(
                         Some(GraphStage::Map { container }) => (*container, STAGE_KIND_MAP),
                         _ => break,
                     };
-                    if n_run >= MAX_NODE_STAGES {
+                    if n_run >= MAX_INSTANCE_STAGES {
                         return Err(GraphError::RunTooLong);
                     }
                     run[n_run] = bytes;
@@ -456,11 +456,11 @@ pub fn lower_pipeline_with(
             }
             GraphStage::Effect(binding) => {
                 needs_net = true;
-                // The effect is a request the pipeline node before it asks:
-                // that node becomes the requester, and the answer continues
-                // the chain from its `result_out`. With no pipeline node to
+                // The effect is a request the pipeline instance before it asks:
+                // that instance becomes the requester, and the response continues
+                // the chain from its `result_out`. With no pipeline instance to
                 // carry it — the effect comes first, follows a
-                // decision, or follows another effect — a node with no stages
+                // decision, or follows another effect — an instance with no stages
                 // is placed to carry it.
                 let carrier_free =
                     n_chain > 0 && kinds[n_chain - 1] == 0 && requester_of[n_chain - 1].is_none();
@@ -510,7 +510,7 @@ pub fn lower_pipeline_with(
                 let nl = instance_name(&base[..bl], kind_counts[slot], &mut name)?;
                 kind_counts[slot] += 1;
 
-                // The provider is a side node: it answers its requester and is
+                // The provider is a side instance: it answers its requester and is
                 // not a link in the record chain.
                 kinds[n_chain] = 2;
                 effects[n_chain] = Some(*binding);
@@ -559,7 +559,7 @@ pub fn lower_pipeline_with(
         match kinds[k] {
             0 => {
                 // `type:` only when the instance name is not the module name.
-                // The first compute node is `pipeline`, so the name implies the
+                // The first compute instance is `pipeline`, so the name implies the
                 // type; a second run is `pipeline2`, and without an explicit
                 // type fluxor looks for a module by that name and refuses the
                 // graph. Same rule as the decision arm below.
@@ -568,7 +568,7 @@ pub fn lower_pipeline_with(
                 }
                 p = gput(out, p, b"    params:\n")?;
                 if run_lens[k] > 0 {
-                    p = gput(out, p, b"      ir_stages: {hex: \"")?;
+                    p = gput(out, p, b"      ir: {hex: \"")?;
                     let (off, len) = ir_spans[k];
                     p = put_hex(out, p, &scratch[off..off + len])?;
                     p = gput(out, p, b"\"}\n")?;
@@ -589,12 +589,12 @@ pub fn lower_pipeline_with(
             }
             1 => {
                 // `type:` only when the instance name is NOT the module name —
-                // the first decision node is called `decision`, so the name
+                // the first decision instance is called `decision`, so the name
                 // implies the type and it is omitted.
                 if chain[k].name() != b"decision" {
                     p = gput(out, p, b"    type: decision\n")?;
                 }
-                p = gput(out, p, b"    params:\n      decision: {hex: \"")?;
+                p = gput(out, p, b"    params:\n      program: {hex: \"")?;
                 p = put_hex(out, p, decisions[k])?;
                 p = gput(out, p, b"\"}\n")?;
             }
@@ -612,8 +612,8 @@ pub fn lower_pipeline_with(
     // ---- wiring: source edge, inter-stage edges, sink edge, exchange edges,
     //      transport edges ----
     //
-    // The record chain is every node but the providers, which hang off their
-    // requesters. A single node on an embedded profile has NO edges at all: the
+    // The record chain is every instance but the providers, which hang off their
+    // requesters. A single instance on an embedded profile has NO edges at all: the
     // ends are left open for the surrounding graph. Emitting a bare `wiring:`
     // key there would be refused ("wiring must be a list"), so the section is
     // counted first and only opened if something goes in it.
@@ -666,7 +666,7 @@ pub fn lower_pipeline_with(
             )?;
         }
     }
-    // Each requester's exchange with its provider, in node order.
+    // Each requester's exchange with its provider, in instance order.
     for k in 0..n_chain {
         let Some(e) = requester_of[k] else {
             continue;
@@ -675,7 +675,7 @@ pub fn lower_pipeline_with(
         p = emit_wire(out, p, r, b"request_out", v, b"request_in")?;
         p = emit_wire(out, p, v, b"response_out", r, b"response_in")?;
     }
-    // Transport edges last, in node order — the canonical order.
+    // Transport edges last, in instance order — the canonical order.
     for k in 0..n_chain {
         if kinds[k] != 2 {
             continue;

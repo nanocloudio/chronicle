@@ -19,7 +19,7 @@ modules:
       decode: {hex: "750401400100000041"}
       decode_len: 8
       # field 1, VAL, LIT "\n", FINISH.
-      encode: {hex: "01000201000000616001000a6a"}
+      encode: {hex: "01000201000000616001000a68"}
 wiring:
   - from: cli_in.stdin_out
     to: pipeline.record_in

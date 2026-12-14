@@ -23,8 +23,8 @@ mkdir -p "$E2E_GEN"
 run_text "" 10 -- graph "$DOC" process linux > "$yaml" 2>/dev/null
 grep -q '^target:' "$yaml" || { no scratch "the plan did not lower: $(head -1 "$yaml")"; finish; exit; }
 # The container the node is handed, exactly as the graph carries it.
-DEC=$(sed -n 's/^ *decision: {hex: "\([0-9a-f]*\)"}.*/\1/p' "$yaml")
-[ -n "$DEC" ] || { no scratch "no decision param in the lowered graph"; finish; exit; }
+DEC=$(sed -n 's/^ *program: {hex: "\([0-9a-f]*\)"}.*/\1/p' "$yaml")
+[ -n "$DEC" ] || { no scratch "no decision program param in the lowered graph"; finish; exit; }
 CLIYAML_IMG=$IMG
 build_graph "$yaml" || { no scratch "scratch graph build"; finish; exit; }
 GRAPH_IMG=$IMG
@@ -72,15 +72,15 @@ agree "$(rec 7 'n*600' 'n*600')" "rule 0" \
   "the first arm builds a nested document from 600-byte fields"
 agree "$(rec 7 'web' 'web/b')" "rule 1" "a short record takes the second arm"
 
-# An outcome past one record: the node refuses it (nothing on), and the dry
+# A result past one record: the node refuses it (nothing on), and the dry
 # run refuses it naming the node's bound.
 r=$(rec 7 'x*2000' 'x*2000')
 node=$(on_graph "$r")
 cli=$(decide "$r")
-if [ -z "$node" ] && want "$cli" "error: outcome frame larger than a decision node's record (REC_BUF 4096 B)"; then
-  ok "an outcome past REC_BUF is refused by the node and named by decide"
+if [ -z "$node" ] && want "$cli" "error: result frame larger than a decision instance's record (REC_BUF 4096 B)"; then
+  ok "a result past REC_BUF is refused by the node and named by decide"
 else
-  no scratch "oversized outcome: node '${node:0:40}' cli '${cli:0:200}'"
+  no scratch "oversized result: node '${node:0:40}' cli '${cli:0:200}'"
 fi
 # A record past what the node admits is named as that bound, not as bad hex.
 cli=$(decide "$(rec 1 'a*1' 'b*4100')")
@@ -113,7 +113,7 @@ else
   no scratch "graph over the floor: '${got:0:240}'"
 fi
 got=$(run_text "" 10 -- author "$BIG" 2>&1)
-if want "$got" "error: route: rule 2 outcome builds at least 12800 B of strings on any record"; then
+if want "$got" "error: route: rule 2 result builds at least 12800 B of strings on any record"; then
   ok "chronicle author names the rule whose literals pass STAGE_SCRATCH_CAP"
 else
   no scratch "author over the floor: '${got:0:240}'"

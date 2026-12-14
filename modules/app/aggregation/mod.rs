@@ -1,7 +1,7 @@
 //! Aggregation engine — Fluxor `.fmod` app module.
 //!
-//! PARAM-DRIVEN: the aggregation definition is NOT baked — it arrives as a `def`
-//! module param (a `blob`), a serialized container:
+//! PARAM-DRIVEN: the aggregation definition is NOT baked — it arrives as the
+//! `program` param (a `blob`), a serialised container:
 //!   [window_size:i64][lateness:i64][max_lanes:u32]
 //!   [key prog][time prog][emit prog]           (prog = [cost:u32][len:u16][code])
 //!   [nops:u8] then per op [kind:u8][selector prog]
@@ -30,7 +30,7 @@ pub mod agg {
     //
     // Keyed on the target class, for the same reason this module's own buffers are: it
     // states why the number differs rather than which die it is for, so a target
-    // added later inherits the right tier without an edit. They are the dominant
+    // added later inherits the right class without an edit. They are the dominant
     // term in the module's state, because the emission queue and the snapshot
     // buffer are lane×pane products.
     //
@@ -41,7 +41,7 @@ pub mod agg {
     // either size: `lane_overflows` and `pane_overflows` mean the same thing on an
     // RP2040 as on a Pi 5.
     //
-    // `super::TINY` is the tier the module's own buffers are keyed on, named
+    // `super::TINY` is the class the module's own buffers are keyed on, named
     // once at the crate root.
     use super::TINY;
     const AGG_CAP_LANES: usize = if TINY { 4 } else { 16 };
@@ -54,12 +54,12 @@ pub mod agg {
     include!("../../common/agg_core.rs");
     include!("../../common/hex_core.rs");
     include!("../../common/blob_core.rs");
-    // Lower a shipped checked IR-`def` at load (the `ir_def` param), transcoding
-    // it to the bytecode `def` `build_spec` consumes. `op::`/`ir::` resolve here
+    // Lower a shipped checked aggregation IR at load (the `ir` param), transcoding
+    // it to the bytecode definition `build_spec` consumes. `op::`/`ir::` resolve here
     // because vm_core.rs is include!'d into this same block. Same self-validation
     // as the expression/pipeline modules: "it lowered" == "it can run it".
     include!("../../common/lower_core.rs");
-    include!("../../common/outcome_core.rs");
+    include!("../../common/disposition_core.rs");
     include!("../../common/io_core.rs");
     include!("../../common/accounting_core.rs");
     include!("../../common/syschan_core.rs");
@@ -75,16 +75,16 @@ use agg::{proposal_reply_action, ReplyAction};
 // Telemetry emit helpers — crate root, after the SDK runtime so its primitives are in scope.
 include!("../../common/telemetry_core.rs");
 
-/// Capacity tier, from the SDK's coarse memory class of the target rather than
+/// Capacity class, from the SDK's coarse memory class of the target rather than
 /// from a die name — the same derivation `decision` and `pipeline` use. The
 /// kernel's arena size is kernel capacity, not ABI, so modules key on
 /// `abi::config::TARGET_CLASS`: TINY is a state arena of 64 KiB or less, SMALL
 /// one of 512 KiB or less.
 ///
-/// Three tiers rather than two, because this module's buffers span two orders of
+/// Three classes rather than two, because this module's buffers span two orders of
 /// magnitude and the middle one carries its own answer: at the full capacities the
 /// engine asks 312,576 B, which exceeds RP2350's 245,760 B arena as well as
-/// RP2040's 65,536 B. A single MCU tier would therefore have to be the smallest
+/// RP2040's 65,536 B. A single MCU class would therefore have to be the smallest
 /// one, and an RP2350 would hold a fraction of what its arena can afford.
 ///
 /// RP2040 class: the whole arena is 64 KiB.
@@ -92,20 +92,20 @@ const TINY: bool = abi::config::TARGET_CLASS == abi::config::target_class::TINY;
 /// RP2350 class: an MCU, but not that one (or the tiny one).
 const SMALL: bool = abi::config::TARGET_CLASS <= abi::config::target_class::SMALL;
 
-/// Pick a capacity for this target's tier.
+/// Pick a capacity for this target's class.
 ///
 /// A named function rather than an `if`-chain per constant: rustfmt expands an
 /// `if / else if / else` across seven lines, and the limit register reads a
 /// constant's right-hand side one line at a time, so every such constant would
 /// register as empty. One call per constant keeps both readable — and says
-/// "this is tiered" once instead of three times.
-const fn by_arena(tiny: usize, small: usize, full: usize) -> usize {
+/// "this varies by class" once instead of three times.
+const fn by_arena(tiny: usize, small: usize, host: usize) -> usize {
     if TINY {
         tiny
     } else if SMALL {
         small
     } else {
-        full
+        host
     }
 }
 
@@ -119,11 +119,11 @@ const REC_BUF: usize = by_arena(512, 1024, 4096);
 /// It is the dominant term in the emission queue, which holds a whole event's
 /// fan-out, so every byte here costs `EMIT_FRAMES_PER_EVENT` bytes of state — 256
 /// of them wherever the lane and pane capacities are at full. That leverage is why
-/// the MCU tiers take 128: at 512 the queue is 131,584 B, and at 128 it is 33,280
+/// the MCU classes take 128: at 512 the queue is 131,584 B, and at 128 it is 33,280
 /// B on RP2350 and 4,160 B on RP2040, which is the largest saving available in
 /// this module without narrowing a port.
 ///
-/// Keyed on `SMALL` rather than by tier, because an aggregation result is a key
+/// Keyed on `SMALL` rather than by class, because an aggregation result is a key
 /// plus a handful of operator values either way; 128 bytes is generous for one and
 /// there is nothing a third size would buy.
 const EMIT_FRAME_MAX: usize = if SMALL { 128 } else { 512 };
@@ -158,7 +158,7 @@ const SNAPSHOT_PANE_BYTES: usize = 1 + 8 + 16 * MAX_OPS + 4 + 1 + 8 * COLL_CAP;
 const SNAPSHOT_EXACT: usize = SNAPSHOT_GLOBAL_BYTES + MAX_LANES * (SNAPSHOT_LANE_BYTES + MAX_PANES * SNAPSHOT_PANE_BYTES);
 /// The largest snapshot the module will stage, so EVERY admitted state is
 /// checkpointable. `SNAPSHOT_EXACT` plus 15% headroom, rounded up to a 4 KiB
-/// boundary: 40,960 at the full capacities, 4,096 at the tiny tier. The
+/// boundary: 40,960 at the full capacities, 4,096 at `TINY`. The
 /// checkpoint buffer and the `checkpoint_out` record are both sized to this, so a
 /// full snapshot travels as one retained record — delivered atomically, retained
 /// on a full ring, with no chunk-reassembly protocol and no loss under RETRY.
@@ -197,12 +197,12 @@ struct ModuleState {
     /// per step). `emit_overflow` and the saturation counters refine
     /// `outputs_failed`.
     acct: Accounting,
-    /// The `def` blob's arrival into `cont`.
-    def_in: BlobIn,
+    /// The `program` blob's arrival into `cont`.
+    prog_in: BlobIn,
     cont: [u8; CONT_BUF],
     cont_len: u16,
-    // A flat checked IR-`def` (`ir_def` param), arrived into `ir_scratch` and
-    // lowered into `cont` at load, rather than a pre-lowered bytecode `def`.
+    // A flat checked aggregation IR (`ir` param), arrived into `ir_scratch` and
+    // lowered into `cont` at load, rather than a pre-lowered `program`.
     ir_in: BlobIn,
     ir_scratch: [u8; CONT_BUF],
     // A CHECKPOINT to resume from (`state` param): an AggState::snapshot,
@@ -267,7 +267,7 @@ struct ModuleState {
     /// erasing history and continuing from a fresh state.
     faulted: bool,
     /// A string param overflowed its buffer during parsing (truncated) — a fault,
-    /// since a truncated def could decode to a different aggregation.
+    /// since a truncated definition could decode to a different aggregation.
     param_overflow: bool,
     /// Current operating mode (`Mode` as u8), published as `module_mode`.
     mode: u8,
@@ -284,27 +284,27 @@ fluxor_rt::define_params! {
     // its whole length (blob_core). An absent param runs no handler; an
     // empty one hands it zero bytes, which a `BlobIn` takes as no chunk.
     //
-    // A pre-lowered bytecode `def`.
-    1, def, blob, 0 => |s, d, len| {
-        s.def_in.take(&mut s.cont, core::slice::from_raw_parts(d, len));
+    // An aggregation definition already lowered to bytecode.
+    1, program, blob, 0 => |s, d, len| {
+        s.prog_in.take(&mut s.cont, core::slice::from_raw_parts(d, len));
     };
-    // Higher-level IR-`def` (a shipped checked IR) lowered to bytecode at load.
-    3, ir_def, blob, 0 => |s, d, len| {
+    // An aggregation definition in checked IR, lowered to bytecode at load.
+    2, ir, blob, 0 => |s, d, len| {
         s.ir_in.take(&mut s.ir_scratch, core::slice::from_raw_parts(d, len));
     };
     // A checkpoint (an AggState::snapshot) to resume from.
-    4, state, blob, 0 => |s, d, len| {
+    3, state, blob, 0 => |s, d, len| {
         s.state_in.take(&mut s.ckpt_stage, core::slice::from_raw_parts(d, len));
     };
     // Emit a checkpoint on out[1] every N events (0 = disabled).
-    5, checkpoint_every, u32, 0 => |s, d, len| {
+    4, checkpoint_every, u32, 0 => |s, d, len| {
         s.ckpt_every = p_u32(d, len, 0, 0);
     };
     // Distributed activation barrier: [term:u64 LE][index:u64 LE] — the
     // replicated-log commit coordinates the loaded `state` checkpoint was made
     // durable at. Absent ⇒ no barrier, module active immediately. index 0 ⇒ no
     // barrier too (see new()).
-    6, barrier, blob, 0 => |s, d, len| {
+    5, barrier, blob, 0 => |s, d, len| {
         s.barrier_in.take(&mut s.barrier_buf, core::slice::from_raw_parts(d, len));
     };
 }
@@ -356,7 +356,7 @@ pub extern "C" fn module_new(
         // Backdate so the FIRST telemetry publish fires promptly (dev_millis is
         // uptime, near 0 at startup), not only after one full interval.
         s.tlm_last_ms = dev_millis(sys).wrapping_sub(TLM_INTERVAL_MS);
-        s.def_in = BlobIn::new();
+        s.prog_in = BlobIn::new();
         s.cont_len = 0;
         s.ir_in = BlobIn::new();
         s.state_in = BlobIn::new();
@@ -382,7 +382,7 @@ pub extern "C" fn module_new(
         s.agg.reset();
 
         parse_tlv(s, params, params_len);
-        // A param truncated at its buffer is a terminal fault — a truncated def could
+        // A param truncated at its buffer is a terminal fault — a truncated definition could
         // decode to a different aggregation.
         if s.param_overflow {
             s.faulted = true;
@@ -391,8 +391,8 @@ pub extern "C" fn module_new(
             dev_log(sys, 1, m.as_ptr(), m.len());
         }
         // A program param given but cut short or past its buffer is a terminal
-        // fault, like an overflowing one: a truncated def is a different def.
-        let cut = (s.def_in.given() && s.def_in.whole().is_none())
+        // fault, like an overflowing one: a truncated definition is a different definition.
+        let cut = (s.prog_in.given() && s.prog_in.whole().is_none())
             || (s.ir_in.given() && s.ir_in.whole().is_none());
         if cut {
             s.faulted = true;
@@ -401,15 +401,15 @@ pub extern "C" fn module_new(
             dev_log(sys, 1, m.as_ptr(), m.len());
         }
         if let Some(n) = s.ir_in.whole() {
-            // `ir_def` param: lower the flat IR-`def` HERE into the bytecode
-            // `def`. A program that won't lower fails closed (cont_len=0) at
+            // `ir` param: lower the flat aggregation IR HERE into the bytecode
+            // definition. A program that won't lower fails closed (cont_len=0) at
             // LOAD, not a runtime BadOpcode — and the cost bound is re-derived
             // from the IR, never trusted from a param.
             s.cont_len = match lower_def(&s.ir_scratch[..n], &mut s.cont) {
                 Ok(m) => m as u16,
                 Err(_) => 0,
             };
-        } else if let Some(n) = s.def_in.whole() {
+        } else if let Some(n) = s.prog_in.whole() {
             s.cont_len = n as u16;
         }
         // Resume from a checkpoint if one was supplied — durable deterministic
@@ -495,7 +495,7 @@ pub extern "C" fn module_new(
             );
         }
         if s.cont_len < 20 {
-            dev_log(sys, 3, b"[aggregation] no def param".as_ptr(), 26);
+            dev_log(sys, 3, b"[aggregation] no program param".as_ptr(), 30);
         } else {
             dev_log(sys, 3, b"[aggregation] init".as_ptr(), 18);
         }
@@ -743,7 +743,7 @@ fn build_spec<'a>(
     if o3 >= cont.len() {
         return None;
     }
-    // Reject a def declaring more operators than MAX_OPS rather than silently
+    // Reject a definition declaring more operators than MAX_OPS rather than silently
     // truncating to MAX_OPS (which would drop authored operators).
     if cont[o3] as usize > MAX_OPS {
         return None;

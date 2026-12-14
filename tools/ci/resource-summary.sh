@@ -18,10 +18,11 @@ gen() {
 
 Generated from the module manifests (`modules/app/*/manifest.toml`); do not edit
 it by hand. Compose-time admission reads these per-module declarations to decide
-whether a target can host a graph. The constants behind these capacities, and
-each module's memory and step budget, are in
-[`limit_register.md`](limit_register.md). Each module emits the 14 baseline
-accounting instruments plus its own; the Instruments column counts both.
+whether a target can host a graph. The constants behind these capacities are
+in [`limit_register.md`](limit_register.md). Each engine emits the 14 baseline
+accounting instruments plus its own, and the Instruments column counts both;
+`chronicle_cli` and `sensor_intake` declare themselves exempt from observability
+and leave it blank.
 
 A capacity written `4096 (thumbv6m 512)` is declared per target: the first figure
 is the default and each parenthesised pair overrides it for that target, resolved
@@ -70,9 +71,8 @@ HDR
     ' "$man"
   done
   echo ""
-  echo "Steady-state modules also declare a per-step budget of one record plus"
-  echo "pending-output drain, and report \`work_units\` (VM instructions, stages or"
-  echo "emissions consumed)."
+  echo "The engines report \`work_units\` (VM instructions, stages or emissions"
+  echo "consumed)."
   echo ""
   cat <<'SHDR'
 ## Resident state, per target
@@ -83,7 +83,7 @@ static. Compose-time admission charges this figure against the target's state
 arena, so a module that grows says so in the same change. Figures are bytes.
 
 A dash means the module has not been built for that target; `n/a` means the
-module does not declare it.
+module does not declare that target.
 
 | Module | bcm2712 | rp2350 | rp2040 |
 |---|---:|---:|---:|

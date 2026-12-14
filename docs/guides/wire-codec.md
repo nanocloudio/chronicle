@@ -1,14 +1,16 @@
-# The byte-codec VMs: `ser` and `rd`
+# Wire codecs: encode and decode programs
 
-Chronicle carries two byte-level VMs beside the expression evaluator: `ser`
-builds a byte string from a record, and `rd` parses bytes back into a record.
+Chronicle carries two kinds of byte-level program beside the expression
+evaluator. An encode program, written in the `ser` opcodes, builds a byte string
+from a record; a decode program, written in the `rd` opcodes, parses bytes back
+into a record.
 They run inside the generic `pipeline` module as its `encode`, `decode` and
-`reply_decode` params. Each is bytecode in a `blob` param (`encode: {hex: "…"}`
+`response_decode` params. Each is bytecode in a `blob` param (`encode: {hex: "…"}`
 in a graph), like every other program param, so framing between a record and
 the wire is data, not a build.
 
 Source: [`modules/common/ser_core.rs`](../../modules/common/ser_core.rs) and
-[`modules/common/deser_core.rs`](../../modules/common/deser_core.rs).
+[`modules/common/rd_core.rs`](../../modules/common/rd_core.rs).
 
 ## Scope: framing, not protocols
 
@@ -17,7 +19,7 @@ that depends on a reply, no round trips. [bytecode_policy.md](../bytecode_policy
 keeps protocol logic out of the VM; it lives in compiled per-protocol modules
 owned by the project that owns the protocol (wave for HTTP, S3 and SMTP, quantum
 for the brokers, lattice for the databases), and Chronicle composes those as
-graph nodes.
+module instances.
 
 ## Authoring a program
 
@@ -25,28 +27,28 @@ There is no template language. An `encode` or `decode` program is assembled
 from the opcode constants below and written into its param as hex
 (`{hex: "…"}`); the packer hands the module the bytes. A requester that sends a
 record's body field as the body of an exchange request has an `encode` program,
-and one that reads the answer's body back into a field has a `reply_decode`
+and one that reads the response's body back into a field has a `response_decode`
 program. Regions nest, so one `encode` can put a u32 length around a CRC-32C
 around a varint-length header and turn each record into a binary envelope; a
 richer envelope is the same params with more opcodes, and nothing in the engine
 changes.
 
-For example, this `ser` program writes a 4-byte big-endian length, then field 1
+For example, this encode program writes a 4-byte big-endian length, then field 1
 of the record (a string) as raw bytes. Given a record whose field 1 is `ord-1`,
 it writes `00 00 00 05 6f 72 64 2d 31`:
 
 ```text
-65              RGN_BEGIN
+64              RGN_BEGIN
 01 00           LOAD_PARAM 0      the record
 02 01 00 00 00  GET_FIELD 1
 61              VAL
-67 04 00 00     RGN_LEN           width 4, big-endian (0), delta 0
-6a              FINISH
+65 04 00 00     RGN_LEN           width 4, big-endian (0), delta 0
+68              FINISH
 ```
 
-As a param it is `encode: {hex: "650100020100000061670400006a"}`.
+As a param it is `encode: {hex: "6401000201000000616504000068"}`.
 
-## `ser`: record to bytes
+## Encode programs (`ser`): record to bytes
 
 A program is terminated by `ser::FINISH`.
 
@@ -55,23 +57,19 @@ A program is terminated by `ser::FINISH`.
 | `LIT` | `len:u16`, bytes | append a literal |
 | `VAL` | — | pop a value → append (bytes raw, int decimal, bool `0`/`1`) |
 | `INT` | `width:u8`, `endian:u8` | pop an int → append as a binary integer |
-| `VARINT` | — | pop an int → append as a varint (an `Int` zig-zagged, a `Uint` unsigned) |
 | `LEN` | — | pop bytes/str → push `Int(byte length)` |
 | `PAD` | `width:u16` | pop bytes/str → append it, then zeros up to `width` bytes; longer than `width` is refused (`Overflow`), never clipped — a fixed-width slot such as a zone name, a zero-padded record, or an all-zero slot from an empty value |
 | `RGN_BEGIN` | — | open a region; the matching closer frames it |
-| `RGN_END` | — | close: merge into the parent region, no prefix |
 | `RGN_LEN` | `width:u8`, `endian:u8`, `delta:i8` | close: prepend a fixed-width length |
 | `RGN_VARINT` | — | close: prepend an unsigned varint length |
-| `RGN_ZIGVARINT` | — | close: prepend a zig-zag signed varint length |
 | `RGN_CRC` | — | close: prepend the region's CRC-32C (4 bytes, big-endian) |
-| `RGN_DECLEN` | — | close: prepend `<decimal len>\r\n` |
 | `FINISH` | — | terminate |
 
 Values reach the stack the same way the expression VM loads them
 (`LOAD_PARAM`/`GET_FIELD`), so a codec inherits the evaluator's field access
 without a second mechanism.
 
-## `rd`: bytes to record
+## Decode programs (`rd`): bytes to record
 
 A program is terminated by `op::FINISH_MSG`.
 
@@ -110,8 +108,8 @@ A program is terminated by `op::FINISH_MSG`.
 ### Raw-stream framing (`record_in`)
 
 On a `pipeline`'s `record_in`, `decode` reads a raw byte STREAM: a channel read
-may carry several records, or part of one. The node holds bytes across reads
-and frames records out of them (`deser_core::rd_frame`), so the records decoded
+may carry several records, or part of one. The instance holds bytes across reads
+and frames records out of them (`rd_core::rd_frame`), so the records decoded
 are the same, in the same order, however the stream was cut:
 
 - **The program frames** (default). A record is exactly the bytes the

@@ -1,7 +1,7 @@
 # Chronicle Documentation
 
 Chronicle is a deterministic, declarative process engine built on Fluxor. A
-process is a plan: schemas, expressions, transformations, decisions,
+process is a plan: message types, expressions, transformations, decisions,
 aggregations and pipelines in one `.plan` document. The plan is type-checked
 once, ahead of time, sealed as content-addressed Protobuf artefacts, and
 lowered to bounded bytecode that generic Fluxor modules run. A device links no
@@ -11,7 +11,7 @@ microcontroller and on a server.
 A program reaches no clock, randomness, environment, file system or network.
 The outside world is reached only through a pipeline's effects, so compute is
 deterministic and a pipeline's output is a function of its inputs and its
-effects' answers.
+effects' responses.
 
 ## Start here
 
@@ -29,11 +29,11 @@ How the engine works. These are the authoritative references.
 - [architecture/versioning.md](architecture/versioning.md): several versions per pipeline, per-record selection, immutable tags, hot reload and release manifests
 - [bytecode_policy.md](bytecode_policy.md): what the VM is for, why it cannot branch, absence, and the pinned CEL builtin surface
 - [architecture/limit_register.md](architecture/limit_register.md): every capacity bound, its source and its failure mode
-- [architecture/resource_summary.md](architecture/resource_summary.md): each module's ports, capacities, instruments and resident state per target, generated from the manifests
+- [architecture/resource_summary.md](architecture/resource_summary.md): each module's ports, capacities, instruments and resident state per target, generated from the manifests and the built modules
 
 ## Guides
 
-- [guides/running.md](guides/running.md): from a plan to a running graph on a Linux host
+- [guides/running.md](guides/running.md): from a plan to a running graph on the `linux` target
 - [guides/authoring.md](guides/authoring.md): the `.plan` language and the authoring commands
 - [guides/wire-codec.md](guides/wire-codec.md): writing the encode and decode programs at a pipeline's wire edges
 - [guides/envoy-mapping.md](guides/envoy-mapping.md): how Envoy's service-mesh concepts map onto the artefacts

@@ -24,7 +24,7 @@ use fluxor_rt::*;
 
 // The shared cores, mounted together in one submodule so vm_core, the canonical
 // typed-frame codec (`pipeline_core`), the record lifecycle (`io_core`), the
-// outcome vocabulary and the syscall `Chan` adapter all see one another — the same
+// disposition vocabulary and the syscall `Chan` adapter all see one another — the same
 // `mod`-wrapped `include!` discipline the decision module uses. Expression
 // admits the SAME typed record frame as pipeline/aggregation via `decode_frame`.
 pub mod expr {
@@ -33,7 +33,7 @@ pub mod expr {
     include!("../../common/pipeline_core.rs");
     include!("../../common/blob_core.rs");
     include!("../../common/lower_core.rs");
-    include!("../../common/outcome_core.rs");
+    include!("../../common/disposition_core.rs");
     include!("../../common/io_core.rs");
     include!("../../common/accounting_core.rs");
     include!("../../common/syschan_core.rs");
@@ -66,7 +66,7 @@ include!("../../common/telemetry_core.rs");
 ///
 /// The same bound `decision` and `pipeline` carry, and it has to be: the three sit
 /// on one channel family carrying the same typed records, so an `expression` that
-/// admitted more than the `decision` downstream would pass records that node must
+/// admitted more than the `decision` downstream would pass records that instance must
 /// then refuse. `limit_register.md` records the coupling and the gate holds the
 /// three to one derivation.
 const TINY: bool = abi::config::TARGET_CLASS == abi::config::target_class::TINY;
@@ -98,10 +98,10 @@ struct ModuleState {
     /// `inputs_succeeded` is a delivered result, `inputs_failed` a terminal
     /// processing failure, and `inputs_rejected` a boundary refused at admission.
     acct: Accounting,
-    /// 1 = configuration fault at init: the node refuses input (declared
+    /// 1 = configuration fault at init: the instance refuses input (declared
     /// metric; the named reason was logged once at error level).
     faulted: u32,
-    /// Current operating mode (`outcome_core::Mode` as u8), published as the
+    /// Current operating mode (`disposition_core::Mode` as u8), published as the
     /// `module_mode` gauge so an operator can tell ready / output-blocked / faulted
     /// / awaiting-config apart from telemetry alone.
     mode: u8,
@@ -185,10 +185,10 @@ pub extern "C" fn module_new(
         //
         // FAULT DISCIPLINE: a param that was PROVIDED but is broken — cut
         // short, failed lowering, an opcode or builtin this build lacks — is a
-        // configuration fault, named once at error level, and the node
+        // configuration fault, named once at error level, and the instance
         // refuses input (visible backpressure) rather than sitting inert
         // while records vanish. "No param at all" stays a distinct message:
-        // a node awaiting late config is not a broken one.
+        // an instance awaiting late config is not a broken one.
         parse_tlv(s, params, params_len);
         let mut fault: &'static [u8] = b"";
         if s.ir_in.given() {

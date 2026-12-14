@@ -18,8 +18,8 @@
 //! Neither should learn the other's format. A driver that emitted chronicle
 //! frames would be coupled to this engine family; an engine that decoded
 //! `SensorSample` would be coupled to one producer's wire shape and would need a
-//! second decoder for the next surface. So the translation is a node, and it is
-//! the smallest node in this project.
+//! second decoder for the next surface. So the translation is a module, and it is
+//! the smallest module in this project.
 //!
 //! Field numbers in the emitted record (fixed, so a CEL program written against
 //! one sensor works against every sensor):
@@ -90,7 +90,7 @@ fn put_i64(out: &mut [u8], off: usize, number: u8, v: i64) -> Option<usize> {
 /// `1 + 6 × (1 + 1 + 2 + 8)` = 73 bytes, and 96 leaves room for a seventh field
 /// without a second constant to remember. Nothing here scales with the arena —
 /// a reading is a reading on every die — so unlike the engines this module
-/// carries no tier.
+/// carries no class.
 const SAMPLE_SIZE: usize = abi::contracts::sensor::SAMPLE_SIZE;
 const REC_BUF: usize = 96;
 

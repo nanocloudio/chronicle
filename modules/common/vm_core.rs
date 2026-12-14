@@ -7,7 +7,7 @@
 // arithmetic, logical ops, message construction, `CALL` into the pinned CEL
 // extension builtin table, and `cel.bind` locals — which is what it takes to
 // lower an Expression, a Transformation (message construction) and a Decision
-// (predicate plus constructed outcome).
+// (predicate plus constructed result).
 //
 // `builtins_core.rs` is included below rather than left to each consumer, so
 // every mount of this file gets the builtin table with no second include and no
@@ -92,7 +92,7 @@ impl<'a> Message<'a> {
 /// Maximum fields a single decoded or constructed message may carry.
 ///
 /// A field table lives on the evaluating step's stack, so the bound is a stack
-/// cost and is tiered on pointer width: 128 fields (4 KiB a table) on a 64-bit
+/// cost and is keyed on pointer width: 128 fields (4 KiB a table) on a 64-bit
 /// core, where a module's stack is at least 64 KiB; 32 (768 bytes) on a 32-bit
 /// core, where an isolated module's stack is 2 KiB. The frame's one-byte field
 /// count holds either. A record with more fields than the table holds is
@@ -819,7 +819,7 @@ fn as_i128(v: Value<'_>) -> Option<i128> {
 
 // ---- Shared opcode dispatch (one implementation for the three VMs) ----
 //
-// `eval_full` (this file), `eval_bytes` (ser_core), and `eval_decode` (deser_core)
+// `eval_full` (this file), `eval_bytes` (ser_core), and `eval_decode` (rd_core)
 // are three stack machines that all honour the same immediate/arithmetic ops, and
 // the first two also share the value-load ops. These helpers hold that logic once;
 // each VM tries them before its own opcodes. `None` means "not my opcode — the VM
@@ -992,7 +992,7 @@ fn load_op<'a>(
 /// to a builtin that is unpinned or compiled out, or a `cel.bind` local op
 /// on a bindings-less build. Engines run this on every program at init and
 /// reload so a broken or over-featured program is refused ONCE, loudly, at
-/// load — never per-record, never silently (the inert-node failure class).
+/// load — never per-record, never silently (the inert-instance failure class).
 ///
 /// Same fixed operand widths the evaluator uses; scanning is O(len) and
 /// allocation-free.

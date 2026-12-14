@@ -143,7 +143,7 @@ pub struct FnDecl {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RuleDecl {
     pub when: Span,
-    pub outcome: Span,
+    pub result: Span,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -765,9 +765,9 @@ pub fn plan_parse(src: &[u8], arena: &mut PlanArena) -> Result<Doc, PlanError> {
                 if p.keyword(b"when") {
                     let when = p.expr_until_arrow()?;
                     p.arrow()?;
-                    let outcome = p.expr_until(b';')?;
+                    let result = p.expr_until(b';')?;
                     p.expect_byte(b';')?;
-                    push!(p, arena.rules, doc.n_rules, RuleDecl { when, outcome });
+                    push!(p, arena.rules, doc.n_rules, RuleDecl { when, result });
                 } else if p.keyword(b"default") {
                     p.once(&mut seen_default)?;
                     p.arrow()?;

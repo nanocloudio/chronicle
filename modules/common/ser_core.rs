@@ -4,7 +4,7 @@
 // truth.
 //
 // This turns framing a single message — literals, binary integers, length
-// prefixes, varints, a CRC-32C — into ordinary bytecode: an encoder is a
+// prefixes, a varint length, a CRC-32C — into ordinary bytecode: an encoder is a
 // Transformation whose result is a byte buffer, not a message. The value
 // machinery (LOAD_PARAM / GET_FIELD / PUSH_* / arithmetic) is shared with
 // `vm_core.rs`; these opcodes append bytes to an output buffer and frame
@@ -15,7 +15,7 @@
 // region. Closing a region prepends its frame (len / varint / crc) by shifting
 // the region's bytes right and writing the prefix — so nested framing composes.
 
-// Decimal ASCII rendering, for the `VAL` integer paths and `RGN_DECLEN`.
+// Decimal ASCII rendering, for the `VAL` integer paths.
 /// Write `v` as decimal ASCII into `out`; returns the length, or `None` if `out`
 /// is too small. No allocation, no panic path (freestanding-module safe).
 pub fn itoa(v: i64, out: &mut [u8]) -> Option<usize> {
@@ -64,17 +64,13 @@ pub mod ser {
     pub const LIT: u8 = 0x60; // len:u16 LE, bytes — append literal
     pub const VAL: u8 = 0x61; // pop value → append (bytes raw / int decimal / bool "0"/"1")
     pub const INT: u8 = 0x62; // width:u8, endian:u8(0=BE,1=LE) — pop int → append binary; `Overflow` when it does not fit `width` bytes (a Uint or non-negative Int unsigned, a negative Int two's complement)
-    pub const VARINT: u8 = 0x63; // pop int → append varint: an Int zig-zagged, a Uint as its plain unsigned value
-    pub const LEN: u8 = 0x64; // pop bytes/str → push Int(byte length)
-    pub const RGN_BEGIN: u8 = 0x65; // open a region
-    pub const RGN_END: u8 = 0x66; // close: merge into parent (no prefix)
-    pub const RGN_LEN: u8 = 0x67; // width:u8, endian:u8, delta:i8 — prepend length + delta; `Overflow` when that is negative or does not fit `width` bytes
-    pub const RGN_VARINT: u8 = 0x68; // prepend varint(len)
-    pub const RGN_CRC: u8 = 0x69; // prepend crc32c (4 bytes BE)
-    pub const FINISH: u8 = 0x6A; // terminator: result = the serialized bytes; `TypeError` while a region is still open
-    pub const RGN_DECLEN: u8 = 0x6B; // prepend "<decimal len>\r\n" (RESP bulk header)
-    pub const RGN_ZIGVARINT: u8 = 0x6C; // prepend zig-zag (signed) varint(len) (Kafka)
-    pub const PAD: u8 = 0x6D; // width:u16 LE — pop bytes/str → append it, then zeros up to `width` bytes (a fixed-width field: a zone name, a zero-padded record, an all-zero slot from an empty value); `Overflow` when it is longer than `width`
+    pub const LEN: u8 = 0x63; // pop bytes/str → push Int(byte length)
+    pub const RGN_BEGIN: u8 = 0x64; // open a region
+    pub const RGN_LEN: u8 = 0x65; // width:u8, endian:u8, delta:i8 — prepend length + delta; `Overflow` when that is negative or does not fit `width` bytes
+    pub const RGN_VARINT: u8 = 0x66; // prepend varint(len)
+    pub const RGN_CRC: u8 = 0x67; // prepend crc32c (4 bytes BE)
+    pub const FINISH: u8 = 0x68; // terminator: result = the serialized bytes; `TypeError` while a region is still open
+    pub const PAD: u8 = 0x69; // width:u16 LE — pop bytes/str → append it, then zeros up to `width` bytes (a fixed-width field: a zone name, a zero-padded record, an all-zero slot from an empty value); `Overflow` when it is longer than `width`
 }
 
 const SER_STACK: usize = 32;
@@ -291,40 +287,12 @@ pub fn eval_bytes<'a>(
                     k += 1;
                 }
             }
-            ser::VARINT => {
-                // A signed Int zig-zags; a Uint is already unsigned and writes
-                // its true value, never read as a negative i64.
-                let mut u = match pop!() {
-                    Value::Uint(u) => u,
-                    other => {
-                        let v = as_int(other)?;
-                        ((v << 1) ^ (v >> 63)) as u64
-                    }
-                };
-                loop {
-                    let mut byte = (u & 0x7f) as u8;
-                    u >>= 7;
-                    if u != 0 {
-                        byte |= 0x80;
-                    }
-                    put!(&[byte]);
-                    if u == 0 {
-                        break;
-                    }
-                }
-            }
             ser::RGN_BEGIN => {
                 if rsp >= MAX_REGIONS {
                     return Err(EvalError::StackOverflow);
                 }
                 regions[rsp] = end;
                 rsp += 1;
-            }
-            ser::RGN_END => {
-                if rsp == 0 {
-                    return Err(EvalError::StackUnderflow);
-                }
-                rsp -= 1;
             }
             ser::RGN_LEN => {
                 let width = *code.get(pc).ok_or(EvalError::Truncated)? as usize;
@@ -354,20 +322,14 @@ pub fn eval_bytes<'a>(
                     }
                 }
             }
-            ser::RGN_VARINT | ser::RGN_ZIGVARINT => {
+            ser::RGN_VARINT => {
                 if rsp == 0 {
                     return Err(EvalError::StackUnderflow);
                 }
                 rsp -= 1;
                 let s = regions[rsp];
-                let raw = (end - s) as i64;
-                // Unsigned varint (MQTT remaining length) or zig-zag signed varint
-                // (Kafka record/key/value lengths).
-                let mut u = if opcode == ser::RGN_ZIGVARINT {
-                    ((raw << 1) ^ (raw >> 63)) as u64
-                } else {
-                    raw as u64
-                };
+                // Unsigned varint of the region length (MQTT remaining length).
+                let mut u = (end - s) as u64;
                 let mut vb = [0u8; 10];
                 let mut n = 0;
                 loop {
@@ -394,23 +356,6 @@ pub fn eval_bytes<'a>(
                 let crc = ser_crc32c(&out[s..end]);
                 shift_for_prefix!(s, 4);
                 out[s..s + 4].copy_from_slice(&crc.to_be_bytes());
-            }
-            ser::RGN_DECLEN => {
-                if rsp == 0 {
-                    return Err(EvalError::StackUnderflow);
-                }
-                rsp -= 1;
-                let s = regions[rsp];
-                let mut tmp = [0u8; 24];
-                let dl = itoa((end - s) as i64, &mut tmp).ok_or(EvalError::BuildOverflow)?;
-                shift_for_prefix!(s, dl + 2);
-                let mut i = 0;
-                while i < dl {
-                    out[s + i] = tmp[i];
-                    i += 1;
-                }
-                out[s + dl] = b'\r';
-                out[s + dl + 1] = b'\n';
             }
             ser::FINISH => {
                 if rsp != 0 {

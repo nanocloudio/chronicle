@@ -2,7 +2,7 @@
 // so its "a rejected candidate never touches the active generation" property is a
 // host test rather than a claim. Mounted after version_core (for
 // `version_apply`/`version_apply_ir`/`scan_version_table`/`vctl`), lower_core
-// (`lower_stages_kinded`) and outcome_core.
+// (`lower_stages_kinded`) and disposition_core.
 //
 // The control op is applied to a CANDIDATE copy of the active table and fully
 // scanned; the caller copies the candidate over the active table ONLY on `Ok`. On
@@ -59,7 +59,7 @@ pub fn pipeline_reload_kinded<F: Fn(&[u8]) -> bool>(
         Err(_) => return Err(Reason::Malformed),
     };
     // The applied table must be runnable in THIS build — an added program needing a
-    // builtin this build lacks is rejected, not faulted onto the live node.
+    // builtin this build lacks is rejected, not faulted onto the live instance.
     if !runnable(&cand[..nu]) {
         return Err(Reason::Unsupported);
     }

@@ -1,11 +1,11 @@
 // The decision module's record-lifecycle STEP, kept out of the ABI shell so it
 // can be host-driven by a scripted `Chan`. Same discipline as
-// `expression_step_core`, plus the decision DROP convention: a first-hit policy
-// whose matched outcome constructs an empty message is a deliberate filter, a
+// `expression_step_core`, plus the decision DROP convention: a decision
+// whose matched result constructs an empty message is a deliberate filter, a
 // terminal counted `Dropped` disposition — distinct from output pressure and from
 // a processing failure.
 //
-// Mounted after vm_core, pipeline_core, decision_core, outcome_core and io_core.
+// Mounted after vm_core, pipeline_core, decision_core, disposition_core and io_core.
 
 /// What a step's decision run did, for the module's audit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,7 +13,7 @@ pub enum Ran {
     /// No decision ran this step: it drained output, found no input, or the
     /// input never reached the policy (refused at admission, or not a frame).
     Nothing,
-    /// A branch fired and constructed the outcome.
+    /// A branch fired and constructed the result.
     Fired(Branch),
     /// The run decided nothing and sent nothing.
     Undecided(Undecided),
@@ -21,8 +21,8 @@ pub enum Ran {
 
 /// One step of the decision lifecycle. `cont` is the loaded, load-scanned decision
 /// container. Drains pending output first, otherwise admits one whole typed frame,
-/// runs the first-hit policy, and stages the constructed outcome — or records a
-/// policy drop when the outcome is empty.
+/// runs the first-hit rules, and stages the constructed result — or records a
+/// policy drop when the result is empty.
 #[allow(
     clippy::too_many_arguments,
     reason = "the module's state fields plus the audit out-param, passed explicitly so \
@@ -79,8 +79,8 @@ pub fn decision_step(
         Admit::ChanError(r) => return StepResult::Failed(r),
     };
 
-    // 3. Decode → run the first-hit policy → construct the outcome. in_buf (shared,
-    //    via fields) and out_buf (mut) are distinct slices, so encoding the outcome
+    // 3. Decode → run the first-hit rules → construct the result. in_buf (shared,
+    //    via fields) and out_buf (mut) are distinct slices, so encoding the result
     //    while the input is borrowed does not alias.
     let encoded: usize = {
         let mut fields = [Field {
@@ -103,9 +103,9 @@ pub fn decision_step(
         // A decision-run failure is a terminal processing failure (counted, not
         // lost). Either way the audit records which branch the run ended on.
         let mut spent = 0u64;
-        let outcome = run_decision_metered(cont, &params, &mut builder, &mut scratch, &mut spent);
+        let result = run_decision_metered(cont, &params, &mut builder, &mut scratch, &mut spent);
         acct.add_work(spent);
-        match outcome {
+        match result {
             Ok(b) => *ran = Ran::Fired(b),
             Err(u) => {
                 *ran = Ran::Undecided(u);
@@ -119,7 +119,7 @@ pub fn decision_step(
                 });
             }
         }
-        // DROP convention: an empty constructed outcome routes nowhere — a
+        // DROP convention: an empty constructed result routes nowhere — a
         // deliberate zero-output filter, terminal for the admitted input.
         if builder.message().fields.is_empty() {
             acct.input_policy_dropped();
@@ -127,7 +127,7 @@ pub fn decision_step(
         }
         match encode_frame_scratch(&builder.message(), &scratch, out_buf) {
             Ok(m) => m,
-            // The outcome does not fit a max_record frame: rejected, never clipped.
+            // The result does not fit a max_record frame: rejected, never clipped.
             Err(_) => {
                 acct.input_failed();
                 return StepResult::Failed(Reason::TooLarge);
@@ -135,7 +135,7 @@ pub fn decision_step(
         }
     };
 
-    // 4. Stage the outcome; retain it on a full ring.
+    // 4. Stage the result; retain it on a full ring.
     match pending.stage(outch, out_buf, encoded) {
         Staged::Delivered => {
             acct.output_delivered_now(encoded as u32);

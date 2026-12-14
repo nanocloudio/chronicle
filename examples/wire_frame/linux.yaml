@@ -25,7 +25,7 @@ modules:
     params:
       # RGN_BEGIN ×3, LIT 02, field 1, INT 8 BE, RGN_VARINT, field 2, VAL,
       # RGN_CRC, RGN_LEN 4 BE +0, FINISH (a field is LOAD_PARAM 0, GET_FIELD n).
-      encode: {hex: "656565600100020100020100000062080068010002020000006169670400006a"}
+      encode: {hex: "6464646001000201000201000000620800660100020200000061676504000068"}
 wiring:
   - from: cli_in.stdin_out
     to: pipeline.record_in

@@ -6,9 +6,9 @@
 // here in safe code over the `io_core` seam, so its no-loss behaviour under forced
 // RETRY is a host test rather than a claim about an unsafe function.
 //
-// Mounted after vm_core, pipeline_core, outcome_core and io_core (it uses
+// Mounted after vm_core, pipeline_core, disposition_core and io_core (it uses
 // `decode_frame`/`frame_len`/`eval_scratch_metered`/`Scratch`/`Field`/`Message`/`Value`,
-// the `io_core` lifecycle and `outcome_core::Reason`).
+// the `io_core` lifecycle and `disposition_core::Reason`).
 
 // `StepResult` is shared from io_core (expression never returns `Dropped`).
 

@@ -49,7 +49,7 @@ if [ "$restored" != "$snap" ]; then
 fi
 
 # --- 4. resume a FRESH graph from the stored snapshot ---------------------
-build_graph examples/aggregation/linux.yaml "s|ir_def: {hex: \"|state: {hex: \"$restored\"}\\n      ir_def: {hex: \"|" \
+build_graph examples/aggregation/linux.yaml "s|ir: {hex: \"|state: {hex: \"$restored\"}\\n      ir: {hex: \"|" \
   || { no durable "resume build"; finish; exit; }
 resumed=$(run_hex "$EV2$FLUSH" 6)
 

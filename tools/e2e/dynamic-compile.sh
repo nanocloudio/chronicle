@@ -2,7 +2,7 @@
 # THE DYNAMIC DELIVERY PATH ON DEVICE — "POST source, no build step":
 #
 #   chronicle compile-source <schema> <param> <type> <source>   -> ir hex
-#   chronicle compile-stages <schema> <param> <type> <src>...   -> ir_stages hex
+#   chronicle compile-stages <schema> <param> <type> <src>...   -> stage IR hex
 #
 # Distinct from `author`/`graph`, which compile a `.plan` DOCUMENT. Here a node
 # holds a schema and type-checks source it has never seen, handed over at
@@ -93,11 +93,11 @@ case "$out" in
   *) no dynamic "string(int) did not run as CEL says: ir '$conv' out '$out'" ;;
 esac
 
-# A chain of stages becomes the ir_stages container the pipeline module loads.
+# A chain of stages becomes the stage IR container the pipeline module loads.
 stages=$(cli compile-stages "$SCHEMA" order Order \
   'Receipt{id: order.customer_id, amount: order.total}' 2>/dev/null | head -1)
 case "$stages" in
-  [0-9a-f]*) ok "a stage chain compiles to an ir_stages container" ;;
+  [0-9a-f]*) ok "a stage chain compiles to an stage IR container" ;;
   *) no dynamic "unexpected compile-stages output: '$stages'" ;;
 esac
 

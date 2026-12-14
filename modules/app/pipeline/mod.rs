@@ -1,6 +1,6 @@
 //! Pipeline executor — Fluxor `.fmod` app module.
 //!
-//! PARAM-DRIVEN: the stage table is NOT baked — it arrives as an `ir_stages`
+//! PARAM-DRIVEN: the stage table is NOT baked — it arrives as an `ir`
 //! blob param, lowered at load into a serialized
 //! `[nstages]` then per stage `[route:u8][cost:u32][len:u16][code]` container. So
 //! one pipeline binary runs ANY Pipeline: the compiler emits each
@@ -36,9 +36,9 @@ use exchange_http::{status, Http};
 use fluxor_abi::contracts::{exchange, exchange_http};
 
 /// A decode program's scratch arena (values it builds rather than borrows):
-/// room for three whole-record documents at the full tier, so a decoder can
+/// room for three whole-record documents at `HOST`, so a decoder can
 /// apply a policy's defaults (`rd::JSONDEF`, each a new copy) to a body of
-/// the record ceiling; keys and hex (`CAT`, `HEX`) at the tiny tier.
+/// the record ceiling; keys and hex (`CAT`, `HEX`) at `TINY`.
 const DEC_SCRATCH: usize = if TINY { 1024 } else { 3 * REC_BUF };
 
 /// Arena class: an MCU, but not the smallest. Exchange tables scale with it.
@@ -99,10 +99,10 @@ unsafe fn record_unavailable(s: &mut ModuleState, sys: &SyscallTable) {
 /// that succeeded, or the status a failed record's exchange is answered with
 /// (500, or 503 for a version this instance does not hold). A request whose
 /// record failed is answered here, so its requester is never left waiting; so
-/// is the exchange an answering node's record names, when that record fails
+/// is the exchange an answering pipeline's record names, when that record fails
 /// before its answer is written. Otherwise a
 /// collected request is answered here with its status (`ack`), already
-/// answered by its own record (`answer`), or left for the node downstream that
+/// answered by its own record (`answer`), or left for the instance downstream that
 /// answers it; either way its slot is free.
 unsafe fn resolve_request(s: &mut ModuleState, sys: &SyscallTable, refused: Option<u16>) {
     if s.owed_open {
@@ -192,7 +192,7 @@ unsafe fn read_record(s: &mut ModuleState, sys: &SyscallTable, ch: i32) -> usize
 }
 
 /// The requester's answers: take one response record. A whole answer becomes
-/// a record on `result_out` — its body through `reply_decode` (or itself one
+/// a record on `result_out` — its body through `response_decode` (or itself one
 /// record frame), the request's carry restored at 254, the status at 253 and at
 /// the mapped fields. LINK_DOWN marks every open exchange for a replay, LINK_UP
 /// lets the replays go.
@@ -566,7 +566,7 @@ unsafe fn relay_intake(s: &mut ModuleState, sys: &SyscallTable) -> Option<usize>
 }
 
 /// Forward one response record from `response_in` to `response_out` untouched:
-/// this node is on the answer path for another node's exchanges.
+/// this instance is on the answer path for another instance's exchanges.
 unsafe fn relay_response(s: &mut ModuleState, sys: &SyscallTable) {
     let n = read_record(s, sys, s.resp_in_chan);
     if n == 0 {
@@ -602,15 +602,15 @@ pub mod pipe {
     use super::abi::SyscallTable;
     include!("../../common/vm_core.rs");
     include!("../../common/pipeline_core.rs");
-    // The decision executor, so a decision can be a STAGE rather than a node.
+    // The decision executor, so a decision can be a STAGE rather than an instance.
     include!("../../common/decision_core.rs");
     include!("../../common/hex_core.rs");
     include!("../../common/blob_core.rs");
     include!("../../common/ser_core.rs");
-    include!("../../common/deser_core.rs");
+    include!("../../common/rd_core.rs");
     include!("../../common/version_core.rs");
     include!("../../common/lower_core.rs");
-    include!("../../common/outcome_core.rs");
+    include!("../../common/disposition_core.rs");
     include!("../../common/io_core.rs");
     include!("../../common/accounting_core.rs");
     include!("../../common/syschan_core.rs");
@@ -660,7 +660,7 @@ fn scan_kinded_versions(vbin: &[u8], kinds: &[u8]) -> bool {
 ///
 /// A DECISION is one input, one output and the same decode/evaluate/encode
 /// shape as a compute stage; only the program format differs. Threading it
-/// here makes a chain that routes mid-way ONE node instead of
+/// here makes a chain that routes mid-way ONE instance instead of
 /// `pipeline -> decision -> pipeline`, so the two channel hops either side of
 /// the decision are not paid.
 struct KindedEval;
@@ -708,8 +708,8 @@ fn run_decision_stage(
     *spent += w;
     match fired {
         // Which branch fired is an audit fact the standalone `decision`
-        // module reports on its own instrument. Inline, the outcome record
-        // IS the report: the next stage sees what a downstream node would.
+        // module reports on its own instrument. Inline, the result record
+        // IS the report: the next stage sees what a downstream instance would.
         Ok(_) => encode_frame_scratch(&builder.message(), &scratch, dst),
         Err(_) => Err(PipeError::NotConstructed),
     }
@@ -724,7 +724,7 @@ use pipe::{
     stage_count, version_selector_from_frame, Accounting, Admit, Answer, BlobIn, Builder,
     EvalError, Field, FieldMap, Inflight, Message, Mode, Pending, PipeError, RdFrame, Scratch,
     Stage, StageEval, Staged, SysChan, Value, ACCT_IS_GAUGE, ACCT_METRIC_COUNT, CARRY_FIELD,
-    EXCHANGE_STATUS_FIELD, MAX_NODE_STAGES, MAX_PIPE_FIELDS, STAGE_KIND_COMPUTE,
+    EXCHANGE_STATUS_FIELD, MAX_INSTANCE_STAGES, MAX_PIPE_FIELDS, STAGE_KIND_COMPUTE,
     STAGE_KIND_DECISION, STAGE_KIND_MAP, STAGE_SCRATCH_CAP,
 };
 
@@ -733,7 +733,7 @@ include!("../../common/telemetry_core.rs");
 
 const PROG_BUF: usize = 2048;
 /// The trailing encoder's output and the ingress decoder's frame: one record,
-/// tiered with it. An encoded body becomes an exchange record's body or is
+/// keyed on the target class with it. An encoded body becomes an exchange record's body or is
 /// copied into `out_buf` for delivery, and a decoded frame is a stage input.
 const ENC_BUF: usize = REC_BUF;
 
@@ -756,7 +756,7 @@ const ENC_BUF: usize = REC_BUF;
 /// cannot receive. Three 4 KiB record buffers plus two 8 KiB version tables would
 /// be half of a 64 KiB arena, and a JWS inside an HTTP envelope cannot reach a
 /// graph with no room for an HTTP stack beside this module. Five hundred and
-/// twelve bytes is a sensor record and a decision outcome, which is what such a
+/// twelve bytes is a sensor record and a decision result, which is what such a
 /// graph carries.
 ///
 /// A CAPACITY choice rather than a variant, because the drop-not-truncate failure
@@ -766,8 +766,8 @@ const ENC_BUF: usize = REC_BUF;
 /// ceiling and the buffer behind it cannot disagree.
 ///
 /// `expression` and `decision` carry the same bound, and must: the three sit on
-/// one channel family, so a node that admitted more than its downstream would
-/// pass records that node must then refuse. `limit_register.md` records the
+/// one channel family, so an instance that admitted more than its downstream would
+/// pass records that instance must then refuse. `limit_register.md` records the
 /// coupling and the gate holds the three to one derivation.
 const TINY: bool = abi::config::TARGET_CLASS == abi::config::target_class::TINY;
 const REC_BUF: usize = if TINY { 512 } else { 4096 };
@@ -793,7 +793,7 @@ struct ModuleState {
     buf_a: [u8; REC_BUF],
     buf_b: [u8; REC_BUF],
     out_buf: [u8; REC_BUF],
-    // `ir_stages`, arrived into `ir_scratch` and lowered into `prog`, which
+    // `ir`, arrived into `ir_scratch` and lowered into `prog`, which
     // becomes the single default version when no `versions` table is given.
     ir_in: BlobIn,
     prog: [u8; PROG_BUF],
@@ -806,7 +806,7 @@ struct ModuleState {
     vbin_cand: [u8; VBIN_BUF],
     /// Declared stage kinds, parallel to the stage container. Empty means
     /// every stage is compute.
-    stage_kinds: [u8; MAX_NODE_STAGES],
+    stage_kinds: [u8; MAX_INSTANCE_STAGES],
     stage_kinds_len: u8,
     kinds_in: BlobIn,
     /// One retained output frame on `result_out`, drained before any new input
@@ -824,14 +824,14 @@ struct ModuleState {
     map: FieldMap,
     /// The method a request asks when its record names none.
     method: u8,
-    /// What each request this node opens asks for (`exchange::op`).
+    /// What each request this instance opens asks for (`exchange::op`).
     op: u8,
     /// The content type an answer carries when its record names none.
     content_type: [u8; CT_BUF],
     content_type_len: u8,
-    /// This node's result is the answer to the exchange its record names.
+    /// This instance's result is the response to the exchange its record names.
     answer: bool,
-    /// This node answers each collected request with its status once the
+    /// This instance answers each collected request with its status once the
     /// record resolves, as a sink.
     ack: bool,
     /// Requests collected as a provider, and the one whose record is in flight
@@ -867,7 +867,7 @@ struct ModuleState {
     relay_credit: u32,
     relay_body_at: u16,
     relay_body_len: u16,
-    /// The exchange an answering node's admitted record names, owed an
+    /// The exchange an answering pipeline's admitted record names, owed an
     /// outcome until the record resolves.
     owed_id: ExchangeId,
     owed_open: bool,
@@ -906,7 +906,7 @@ struct ModuleState {
     reloads: u32,
     rejected: u32,    // hot-reload control messages the table rejected
     unavailable: u32, // records failed closed (a split of inputs_failed): their version is not held
-    /// 1 = configuration fault at init/reload: the node refuses input
+    /// 1 = configuration fault at init/reload: the instance refuses input
     /// (declared metric; the named reason was logged once at error level).
     faulted: u32,
 
@@ -926,7 +926,7 @@ struct ModuleState {
     dec_len: u16,
     dec_out: [u8; ENC_BUF],
     /// `decode_len`: every raw record is this many bytes; `0`, the decode
-    /// program frames each record itself (`deser_core::rd_frame`).
+    /// program frames each record itself (`rd_core::rd_frame`).
     dec_fixed: u32,
     /// Raw bytes held in `in_buf` toward the next record — the rest of a read
     /// that carried more than one record, or the start of one a later read
@@ -962,32 +962,32 @@ fluxor_rt::define_params! {
     // Every program param is a `blob`: the program's own bytes, in chunks of
     // at most 255 written straight into the buffer it runs from, the first
     // led by its whole length (blob_core). Hex once doubled every program in
-    // a graph's config, and this node's state with it.
+    // a graph's config, and this instance's state with it.
     //
     // The trailing encoder's program (ser).
-    2, encode, blob, 0 => |s, d, len| {
+    4, encode, blob, 0 => |s, d, len| {
         s.enc_in.take(&mut s.enc, core::slice::from_raw_parts(d, len));
     };
 
     // The front-end decoder's program (rd): one that reads a whole request
     // (a target, a header, a JSON body, a key) is past one 255-byte chunk.
-    3, decode, blob, 0 => |s, d, len| {
+    5, decode, blob, 0 => |s, d, len| {
         s.dec_in.take(&mut s.dec, core::slice::from_raw_parts(d, len));
     };
 
     // A ready-made version table (`chronicle release`).
-    4, versions, blob, 0 => |s, d, len| {
+    2, versions, blob, 0 => |s, d, len| {
         s.ver_in.take(&mut s.vbin, core::slice::from_raw_parts(d, len));
     };
 
     // The program that turns an answer's body into a record (see
     // `response_in`). Without it an answer body must be one record frame.
-    7, reply_decode, blob, 0 => |s, d, len| {
+    6, response_decode, blob, 0 => |s, d, len| {
         s.rdec_in.take(&mut s.rdec, core::slice::from_raw_parts(d, len));
     };
 
-    // Which executor runs each stage, one byte per stage, parallel to
-    // `ir_stages`: `00` compute, `01` decision, `02` map. Absent means all
+    // Which executor runs each stage, one byte per stage, parallel to the
+    // stage container: `00` compute, `01` decision, `02` map. Absent means all
     // compute, which is what a graph that names no executors is asking for.
     // One vector serves every version in the table, hot-reloaded ones included.
     // More kinds than stages this build runs: refused, not cut short.
@@ -996,12 +996,12 @@ fluxor_rt::define_params! {
     // container's bytes are recorded in a frozen corpus and in every emitted
     // graph: changing its shape would invalidate answers that cannot be
     // regenerated.
-    6, stage_kinds, blob, 0 => |s, d, len| {
+    3, stage_kinds, blob, 0 => |s, d, len| {
         s.kinds_in.take(&mut s.stage_kinds, core::slice::from_raw_parts(d, len));
     };
-    // A shipped IR-stages container, lowered to a bytecode-stages container
-    // at load (each stage's cost re-derived).
-    5, ir_stages, blob, 0 => |s, d, len| {
+    // A stage IR container, lowered to a stage table at load (each stage's
+    // cost re-derived).
+    1, ir, blob, 0 => |s, d, len| {
         s.ir_in.take(&mut s.ir_scratch, core::slice::from_raw_parts(d, len));
     };
 
@@ -1028,17 +1028,17 @@ fluxor_rt::define_params! {
         }
         s.content_type_len = n as u8;
     };
-    // This node's result is the response to the exchange its record names.
+    // This instance's result is the response to the exchange its record names.
     16, answer, u8, 0 => |s, d, len| { s.answer = p_u8(d, len, 0, 0) != 0; };
     // Answer each collected request with its status once its record resolves.
     17, ack, u8, 0 => |s, d, len| { s.ack = p_u8(d, len, 0, 0) != 0; };
     // The width of every raw record on `record_in`, for a fixed-width
     // producer; absent, the `decode` program frames each record by what it
     // reads. Past the record buffer, or without `decode`: a FAULT.
-    18, decode_len, u32, 0 => |s, d, len| { s.dec_fixed = p_u32(d, len, 0, 0); };
-    // What each request this node opens asks for: the exchange contract's
+    7, decode_len, u32, 0 => |s, d, len| { s.dec_fixed = p_u32(d, len, 0, 0); };
+    // What each request this instance opens asks for: the exchange contract's
     // `op` codes, 1 a CALL and 2 a PUBLISH to a durable destination.
-    19, op, u8, 1 => |s, d, len| { s.op = p_u8(d, len, 0, exchange::op::CALL); };
+    18, op, u8, 1 => |s, d, len| { s.op = p_u8(d, len, 0, exchange::op::CALL); };
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
@@ -1096,7 +1096,7 @@ pub extern "C" fn module_new(
         s.kinds_in = BlobIn::new();
         s.vbin_cand = [0u8; VBIN_BUF];
         s.pending = Pending { off: 0, len: 0 };
-        s.stage_kinds = [STAGE_KIND_COMPUTE; MAX_NODE_STAGES];
+        s.stage_kinds = [STAGE_KIND_COMPUTE; MAX_INSTANCE_STAGES];
         s.stage_kinds_len = 0;
         s.resp_in_chan = dev_channel_port(sys, 0, 1);
         s.req_out_chan = dev_channel_port(sys, 1, 1);
@@ -1165,13 +1165,13 @@ pub extern "C" fn module_new(
         }
 
         // Build the version table. A `versions` param is a ready-made table; an
-        // `ir_stages` param becomes a single default-version table.
-        // Lower the shipped `ir_stages` IR container into the bytecode-stages
+        // `ir` param becomes a single default-version table.
+        // Lower the shipped `ir` IR container into the bytecode-stages
         // container `s.prog` (each stage's cost re-derived at load).
         // FAULT DISCIPLINE: a param that was PROVIDED but is broken — a
         // program cut short, a container that fails to lower, a program this build cannot
         // run — is a configuration fault, named once at error level; the
-        // node then refuses input (visible backpressure) rather than sitting
+        // instance then refuses input (visible backpressure) rather than sitting
         // inert while records vanish. "No param" stays a distinct message.
         let mut fault: &'static [u8] = b"";
         let prog_n = if !s.ir_in.given() {
@@ -1188,7 +1188,7 @@ pub extern "C" fn module_new(
                     &mut s.prog,
                 ) {
                     Err(_) => {
-                        fault = b"[pipeline] FAULT: ir_stages container failed to lower";
+                        fault = b"[pipeline] FAULT: stage IR container failed to lower";
                         None
                     }
                     Ok(n) => Some(n),
@@ -1329,7 +1329,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let relay_req = s.req_in_chan >= 0 && s.req_out_chan >= 0;
         let requester = s.req_out_chan >= 0 && s.resp_in_chan >= 0 && !relay_req;
         let relay_resp = s.resp_in_chan >= 0 && s.resp_out_chan >= 0 && !requester;
-        // A node with no program is still configured when it plays an exchange
+        // An instance with no program is still configured when it plays an exchange
         // role: a requester or a relay with no stages carries records as they
         // are, and so does a provider.
         let unconfigured = s.vbin_len == 0
@@ -1403,7 +1403,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 return StepReturn::Continue;
             }
         }
-        // 0c. Another node's answers passing through to the requester.
+        // 0c. Another instance's responses passing through to the requester.
         if relay_resp {
             relay_response(s, sys);
             if s.resp_box.holding() {
@@ -1414,7 +1414,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // 1. Hot reload — TRANSACTIONAL. Apply the control op to the candidate
         //    table, validate it, and copy it over the active table ONLY on success. A
         //    rejected candidate leaves the active generation byte-identical, so it
-        //    cannot fault a healthy node.
+        //    cannot fault a healthy instance.
         if s.ctrl_chan >= 0 {
             let cp = (sys.channel_poll)(s.ctrl_chan, 0x01);
             if cp > 0 && (cp as u32 & 0x01) != 0 {
@@ -1547,7 +1547,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             }
         }
         let frame_in = core::slice::from_raw_parts(frame_ptr, frame_bytes);
-        // An answering node's record names the exchange it answers. Should the
+        // An answering pipeline's record names the exchange it answers. Should the
         // record fail before its answer is written, that exchange is still
         // owed one, and it is read here, before any stage can lose it.
         if s.answer && s.in_slot < 0 && s.map.id != 0 {
@@ -1566,7 +1566,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         // field 255 is duplicate hot-path work.
         let selector = version_selector_from_frame(frame_in);
         let vbin = core::slice::from_raw_parts(s.vbin.as_ptr(), s.vbin_len as usize);
-        // No version table is a node of codecs alone: zero stages, so the record
+        // No version table is an instance of codecs alone: zero stages, so the record
         // passes through them unchanged. A record that names a version still
         // fails closed, since this instance holds none.
         let prog: Option<&[u8]> = if vbin.is_empty() {
@@ -1579,7 +1579,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let out_len = match prog {
             Some(prog) => {
                 let ns = stage_count(prog);
-                if ns > MAX_NODE_STAGES {
+                if ns > MAX_INSTANCE_STAGES {
                     // Reject an over-cap stage container rather than silently skipping
                     // the trailing stages: a valid container that declares more
                     // stages than this build runs is an error, not a truncation.
@@ -1591,7 +1591,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         max_cost: 0,
                         on_failure: None,
                         kind: STAGE_KIND_COMPUTE,
-                    }; MAX_NODE_STAGES];
+                    }; MAX_INSTANCE_STAGES];
                     let mut ok = true;
                     for (i, st) in stages.iter_mut().enumerate().take(ns) {
                         match stage_at(prog, i) {
@@ -1872,7 +1872,7 @@ const RESYNC_STEP: usize = 64;
 /// process this step.
 ///
 /// Bytes are held in `in_buf` across reads (`in_have`), and the decoder
-/// frames records out of what is held (`deser_core::rd_frame`): several
+/// frames records out of what is held (`rd_core::rd_frame`): several
 /// records in one read are decoded one per step, in order, before the channel
 /// is read again; a record split across reads waits for the rest. Only when
 /// the held bytes cannot yield a record is the channel read, once a step.

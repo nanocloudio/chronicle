@@ -4,7 +4,7 @@
 # `examples/map_stage/selector.plan` declares a `map` (a predicate applied to
 # every element of a repeated field, bounded by a declared max, its verdicts
 # counted) and a transformation reading the counts. The device lowers it with
-# `chronicle graph` to ONE pipeline node — the map is a stage of the compute run
+# `chronicle graph` to ONE pipeline instance — the map is a stage of the compute run
 # (`stage_kinds`), not a node — and the graph is run on real records:
 # The verdict is `misses` — requirements that did not hold; 0 means selected:
 #   * every requirement holds                      -> misses = 0

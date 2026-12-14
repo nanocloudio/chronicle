@@ -29,10 +29,10 @@ result: a bytecode program per stage, carried as a module param.
 - A program reaches no clock, randomness, environment, file system or network.
   The outside world is reached only through a pipeline's effects, so compute is
   deterministic and a pipeline's output is a function of its inputs and its
-  effects' answers.
+  effects' responses.
 - Every artefact is identified by the sha256 of its canonical bytes, and a
-  version tag is bound to one digest, so the same tag runs the same bytecode on
-  every instance of a fleet.
+  pipeline version tag is bound to one digest of its program, so the same tag
+  runs the same bytecode on every instance of a fleet.
 
 One engine binary per kind runs any program of that kind. Changing the logic
 means a new param, not a rebuild, and a pipeline can load a new version while it
@@ -47,7 +47,7 @@ Each artefact has a canonical proto in `proto/chronicle/v1/`.
 | Schema | a descriptor closure: portable types and structural compatibility | `schema.proto` |
 | Expression | a pure scalar computation in checked CEL | `expression.proto` |
 | Transformation | a typed input to a typed output message | `transformation.proto` |
-| Decision | ordered rules choosing one outcome | `decision.proto` |
+| Decision | ordered rules choosing one result | `decision.proto` |
 | Aggregation | stateful event-time computation: windows, watermarks, keyed lanes | `aggregation.proto` |
 | Pipeline | artefacts and effects composed into a workflow | `pipeline.proto` |
 | Plan | the deployment unit that bundles the others | `plan.proto` |
@@ -57,19 +57,21 @@ inline and not sealed as a Schema artefact. `common.proto` and `resource.proto`
 hold support types that are not artefacts. [The model](docs/architecture/model.md)
 explains each artefact and what a device runs.
 
-## The engines
+## The modules
+
+Four of the modules are engines: each runs whatever program its params carry.
 
 | Module | What it runs |
 |---|---|
-| `expression` | one checked-CEL expression |
-| `decision` | a first-hit rule container |
-| `pipeline` | staged transformations, decisions and map stages, with wire codecs, multiple versions and the exchange contract |
-| `aggregation` | windows, watermarks, keyed lanes and corrections over event time |
+| `expression` | engine: one checked-CEL expression |
+| `decision` | engine: a first-hit rule container |
+| `pipeline` | engine: staged transformations, decisions and map stages, with wire codecs, multiple versions and the exchange contract |
+| `aggregation` | engine: windows, watermarks, keyed lanes and corrections over event time |
 | `sensor_intake` | an adapter from a sensor sample to a record |
 | `chronicle_cli` | the toolchain applet: parse, author, graph, seal, verify, release |
 
-The engines build for `bcm2712`, `rp2350`, `rp2040` and the Linux host;
-`chronicle_cli` builds for `bcm2712` and the Linux host. No engine speaks a
+The modules build for `bcm2712`, `rp2350`, `rp2040` and `linux`;
+`chronicle_cli` builds for `bcm2712` and `linux`. No engine speaks a
 protocol. Databases, brokers and HTTP are provider modules that lattice,
 quantum and wave own, composed into a graph beside the engines; see
 [connectors](docs/architecture/connectors.md).
@@ -114,6 +116,12 @@ the one a device runs.
 | `make build` | build the modules for every target in `fluxor.toml` |
 | `make publish` | publish the modules and the applet to the local Fluxor store |
 | `make clean` | remove build output |
+
+The protos type-check as a set with `protoc`:
+
+```bash
+protoc -I proto --descriptor_set_out=/dev/null proto/chronicle/v1/*.proto
+```
 
 ## Documentation
 

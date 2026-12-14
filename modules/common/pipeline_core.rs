@@ -23,7 +23,7 @@
 /// claiming more is refused with [`PipeError::TooManyFields`].
 pub const MAX_PIPE_FIELDS: usize = MAX_BUILD_FIELDS;
 
-/// The largest compiled artefact container an engine will hold, per arena tier.
+/// The largest compiled artefact container an engine will hold, per target class.
 ///
 /// These live here, in the core every engine and the authoring CLI `include!`s,
 /// because they are the numbers both halves must agree on and neither owns. An
@@ -40,9 +40,9 @@ pub const MAX_PIPE_FIELDS: usize = MAX_BUILD_FIELDS;
 /// that a rich table is not deployable there — a fact about that target, not a
 /// budget every other target should be held to.
 ///
-/// Arms that carry a full outcome cost about 272 bytes each (a 29-arm lifecycle
-/// table measures 7894 bytes), so the tiny tier holds fewer than 23 of them.
-/// `author_core::BIN_BUF` asserts it is at least the full tier, so the two
+/// Arms that carry a full result cost about 272 bytes each (a 29-arm lifecycle
+/// table measures 7894 bytes), so `TINY` holds fewer than 23 of them.
+/// `author_core::BIN_BUF` asserts it is at least `HOST`, so the two
 /// cannot cross.
 pub const MAX_CONTAINER_BIN_FULL: usize = 16384;
 
@@ -62,7 +62,7 @@ pub struct Stage<'a> {
     /// Failure routing: the stage index to continue from when this stage FAILS,
     /// or `None` to abort the pipeline.
     ///
-    /// This is the one piece of the spec's stage policy that is meaningful in a
+    /// This is the one piece of the stage policy that is meaningful in a
     /// pure-compute executor. Retries and compensation are not: a deterministic
     /// stage re-run on the same input fails identically, and there is no effect
     /// to undo. On device an effect is a separate connector `.fmod` wired into
@@ -73,7 +73,7 @@ pub struct Stage<'a> {
     ///
     /// NOT carried in the stage container: the wire format is
     /// `[count][route][cost][len][code]`, so a recorded graph and an emitted
-    /// `ir_stages` hex mean the same thing whatever kinds accompany them. A
+    /// `ir` hex mean the same thing whatever kinds accompany them. A
     /// caller that runs mixed kinds supplies them alongside the container
     /// (see the pipeline module's `stage_kinds` param); `stage_at` reports
     /// `STAGE_KIND_COMPUTE`, so a container read on its own is all compute.
@@ -85,7 +85,7 @@ pub const STAGE_KIND_COMPUTE: u8 = 0;
 /// The stage's `code` is a DECISION container — first-hit routing over the
 /// record. Structurally the same step as a compute stage (decode the frame,
 /// evaluate, encode the result), so it threads through the same executor
-/// rather than occupying a node of its own.
+/// rather than occupying an instance of its own.
 pub const STAGE_KIND_DECISION: u8 = 1;
 /// The stage's `code` is a MAP container: a predicate applied to every
 /// element of a repeated field, bounded by a declared maximum, the verdicts
@@ -101,11 +101,11 @@ pub fn stage_kind_known(kind: u8) -> bool {
     kind == STAGE_KIND_COMPUTE || kind == STAGE_KIND_DECISION || kind == STAGE_KIND_MAP
 }
 
-/// Stages one pipeline node runs: the stage table it builds per record holds
+/// Stages one pipeline instance runs: the stage table it builds per record holds
 /// this many. The graph lowering refuses a run of compute and map stages
 /// longer than this, and `author` refuses the pipeline that would need one,
-/// so no node is handed more stages than it runs.
-pub const MAX_NODE_STAGES: usize = 8;
+/// so no instance is handed more stages than it runs.
+pub const MAX_INSTANCE_STAGES: usize = 8;
 
 /// A map container's fixed header: `[over][max][out_true][out_false][out_unknown]`,
 /// then the predicate program `[cost:u32 LE][len:u16 LE][code]`.
@@ -450,8 +450,8 @@ pub fn encode_frame_scratch(
 /// overflows whatever the record says is refused at load
 /// ([`scan_stage_code`]).
 ///
-/// Sized from the record, not from a guess at string lengths: an outcome is
-/// at most one `REC_BUF` (4096 B at the full tier) frame, a chain of `+`
+/// Sized from the record, not from a guess at string lengths: a result is
+/// at most one `REC_BUF` (4096 B at `HOST`) frame, a chain of `+`
 /// costs its result once (it extends in place), and each level of nested
 /// message the strings are packed into copies them once more. Three records
 /// carry the built strings and two levels of nesting around them — the
@@ -693,7 +693,7 @@ pub fn run_stages_metered(
 /// This is the one executor: failure routing, the bounded route walk and the
 /// buffer ping-pong are identical whatever a stage runs. A caller that mixes
 /// compute and decision stages threads them through HERE rather than through
-/// a channel, so a chain that routes mid-way is one graph node.
+/// a channel, so a chain that routes mid-way is one module instance.
 pub fn run_stages_with<E: StageEval>(
     ev: &E,
     stages: &[Stage],

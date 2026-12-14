@@ -79,7 +79,7 @@ pub const MAX_WIN_PER_EVENT: usize = AGG_CAP_PANES;
 /// a die can hold. A key too long is refused (`AggError::KeyTooLong`).
 pub const KEY_CAP: usize = 48;
 
-// The capacities must be coherent, and a reduced tier is where an incoherent set
+// The capacities must be coherent, and a reduced class is where an incoherent set
 // would first appear. Asserted here so a mount that halves one and forgets
 // another fails the build rather than the aggregation.
 const _: () = assert!(MAX_LANES >= 1 && MAX_PANES >= 1 && MAX_OPS >= 1);
@@ -127,7 +127,7 @@ impl AggOp {
 /// every layout change and only the current version is accepted, so a
 /// checkpoint written under another layout is refused rather than misread. The
 /// capacities the layout is sized by (`MAX_OPS`, `MAX_PANES`) are recorded in
-/// the header and must match, so a checkpoint from another tier is refused too;
+/// the header and must match, so a checkpoint from another class is refused too;
 /// and a checkpoint with bytes past its end is refused, not partly read.
 pub const CKPT_VER: u8 = 2;
 
@@ -326,7 +326,7 @@ pub enum EmitTrigger {
 }
 
 impl EmitTrigger {
-    /// Decode the def container's trailing trigger bytes, which end the
+    /// Decode the definition container's trailing trigger bytes, which end the
     /// container. Empty is `OnClose`; otherwise a kind byte — `0` OnClose,
     /// `1` Continuous, `2` OnCount, `3` OnProcessing — and for the last two a
     /// `[count:u32 LE]` of at least 1. `None` for anything else: an unknown
@@ -818,7 +818,7 @@ impl AggState {
     }
 
     /// Reconstruct an `AggState` from a [`snapshot`](Self::snapshot). `None` on a
-    /// truncated or malformed checkpoint (another version, another tier's
+    /// truncated or malformed checkpoint (another version, another class's
     /// `MAX_OPS`/`MAX_PANES`, over-cap counts, bytes past its end) —
     /// fail-closed, never a half-built state. Every count is range-checked
     /// against MAX_LANES / MAX_PANES / KEY_CAP / COLL_CAP before use.
@@ -1226,7 +1226,7 @@ pub fn read_prog(buf: &[u8], off: usize) -> Option<(u64, &[u8], usize)> {
     Some((cost, &buf[start..start + len], start + len))
 }
 
-/// Read one operator from a `def` container at `off`: its kind byte (0=Count,
+/// Read one operator from a definition container at `off`: its kind byte (0=Count,
 /// 1=Sum, 2=Min, 3=Max, 4=Avg, 5=Distinct, 6=TopK, 7=Quantile — the `AggOp`
 /// declaration order) and, for TopK and Quantile, the `u16` LE parameter after
 /// it ([`def_op_param_len`]). Returns the operator and the offset past it.

@@ -13,7 +13,8 @@
 //
 // Requires `pb_core.rs` (the wire layer) to be included alongside.
 
-/// `ArtefactKind` (common.proto). Only the kinds this core seals are named.
+/// `ArtefactKind` (common.proto). Only the kinds this core seals or references
+/// are named.
 pub const KIND_SCHEMA: i32 = 1;
 pub const KIND_EXPRESSION: i32 = 2;
 pub const KIND_TRANSFORMATION: i32 = 3;
@@ -21,6 +22,8 @@ pub const KIND_DECISION: i32 = 4;
 pub const KIND_AGGREGATION: i32 = 5;
 pub const KIND_PIPELINE: i32 = 6;
 pub const KIND_PLAN: i32 = 7;
+/// The kind an `effect` stage targets.
+pub const KIND_RESOURCE: i32 = 8;
 
 /// `ProvenanceClass` — how the artefact was produced.
 pub const PROVENANCE_LOCAL_BUILD: i32 = 1;
@@ -239,7 +242,7 @@ pub fn seal_transformation(
     Ok((sealed, digest))
 }
 
-/// One compiled Decision rule: a Bool `when` and a message-constructing outcome.
+/// One compiled Decision rule: a Bool `when` and a message-constructing result.
 /// Flat fields rather than nested slices — see [`HeaderSpec::capability`] on why
 /// a PIC module must not walk a slice-of-slices.
 #[derive(Clone, Copy)]
@@ -248,19 +251,19 @@ pub struct RuleSpec<'a> {
     pub when_source: &'a [u8],
     pub when_code: &'a [u8],
     pub when_cost: u64,
-    pub outcome_source: &'a [u8],
-    pub outcome_code: &'a [u8],
-    pub outcome_cost: u64,
+    pub result_source: &'a [u8],
+    pub result_code: &'a [u8],
+    pub result_cost: u64,
 }
 
-/// `Rule { name = 1, when = 2, outcome = 3 }`, where
-/// `Outcome { return_value = 1 }`.
+/// `Rule { name = 1, when = 2, result = 3 }`, where
+/// `DecisionResult { return_value = 1 }`.
 pub fn pb_rule(w: &mut Pb, field: u32, r: &RuleSpec) -> Result<(), PbError> {
     let m = w.open(field)?;
     w.bytes_field(1, r.name)?;
     pb_compiled(w, 2, r.when_source, r.when_code, r.when_cost)?;
     let o = w.open(3)?;
-    pb_compiled(w, 1, r.outcome_source, r.outcome_code, r.outcome_cost)?;
+    pb_compiled(w, 1, r.result_source, r.result_code, r.result_cost)?;
     w.close(o)?;
     w.close(m)
 }
@@ -661,9 +664,9 @@ pub struct StageSpec<'a> {
     pub target_package: &'a [u8],
     pub target_symbol: &'a [u8],
     pub target_kind: i32,
-    /// Non-empty selects the Effect arm and names the resource operation.
+    /// The resource operation an Effect names; empty when it names none.
     pub operation: &'a [u8],
-    /// Single `Binding { name = 1, value_ref = 2 }`, both set to this value.
+    /// Single `Argument { name = 1, value_ref = 2 }`, both set to this value.
     pub argument: &'a [u8],
     /// A MAP stage: the Call's expression is applied to every element of a
     /// repeated field (`Stage.map = 6`). `None` for every other stage, whose
@@ -717,7 +720,9 @@ pub fn encode_pipeline(
     for st in stages {
         let m = w.open(5)?;
         w.bytes_field(1, st.name)?;
-        if st.operation.is_empty() {
+        // An effect targets a Resource, with or without an operation; every
+        // other target is a call.
+        if st.target_kind != KIND_RESOURCE {
             let call = w.open(2)?;
             pb_artefact_ref(
                 &mut w,

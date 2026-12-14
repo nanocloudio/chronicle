@@ -192,16 +192,16 @@ pub fn add_version_msg(
 /// container the target LOWERS on apply.
 ///
 /// Ships the checked IR to a running instance so it re-derives the bytecode
-/// itself — the same self-validation the `ir_stages` param gets at load, now for
+/// itself — the same self-validation the `ir` param gets at load, now for
 /// hot reload. The digest is the identity of the shipped IR, not of the bytecode
 /// it lowers to.
 pub fn add_version_ir_msg(
     out: &mut [u8],
     tag: &[u8],
-    ir_stages: &[u8],
+    stage_ir: &[u8],
     digest: &[u8],
 ) -> Result<usize, ReleaseError> {
-    add_msg(out, vctl::ADD_VERSION_IR, tag, ir_stages, digest)
+    add_msg(out, vctl::ADD_VERSION_IR, tag, stage_ir, digest)
 }
 
 /// Hot-reload control message: repoint the default to `tag` — the blue-green flip.

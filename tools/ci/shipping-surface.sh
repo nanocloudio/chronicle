@@ -5,9 +5,11 @@
 # fluxor SDK. A device running them needs no cargo, no crates, and no Linux build
 # host — that is the whole point of the project.
 #
-# The tree carries no host code at all: reference answers live as golden
-# corpora, each beside the harness that reads it, and there is no crate. This gate
-# keeps it that way — the cheapest way to lose the property is for someone to add
+# The shipping tree carries no host code: reference answers live as golden
+# corpora, each beside the harness that reads it, and there is no crate. Only the
+# shadow tiers (`tests/`, `benches/`, `examples/`, `fuzz/`), which never ship,
+# may hold a driver-side tool such as a load generator. This gate keeps it that
+# way — the cheapest way to lose the property is for someone to add
 # a crate "just for a helper" and start including from it.
 #
 # Deliberately structural, not behavioural: it asserts what the runtime CANNOT
@@ -40,8 +42,12 @@ case "$(printf '%s' "$roots" | tr -s ' ')" in
   *) no surface "unexpected include roots: '$roots'" ;;
 esac
 
-# 3. Nothing anywhere builds a cargo binary into the delivery path.
-bins=$(find . -name Cargo.toml -not -path './target/*' -exec grep -l '\[\[bin\]\]' {} + 2>/dev/null | wc -l)
+# 3. Nothing builds a cargo binary into the delivery path. The shadow tiers are
+#    not that path: a load generator under `tests/load/` drives a graph from the
+#    outside and never ships (standards/test-tracking.md).
+bins=$(find . -name Cargo.toml -not -path './target/*' -not -path '*/target/*' \
+  -not -path './tests/*' -not -path './benches/*' -not -path './examples/*' -not -path './fuzz/*' \
+  -exec grep -l '\[\[bin\]\]' {} + 2>/dev/null | wc -l)
 [ "$bins" = "0" ] \
   && ok "nothing builds a shippable cargo binary" \
   || no surface "$bins manifest(s) declare [[bin]]"

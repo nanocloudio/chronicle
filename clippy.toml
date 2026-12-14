@@ -7,6 +7,6 @@
 #
 # 1.87, above the 1.81 floor in ../standards/lints.md §0, because the modules use
 # `u64::is_multiple_of` (stable since 1.87) in `hex_core`, `agg_core`,
-# `deser_core` and `chronicle_cli`. Raise it only alongside a decision about
+# `rd_core` and `chronicle_cli`. Raise it only alongside a decision about
 # which silicon toolchains must still build Chronicle.
 msrv = "1.87"

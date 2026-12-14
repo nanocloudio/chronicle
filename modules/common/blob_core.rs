@@ -3,7 +3,7 @@
 // `include!`d verbatim by both this crate (`lib.rs`) and the param-driven
 // Fluxor modules — one source of truth, host and device.
 //
-// A program (a decision container, an ir_stages container, a codec program)
+// A program (a decision container, an stage IR container, a codec program)
 // reaches its engine as a `blob` param: its own bytes, not their hex — hex
 // doubled every program in a graph's config. fluxor's packer carries a blob
 // as TLV entries of at most 255 bytes under the param's tag, the FIRST led by

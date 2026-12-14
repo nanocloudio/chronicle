@@ -8,7 +8,7 @@
 # executed without RP2040 silicon.
 #
 # What CAN be executed is the translation and the evaluation, and this drives
-# them on the host: a real `SensorSample` in, the decided outcome out. The point
+# them on the host: a real `SensorSample` in, the decided result out. The point
 # is not "it produced something" — it is that the i64 the adapter WROTE is the i64
 # the VM READ, at the field number the rules address, with the sign intact. A
 # translation that put the value one field over, or truncated the timestamp into

@@ -29,8 +29,9 @@ rather than microseconds for that reason. The meter's unit is not uniform: a
 in the meter and orders of magnitude apart in time, and the substring family is
 worse than linear: `find` is a naive window walk, so its work is the product of
 its two operands where the meter charges one unit plus arity. What keeps those
-bounded is the operands themselves: a record is at most `REC_BUF`, so every
-builtin is a bounded scan over bounded values, which is enough for termination
+bounded is the operands themselves: a record is at most `REC_BUF` and a built
+string at most the scratch arena (`STAGE_SCRATCH_CAP`), so every builtin is a
+bounded scan over bounded values, which is enough for termination
 and not enough to predict a duration.
 
 Any microsecond figure for a step is therefore a measured property of one
@@ -42,11 +43,11 @@ to measure per target, and the opcode count as what the runtime guarantees.
 In scope:
 
 - Expressions and transformations: a CEL subset, type-checked at compile time,
-  lowered to flat IR, and transcoded on the device at load (`ir_stages`).
-- Decisions: first-hit rule containers. Each `when` and each outcome is VM
+  lowered to flat IR, and transcoded on the device at load (`ir`).
+- Decisions: first-hit rule containers. Each `when` and each result is VM
   bytecode; choosing among them is not. That choice runs in the decision's own
   driver, outside the ISA, because the ISA cannot branch (see below).
-- Serialisation framing (`ser` and `rd`) at the edges between a record and a
+- Wire framing (encode and decode programs) at the edges between a record and a
   wire payload.
 - Version tables: several loaded programs, swapped by tag.
 
@@ -56,8 +57,8 @@ Out of scope, permanently:
   on the reply (SCRAM's client proof, MySQL's scramble response, Kafka's
   membership handshake). They live in compiled per-protocol modules owned by the
   project that owns the protocol.
-- Aggregation: a declarative monoid spec run by a native engine, not per-record
-  bytecode.
+- Aggregation state. Windows, lanes and operators are native to the aggregation
+  engine; only its key, event-time, selector and emit programs are VM bytecode.
 - I/O of any kind. The VM sees a record and produces a record.
 
 ## Why not compile each pipeline to a wasm module instead
@@ -90,7 +91,8 @@ What it does not keep is the reason the VM exists:
   difference, and wasm tooling does not recover it.
 - The slot budget. Everything deployable shares one OTA slot, whose size the
   board's flash fixes. A program is a param bounded by `PROG_BUF` at 2 KiB, and a
-  pipeline holds `MAX_VERSIONS` of them at once. The wasm equivalent is a module
+  pipeline holds up to `MAX_VERSIONS` of them in one version table bounded by
+  `VBIN_BUF` (8 KiB, 3 KiB on `TINY`). The wasm equivalent is a module
   per pipeline per version, each carrying whatever codec and string code it uses
   rather than calling a builtin table the engine already has. Whether that many
   modules fit the slot is an arithmetic question, and it is the one to answer
@@ -193,8 +195,8 @@ or a stage kind inside the Pipeline when it neither branches nor holds state:
 
 | Need | Why the VM can't | The artefact kind |
 | --- | --- | --- |
-| Branch on rules | no conditional jump | Decision: a first-hit `[when, outcome]` container, `run_decision` |
-| Windowed accumulation over time | unbounded, stateful | Aggregation: a monoid spec and a pane engine |
+| Branch on rules | no conditional jump | Decision: a first-hit `[when, result]` container, `run_decision` |
+| Windowed accumulation over time | unbounded, stateful | Aggregation: an operator definition and a pane engine |
 | A predicate over every element of a list | no loop | Map stage: a Pipeline `Stage` with a `MapSpec` (declared max, counted verdicts) calling an Expression; `run_map_stage` |
 
 A new artefact kind must:
@@ -205,13 +207,13 @@ A new artefact kind must:
 2. Have a native engine: `no_std`, allocation-free, and never panicking.
 3. Be authored, type-checked and content-addressed like the others, so it
    inherits determinism and the over-the-air and reload path.
-4. Change the dataflow only as a graph node. The fence is about control
+4. Change the dataflow only as a module instance of its own. The fence is about control
    flow *inside* a program. A kind that takes one record and makes one record,
    such as a decision or a map, chooses a *value*, not a *path*, so it may run as
    a pipeline stage beside compute (stage kinds `01` and `02`). A construct that
-   chooses where a record goes, or sends it to more than one place, is a graph
-   node, never a stage. Today only an effect does that. Failure routing
-   (`on_failure`) is the one exception, and it stays inside one node's stage
+   chooses where a record goes, or sends it to more than one place, is a module
+   instance of its own, never a stage. Today only an effect does that. Failure routing
+   (`on_failure`) is the one exception, and it stays inside one instance's stage
    chain under a bounded walk.
 
 The map stage answers a quantified question about a list (does every element
@@ -237,17 +239,17 @@ because it neither branches nor holds state.
 
 A decision may run as a pipeline stage for the same reason, and the pipeline
 runtime runs one (stage kind `01`). The `.plan` lowering still gives
-each decision a node of its own (`graph_lower_core`). The reason is capacity and
+each decision a module instance of its own (`graph_lower_core`). The reason is capacity and
 audit, not control flow:
 
-- A pipeline node's whole stage table must fit `PROG_BUF` (2 KiB). A decision
-  module holds a container of up to 16 KiB at the full tier, so a decision of
+- A pipeline instance's whole stage table must fit `PROG_BUF` (2 KiB). A decision
+  module holds a container of up to 16 KiB above `TINY`, so a decision of
   more than a handful of rules cannot ride in a stage table.
-- A node runs at most `MAX_NODE_STAGES` (8) stages, and lowering refuses a run
+- An instance runs at most `MAX_INSTANCE_STAGES` (8) stages, and lowering refuses a run
   that exceeds the cap rather than splitting it.
 - The decision module publishes its own audit (`no_match`, `last_rule`,
   `errors_absent`, and the logged reason a run stopped), which a stage inside a
-  pipeline node does not report.
+  pipeline instance does not report.
 
 Inlining a decision that fits both caps would save the two channel hops either
 side of it. It waits on the pipeline reporting the same audit.
@@ -261,7 +263,7 @@ features (Fluxor module variants). The `full` variant (the default, which emits
 the unsuffixed `.fmod`) carries all of them; a variant may compose a subset for a
 constrained target. An engine checks every `CALL` in a program when it loads it,
 so a program that calls a builtin its build lacks is refused at load
-(`BadBuiltin`), and an IR node outside the defined set is refused when it is
+(`BadBuiltin`), and an IR element outside the defined set is refused when it is
 lowered (`LowerError::BadTag`).
 
 | feature | upstream | adopted | result discipline |

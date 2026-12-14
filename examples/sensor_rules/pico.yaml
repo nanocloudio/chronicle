@@ -13,8 +13,8 @@
 #
 # `decision` evaluates compiled first-hit CEL rules over the record, addressing
 # fields by number (1 value, 2 scale, 3 t_micros, 4 seq, 5 sensor_id, 6 flags).
-# The `decision` param below is the compiler's container; this one is a
-# placeholder that routes every reading to a constant outcome, because the point
+# The `program` param below is the compiler's container; this one is a
+# placeholder that routes every reading to a constant result, because the point
 # of the example is the WIRING, not the policy. Author a real table with
 # `fluxor exec chronicle -- decision <ir_hex>`.
 #
@@ -48,7 +48,7 @@ modules:
 
   - name: decision
     params:
-      decision: {hex: "014000000012000100020100000010e8030000000000002400400000000f00106400000000000000400100000041400000000f00100000000000000000400100000041"}
+      program: {hex: "014000000012000100020100000010e8030000000000002400400000000f00106400000000000000400100000041400000000f00100000000000000000400100000041"}
 
 wiring:
   # `SensorSample` is a framed record envelope, so this edge runs in mailbox

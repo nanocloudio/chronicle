@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pipeline E2E via the IR-at-load path: the `ir_stages` param ships checked IR
+# Pipeline E2E via the IR-at-load path: the `ir` param ships checked IR
 # and the .fmod lowers it on device (lower_stages, cost re-derived). Two stages:
 # normalize {id,amount} then enrich {id,amount,doubled}.
 # Input {1:"o-1", 2:"cust-9", 3:250} -> output {1:"o-1", 2:250, 3:500}.

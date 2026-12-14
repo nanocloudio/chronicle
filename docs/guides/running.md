@@ -1,6 +1,6 @@
 # Running Chronicle
 
-This guide takes a plan from source to a running graph on a Linux host: write a
+This guide takes a plan from source to a running graph on the `linux` target: write a
 `.plan` document, compile and seal it with the toolchain applet, lower one of
 its pipelines to a Fluxor graph, and send the graph a record.
 
@@ -87,7 +87,7 @@ platform:
 modules:
   - name: pipeline
     params:
-      ir_stages: {hex: "01ff27000500010100000012010000000500020300000001000000010a000000000000000f120200000013"}
+      ir: {hex: "01ff27000500010100000012010000000500020300000001000000010a000000000000000f120200000013"}
 
 wiring:
   - from: cli_in.stdin_out
@@ -96,7 +96,7 @@ wiring:
     to: cli_out.bytes_in
 ```
 
-The `ir_stages` param is the compiled pipeline. The `pipeline` module is the
+The `ir` param is the compiled pipeline. The `pipeline` module is the
 same binary for every pipeline; only this param changes. Without a profile,
 `graph` writes an embedded graph for `bcm2712`, with the chain's ends left open
 for a larger graph to wire.
@@ -124,13 +124,13 @@ printf '\x03\x01\x00\x05\x00ord-1\x02\x00\x06\x00cust-9\x03\x02\x0d\x00\x01\x01\
 00000010: 0000 0000 0000                           ......
 ```
 
-The answer is a `commerce.Charged` frame with two fields: field 1, the string
+The response is a `commerce.Charged` frame with two fields: field 1, the string
 `ord-1`, and field 2, the integer `0x104` (260). The graph keeps running after
 its input ends; `timeout` stops it, as Ctrl-C does when you run it by hand.
 
 ## Check a record without a graph
 
-`eval` runs a record through an `ir_stages` container inside the applet, with
+`eval` runs a record through an `ir` container inside the applet, with
 no graph. It takes the container and the record as hex, and prints the result
 frame as hex:
 
@@ -157,8 +157,7 @@ fluxor install chronicle
 fluxor exec chronicle -- author "$PLAN"
 ```
 
-`fluxor exec chronicle --` with no command prints every command the applet
-takes. [Writing a plan](authoring.md#authoring-on-device) describes the
+`fluxor exec chronicle -- help` prints every command the applet takes. [Writing a plan](authoring.md#authoring-on-device) describes the
 authoring commands.
 
 ## Next

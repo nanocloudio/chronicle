@@ -1,7 +1,7 @@
 // Artefact 5: AGGREGATION — deterministic stateful temporal computation.
-// A pane-ring + watermark + checkpoint model. CEL is used
-// ONLY for keys, selectors, predicates, parameters, and final typed construction
-// (spec). Stateful operators are standardized aggregation operators (monoids).
+// A pane-ring, watermark and checkpoint model. CEL is used only for keys,
+// selectors, predicates, parameters and the final typed construction; the
+// stateful operators are fixed aggregation operators (monoids).
 syntax = "proto3";
 
 package chronicle.v1;
@@ -15,7 +15,8 @@ message Aggregation {
   TypeRef state = 3;   // state message type
   TypeRef output = 4;  // emitted message type
 
-  // Partition key: checked CEL over the input (spec example: @commerce.customer_key).
+  // Key: checked CEL over the input, e.g. @commerce.customer_key. Each key
+  // holds one lane.
   CompiledExpression key = 5;
   // Event-time selector: checked CEL over the input yielding a timestamp.
   CompiledExpression event_time = 6;
@@ -23,16 +24,16 @@ message Aggregation {
   Window window = 7;
   Watermark watermark = 8;
 
-  // Standardized operators composing the state (spec: initialise/add/merge/
-  // optional remove/finish; associativity/commutativity/idempotence/
-  // retractability/merge-safety are per-operator properties).
+  // The operators composing the state. Each has initialise, add, merge, an
+  // optional remove and finish; associativity, commutativity, idempotence,
+  // retractability and merge-safety are properties of the operator kind.
   repeated Operator operators = 9;
 
   // Final typed construction of the output from key + finished state + window.
   CompiledExpression emit = 10;
 
-  // Bounded cardinality guard (keyed "lanes"): the maximum distinct
-  // label-combinations per partition, rejected before overflow.
+  // Bounded cardinality guard: the most distinct keys ("lanes") held at once.
+  // An event with a new key past the cap is dropped and counted.
   BoundedCardinality cardinality = 11;
 }
 
@@ -42,9 +43,9 @@ message Window {
     TumblingWindow tumbling = 2;
     SessionWindow session = 3;
   }
-  // Explicit trigger model (not a hardcoded continuous-fire policy).
+  // When panes fire.
   Trigger trigger = 10;
-  // Allowed lateness / correction horizon before a pane is finalized.
+  // Allowed lateness before a pane is finalised.
   uint64 allowed_lateness_ms = 11;
 }
 
@@ -52,7 +53,7 @@ message SlidingWindow { uint64 size_ms = 1; uint64 step_ms = 2; }
 message TumblingWindow { uint64 size_ms = 1; }
 message SessionWindow  { uint64 gap_ms = 1; }
 
-// When does a pane emit? (spec: windows, panes and triggers).
+// When a pane emits.
 message Trigger {
   oneof kind {
     bool on_watermark = 1;        // fire when watermark passes window end
@@ -64,14 +65,14 @@ message Trigger {
 }
 
 message Watermark {
-  uint64 lateness_allowance_ms = 1; // default 2000
-  uint64 guard_ms = 2;              // default 200; monotone guard floor
+  uint64 lateness_allowance_ms = 1; // the plan's `lateness`; 0 when omitted
+  uint64 guard_ms = 2;              // the plan's `guard`, a monotone floor; 0 when omitted
   // Per-metric override of lateness allowance, keyed by operator name.
   map<string, uint64> overrides = 3;
 }
 
-// Standardized aggregation operator over a keyed lane. Each is a
-// monoid with declared algebraic properties.
+// An aggregation operator over a keyed lane. Each is a monoid with declared
+// algebraic properties.
 message Operator {
   string name = 1;             // e.g. "gross_total"
   OperatorKind kind = 2;
@@ -96,13 +97,13 @@ enum OperatorKind {
   OPERATOR_KIND_AVG = 3;
   OPERATOR_KIND_MIN = 4;
   OPERATOR_KIND_MAX = 5;
-  // Non-retractable (drop-and-audit past finalization):
-  OPERATOR_KIND_QUANTILE = 6;  // params carry quantile
-  OPERATOR_KIND_TOPK = 7;      // params carry k
+  // Non-retractable (dropped and counted past finalisation):
+  OPERATOR_KIND_QUANTILE = 6;  // `parameter` carries the permille
+  OPERATOR_KIND_TOPK = 7;      // `parameter` carries k
   OPERATOR_KIND_DISTINCT = 8;
 }
 
 message BoundedCardinality {
-  uint32 max_lanes_per_partition = 1;  // hard cap 64
-  uint32 warn_lanes_per_partition = 2; // warn 48
+  uint32 max_lanes = 1;   // the plan's `lanes`
+  uint32 warn_lanes = 2;  // three quarters of max_lanes
 }

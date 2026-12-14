@@ -36,7 +36,7 @@ pub enum RegError {
     Lower(LowerError),
     /// Packing the result into its container failed.
     Pack(PackError),
-    /// A stage or outcome (this item) did not construct a message.
+    /// A stage or result (this item) did not construct a message.
     NotAMessage(u8),
     /// A decision predicate (this item) did not type-check to Bool.
     NotBool(u8),
@@ -54,7 +54,7 @@ impl RegError {
     /// Which source of the call a source-level refusal names. The item is the
     /// source's position in the call: `0` for [`compile_ir`]; the stage index
     /// for [`compile_pipeline_ir`]; for [`compile_decision`], rule `k`'s `when`
-    /// is `2k`, its outcome `2k + 1`, and the default `2 * rules`.
+    /// is `2k`, its result `2k + 1`, and the default `2 * rules`.
     pub fn item(&self) -> Option<u8> {
         match *self {
             RegError::Compile { item, .. }
@@ -85,11 +85,11 @@ pub struct StageSource<'a> {
     pub input_type: &'a [u8],
 }
 
-/// One decision rule: a `when` predicate and the outcome it selects.
+/// One decision rule: a `when` predicate and the result it selects.
 #[derive(Clone, Copy)]
 pub struct RuleSource<'a> {
     pub when: &'a [u8],
-    pub outcome: &'a [u8],
+    pub result: &'a [u8],
 }
 
 /// Build the `name:Type` parameter binding the compiler wants.
@@ -160,7 +160,7 @@ pub fn compile_ir_param(
 /// a one-byte count, and the per-item spans are held on the stack.
 pub const MAX_ITEMS: usize = 32;
 
-/// Compile a sequence of stage sources into the `ir_stages` container the
+/// Compile a sequence of stage sources into the `ir` container the
 /// pipeline module lowers at load.
 ///
 /// Each stage MUST construct a message: the pipeline executor hands one stage's
@@ -202,7 +202,7 @@ pub fn compile_pipeline_ir(
     pack_ir_stages(out, &refs[..stages.len()], &[]).map_err(RegError::Pack)
 }
 
-/// [`compile_pipeline_ir`], hex-encoded for the module's `ir_stages` param.
+/// [`compile_pipeline_ir`], hex-encoded for the module's `ir` param.
 pub fn compile_pipeline_ir_param(
     schema: &[u8],
     stages: &[StageSource],
@@ -258,12 +258,12 @@ fn compile_bytecode(
     Ok((off, bn, cost, is_msg))
 }
 
-/// Compile a Decision — ordered `(when, outcome)` sources plus a default — into
+/// Compile a Decision — ordered `(when, result)` sources plus a default — into
 /// the container the decision module runs.
 ///
-/// Each `when` must type-check to Bool and each outcome must construct a
+/// Each `when` must type-check to Bool and each result must construct a
 /// message. A non-Bool predicate would be truthy-tested by the VM against a
-/// value that has no truth, and a scalar outcome would emit no frame at all.
+/// value that has no truth, and a scalar result would emit no frame at all.
 pub fn compile_decision(
     schema: &[u8],
     param_name: &[u8],
@@ -289,10 +289,9 @@ pub fn compile_decision(
         }
         wspans[i] = (woff, wlen, wcost);
 
-        let (ooff, olen, ocost, o_is_msg) = compile_bytecode(
-            schema, r.outcome, param_name, input_type, scratch, &mut used,
-        )
-        .map_err(|e| e.at_item(2 * i + 1))?;
+        let (ooff, olen, ocost, o_is_msg) =
+            compile_bytecode(schema, r.result, param_name, input_type, scratch, &mut used)
+                .map_err(|e| e.at_item(2 * i + 1))?;
         if !o_is_msg {
             return Err(RegError::NotAMessage((2 * i + 1) as u8));
         }
@@ -328,7 +327,7 @@ pub fn compile_decision(
     pack_decision(out, &packed[..rules.len()], &def).map_err(RegError::Pack)
 }
 
-/// [`compile_decision`], hex-encoded for a module's `decision` param.
+/// [`compile_decision`], hex-encoded for a decision module's `program` param.
 #[allow(
     clippy::too_many_arguments,
     reason = "no allocator: every intermediate buffer is the caller's, so the schema/binding/rules and the three staging buffers are all explicit"

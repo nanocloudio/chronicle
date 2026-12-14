@@ -17,7 +17,7 @@
 // stack, no allocation; every read and write is bounds-checked, so a malformed
 // stream returns `LowerError`, never panics.
 
-/// Flat checked-IR node tags (the post-order stream alphabet). Disjoint numbering
+/// Flat checked-IR tags (the post-order stream alphabet). Disjoint numbering
 /// from `op::*` — these are *source* tokens, not VM opcodes.
 pub mod ir {
     pub const INT: u8 = 0x01; // i64 LE
@@ -55,7 +55,7 @@ pub mod ir {
 pub enum LowerError {
     /// The stream ended mid-token.
     Truncated,
-    /// An unknown node tag — the target does not recognise this IR (the load-time
+    /// An unknown IR tag — the target does not recognise this IR (the load-time
     /// analogue of a runtime `BadOpcode`: rejected here, before it can run).
     BadTag(u8),
     /// The output buffer was too small for the lowered bytecode.
@@ -242,7 +242,7 @@ pub fn lower_flat(flat: &[u8], out: &mut [u8]) -> Result<(usize, u64), LowerErro
 /// The stage format carries a per-stage instruction budget and a decision
 /// needs a value in that field, but it is not the bound that governs the
 /// stage: a decision container declares a cost for every `when` and every
-/// outcome program, and `run_decision` enforces each of those as it walks the
+/// result program, and `run_decision` enforces each of those as it walks the
 /// arms. A decision stage's work is therefore bounded by its own container,
 /// and this value is recorded rather than consulted.
 pub const DECISION_STAGE_COST: u64 = 100_000;
@@ -386,7 +386,7 @@ fn lower_one_prog(
 }
 
 /// Bytes of parameter that follow an operator's kind byte in an aggregation
-/// `def` container: a `u16` LE for the two parameterised kinds, 6 (TopK, its
+/// definition container: a `u16` LE for the two parameterised kinds, 6 (TopK, its
 /// `k`) and 7 (Quantile, its permille), and none for the rest. Both container
 /// forms share this layout.
 pub const fn def_op_param_len(kind: u8) -> usize {
@@ -396,7 +396,7 @@ pub const fn def_op_param_len(kind: u8) -> usize {
     }
 }
 
-/// Transcode an aggregation IR-`def` container into the bytecode `def` container
+/// Transcode an aggregation IR container into the bytecode definition container
 /// `build_spec` consumes. The 36-byte header (window_size, lateness, max_lanes,
 /// window_step, correction_horizon) is copied verbatim; each embedded program —
 /// key, time, emit, and every op selector — is `[ir_len:u16][flat_ir]` in the IR
@@ -404,9 +404,9 @@ pub const fn def_op_param_len(kind: u8) -> usize {
 /// op's kind byte and parameter ([`def_op_param_len`]) pass through. Fail-closed:
 /// any program that won't lower fails the whole transcode (a load-time analogue
 /// of a runtime BadOpcode).
-pub fn lower_def(ir_def: &[u8], out: &mut [u8]) -> Result<usize, LowerError> {
+pub fn lower_def(agg_ir: &[u8], out: &mut [u8]) -> Result<usize, LowerError> {
     const HDR: usize = 36;
-    let hdr = ir_def.get(..HDR).ok_or(LowerError::Truncated)?;
+    let hdr = agg_ir.get(..HDR).ok_or(LowerError::Truncated)?;
     if out.len() < HDR {
         return Err(LowerError::Overflow);
     }
@@ -415,12 +415,12 @@ pub fn lower_def(ir_def: &[u8], out: &mut [u8]) -> Result<usize, LowerError> {
     let mut wp = HDR;
     // key, time, emit programs.
     for _ in 0..3 {
-        let (nip, nwp) = lower_one_prog(ir_def, ip, out, wp)?;
+        let (nip, nwp) = lower_one_prog(agg_ir, ip, out, wp)?;
         ip = nip;
         wp = nwp;
     }
     // Operator count, then per op: kind byte, its parameter, selector program.
-    let nops = *ir_def.get(ip).ok_or(LowerError::Truncated)? as usize;
+    let nops = *agg_ir.get(ip).ok_or(LowerError::Truncated)? as usize;
     ip += 1;
     if wp >= out.len() {
         return Err(LowerError::Overflow);
@@ -428,22 +428,22 @@ pub fn lower_def(ir_def: &[u8], out: &mut [u8]) -> Result<usize, LowerError> {
     out[wp] = nops as u8;
     wp += 1;
     for _ in 0..nops {
-        let kind = *ir_def.get(ip).ok_or(LowerError::Truncated)?;
+        let kind = *agg_ir.get(ip).ok_or(LowerError::Truncated)?;
         let n = 1 + def_op_param_len(kind);
-        let head = ir_def.get(ip..ip + n).ok_or(LowerError::Truncated)?;
+        let head = agg_ir.get(ip..ip + n).ok_or(LowerError::Truncated)?;
         ip += n;
         out.get_mut(wp..wp + n)
             .ok_or(LowerError::Overflow)?
             .copy_from_slice(head);
         wp += n;
-        let (nip, nwp) = lower_one_prog(ir_def, ip, out, wp)?;
+        let (nip, nwp) = lower_one_prog(agg_ir, ip, out, wp)?;
         ip = nip;
         wp = nwp;
     }
     // Optional trailing emit-trigger bytes pass through verbatim: a kind byte and
     // (for OnCount) its u32 count. `build_spec` decodes them the same way from the
     // lowered def. Absent = OnClose.
-    let tail = ir_def.get(ip..).unwrap_or(&[]);
+    let tail = agg_ir.get(ip..).unwrap_or(&[]);
     let wend = wp.checked_add(tail.len()).ok_or(LowerError::Overflow)?;
     if wend > out.len() {
         return Err(LowerError::Overflow);

@@ -1,21 +1,21 @@
-// Bounded, no_std, no-alloc DECISION driver — a first-hit policy over compiled
-// predicate + outcome bytecode. `include!`d by the `decision` and `pipeline`
+// Bounded, no_std, no-alloc DECISION driver — first-hit rules over compiled
+// predicate + result bytecode. `include!`d by the `decision` and `pipeline`
 // modules, the `chronicle` CLI and the test harness, so all of them run the same
 // walk.
 //
 // The VM has no branching opcode: a single bytecode program constructs exactly
 // one message and cannot SELECT among several. A decision — "first rule whose
-// predicate holds constructs its outcome, else the default" — is therefore not
+// predicate holds constructs its result, else the default" — is therefore not
 // one VM program; it is a driver that orchestrates the existing evaluator over
-// several sub-programs. The driver runs either in the `decision` node or inline
+// several sub-programs. The driver runs either in the `decision` instance or inline
 // as a `STAGE_KIND_DECISION` pipeline stage.
 //
 // Serialized container (what a config ships, hex-encoded):
 //   [nrules:u8]
-//   per rule: <when prog> <outcome prog>
+//   per rule: <when prog> <result prog>
 //   <default prog>
 // where each prog is `[cost:u32 LE][len:u16 LE][code bytes]` — the same encoding
-// pipeline stages use. `when` must evaluate to Bool; each outcome (and the
+// pipeline stages use. `when` must evaluate to Bool; each result (and the
 // default) must construct a message.
 
 /// A branch of a decision: one of its rules, or the default. A run that
@@ -25,7 +25,7 @@
 pub enum Branch {
     /// Rule `index` (0-based, in declared order).
     Rule(u8),
-    /// The default outcome, reached because no rule matched.
+    /// The default result, reached because no rule matched.
     Default,
 }
 
@@ -36,12 +36,12 @@ pub enum DecisionError {
     Truncated,
     /// A `when` predicate produced a non-boolean value.
     NotBool,
-    /// An outcome program returned a scalar instead of constructing a message.
+    /// A result program returned a scalar instead of constructing a message.
     BadArity,
     /// The evaluator faulted (bad opcode, cost ceiling, type error, …).
     Eval(EvalError),
     /// A `when` predicate read an absent field and nothing absorbed it
-    /// (`false && …`, `true || …`, or `has()`): its outcome is UNKNOWN. The
+    /// (`false && …`, `true || …`, or `has()`): its result is UNKNOWN. The
     /// decision fails closed — no rule and no default fires, because the rule
     /// that could not be evaluated may have been a refusal.
     Absent,
@@ -61,7 +61,7 @@ pub fn describe_decision_error(e: DecisionError, put: &mut impl FnMut(&[u8])) {
     match e {
         DecisionError::Truncated => put(b"truncated container"),
         DecisionError::NotBool => put(b"a when predicate was not boolean"),
-        DecisionError::BadArity => put(b"an outcome did not construct a message"),
+        DecisionError::BadArity => put(b"a result did not construct a message"),
         DecisionError::Absent => put(b"a predicate read an absent field (unknown)"),
         DecisionError::Eval(ev) => match ev {
             EvalError::Truncated => put(b"truncated program"),
@@ -105,7 +105,7 @@ fn dec_read_prog<'a>(
 }
 
 /// Load-time validation of a decision container: every rule's `when` and
-/// `outcome`, plus the default, must parse and pass [`scan_stage_code`] — the
+/// `result`, plus the default, must parse and pass [`scan_stage_code`] — the
 /// opcode scan, and the scratch floor: a branch that builds more strings than
 /// this target's `STAGE_SCRATCH_CAP` whatever the record says is refused here
 /// (`Eval(ScratchOverflow)`), not on every record it would have failed. Same
@@ -127,7 +127,7 @@ pub fn scan_decision_container(container: &[u8]) -> Result<(), DecisionError> {
 }
 
 /// Run a serialized first-hit decision against `params`, constructing the selected
-/// outcome into `builder`. Returns which branch fired. Deterministic: the first
+/// result into `builder`. Returns which branch fired. Deterministic: the first
 /// rule (in order) whose `when` is `true` wins; otherwise the default. Pure,
 /// allocation-free, and panic-free — a malformed container or a bad program is a
 /// structured error, never a panic.
@@ -140,8 +140,8 @@ pub fn run_decision<'a>(
     run_decision_scratch(container, params, builder, &mut scratch)
 }
 
-/// [`run_decision`] with a scratch arena so predicates and outcomes may use
-/// the writing builtins. Outcome fields may be `Value::Scratch` — serialize
+/// [`run_decision`] with a scratch arena so predicates and results may use
+/// the writing builtins. Result fields may be `Value::Scratch` — serialize
 /// them against the SAME arena (`encode_frame_scratch`).
 pub fn run_decision_scratch<'a>(
     container: &'a [u8],
@@ -155,7 +155,7 @@ pub fn run_decision_scratch<'a>(
 
 /// [`run_decision_scratch`] that also reports the work it did, and on failure
 /// the branch it stopped at. `spent` is the VM instructions across every
-/// predicate evaluated and the constructed outcome, charged whether the run
+/// predicate evaluated and the constructed result, charged whether the run
 /// matches, falls to the default, or fails.
 pub fn run_decision_metered<'a>(
     container: &'a [u8],
@@ -191,11 +191,11 @@ fn walk<'a>(
         // A predicate's answer is a Bool: nothing it built in the scratch arena
         // outlives it, so the arena is handed back once it has answered. Every
         // arm's `when` is evaluated up to the one that matches, and without the
-        // rewind each one's strings would stack up under the outcome's.
+        // rewind each one's strings would stack up under the result's.
         let mark = scratch.used;
         let r = eval_scratch_metered(when_code, params, scratch, when_cost, &mut w);
         scratch.used = mark;
-        // Charged before any outcome is inspected: a predicate that faults
+        // Charged before any result is inspected: a predicate that faults
         // (cost ceiling, type error) spent its instructions all the same.
         *spent += w;
         let matched = match r.map_err(DecisionError::Eval)? {

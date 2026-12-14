@@ -1,17 +1,20 @@
 // Common model shared by every artefact in the Deterministic Processing
-// Specification. Protobuf is the canonical type system; these messages ARE the
+// Model. Protobuf is the canonical type system; these messages ARE the
 // canonical representation of the common model. Authoring syntax (the DSL) is
 // non-normative and compiles to these messages.
 //
 // Identity rule: an artefact's `content_digest` is computed over the canonical
-// serialization of the artefact message with the `content_digest` field itself
-// cleared. Canonical serialization uses deterministic protobuf encoding (fields
+// serialisation of the artefact message with the `content_digest` field itself
+// cleared. A Plan's digest also omits its detached `signatures` (plan.proto
+// field 14), since they are made over that digest. Canonical serialisation
+// uses deterministic protobuf encoding (fields
 // in tag order, no unknown fields, packed repeated scalars).
 syntax = "proto3";
 
 package chronicle.v1;
 
-// Content-addressed identity. Format mirrors OCI: `<algorithm>:<hex>`.
+// Content-addressed identity: the algorithm and the raw digest bytes, which OCI
+// writes together as `<algorithm>:<hex>`. Activation requires a 32-byte sha256.
 message Digest {
   string algorithm = 1;  // e.g. "sha256"
   bytes value = 2;       // raw digest bytes
@@ -26,9 +29,9 @@ message QualifiedName {
   string symbol = 2;
 }
 
-// The seven semantic artefacts plus the Resource contract. Resource is content-
-// addressed like an artefact but is explicitly NOT an eighth semantic artefact
-// (spec: RESOURCE MODEL) — it describes runtime realization.
+// What an ArtefactRef can name: the seven artefacts, and a Resource, which a
+// Pipeline effect names. A Resource is content-addressed and referenced like an
+// artefact, but it holds no logic and is not sealed as one of the seven.
 enum ArtefactKind {
   ARTEFACT_KIND_UNSPECIFIED = 0;
   ARTEFACT_KIND_SCHEMA = 1;
@@ -58,14 +61,14 @@ message Annotation {
 // A capability the artefact requires of the runtime, e.g.
 // "expression.cel.strict.v1", "aggregation.event-time.sliding.v1".
 // Optional capabilities degrade gracefully; required ones are rejected at
-// activation if unsupported (spec: CAPABILITY MODEL).
+// activation if unsupported.
 message CapabilityRequirement {
   string capability = 1;
   bool optional = 2;
 }
 
-// Compatibility metadata for semantic + structural diffing (spec: COMMON MODEL,
-// PLAN). Semver plus an optional predecessor digest establishing a lineage.
+// Compatibility metadata for semantic and structural diffing: semver plus an
+// optional predecessor digest establishing a lineage.
 message CompatibilityMetadata {
   string semantic_version = 1;         // e.g. "1.4.0"
   Digest predecessor = 2;              // prior version's content digest, if any
@@ -83,7 +86,7 @@ enum CompatibilityLevel {
 // within a Schema's descriptor closure (e.g. "commerce.Order").
 message TypeRef {
   string message_name = 1;  // fully-qualified protobuf message or enum name
-  Digest schema = 2;        // digest of the Schema artefact providing the closure
+  Digest schema = 2;        // the providing Schema's `descriptor_digest`
 }
 
 // A `@qualified.name` reference to another artefact, optionally digest-pinned
@@ -94,7 +97,7 @@ message ArtefactRef {
   Digest pinned = 3;       // optional: exact content digest to resolve
 }
 
-// Header carried by every artefact (spec: COMMON MODEL). Embedded as field 1 of
+// Header carried by every artefact. Embedded as field 1 of
 // each artefact message so the shared identity/metadata surface is uniform.
 message ArtefactHeader {
   QualifiedName name = 1;
@@ -109,8 +112,8 @@ message ArtefactHeader {
 }
 
 // A structured, deterministic error surface reused across artefacts. Errors are
-// values, never panics; the spec requires "structured errors" for
-// Transformation, Decision, Aggregation, and Pipeline.
+// values, never panics: Transformation, Decision, Aggregation and Pipeline
+// report failure through this shape.
 message StructuredError {
   string code = 1;                 // stable machine code, e.g. "TYPE_MISMATCH"
   string message = 2;              // human-readable, deterministic
@@ -121,13 +124,13 @@ message StructuredError {
 // Normative basis is Checked CEL; this message is what the runtime actually
 // consumes. `bytecode` is the bounded, no-alloc form the evaluator executes;
 // `source` is the non-normative authoring text kept for diagnostics/round-trip.
-// `checked_cel_ast` is reserved for the normative cel.expr.CheckedExpr, populated
-// once the real Checked-CEL front end lands (until then the compiler lowers
-// directly to bytecode). Reused by Expression, Transformation, Decision, and the
-// CEL slots of Aggregation.
+// `checked_cel_ast` would carry a cel.expr.CheckedExpr; the compiler lowers CEL
+// straight to bytecode and never writes it, and the runtime never reads it.
+// Reused by Expression, Transformation, Decision and the CEL slots of
+// Aggregation.
 message CompiledExpression {
   string source = 1;           // non-normative CEL authoring text
   bytes bytecode = 2;          // bounded bytecode executed by the runtime
   uint64 max_cost = 3;         // static execution-cost ceiling
-  bytes checked_cel_ast = 4;   // reserved: serialized cel.expr.CheckedExpr
+  bytes checked_cel_ast = 4;   // unused: a serialised cel.expr.CheckedExpr
 }

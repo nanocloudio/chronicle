@@ -50,9 +50,9 @@ plan commerce.process_order {
 A pipeline names no retry, timeout, compensation or commit point. Those belong
 to the provider that owns each effect (see
 [where retries belong](../architecture/model.md#where-retries-belong)): an effect is done when its
-provider answers it, and a provider that accepts records declares it as
-`stream.ordered_ack.sink`, so its acknowledgement is what makes a record
-durable. Delivery to an effect is at least once (a requester re-sends what was
+provider answers it. A provider that accepts records declares
+`stream.ordered_ack.sink`, and its `ack` fact says whether its acknowledgement
+means the record is durable or only handed on. Delivery to an effect is at least once (a requester re-sends what was
 open when its provider's link drops), so make effects idempotent or keyed.
 
 ## Grammar
@@ -103,6 +103,10 @@ The grammar does not show how often a clause may appear. The parser requires:
 - exactly one each of `over`, `count` and `when` in a map;
 - at most one `provenance`.
 
+`author` and `graph` then refuse two shapes the grammar admits: a `call` with
+more than one argument (`a call takes exactly one argument`), and a `call` to an
+`expression`, since a stage calls a transformation, map or decision.
+
 A missing clause is `MissingClause`. The types `double` and `float` are refused
 (`UnsupportedType`), and a declaration the grammar does not name is
 `unknown declaration` at its line and column.
@@ -152,10 +156,10 @@ borrowed where it lies. A string it *builds* is written into the stage's
 scratch arena: `+`, `lowerAscii` / `upperAscii`, `replace`, `reverse`,
 `base64`, and every nested message a construction packs (`ctx: Ctx{ … }`
 becomes one frame field, so it copies what it packs). The arena is
-`STAGE_SCRATCH_CAP`: 12288 B on a 64-bit core (three full-tier records), and
+`STAGE_SCRATCH_CAP`: 12288 B on a 64-bit core (three 4096-byte records), and
 512 B on a 32-bit one, where it shares a 2 KiB stack. It is the same arena in
-the `decision` node, in a pipeline's decision stage, and in `chronicle decide`,
-so a dry run and the node agree on what fits.
+the `decision` module, in a pipeline's decision stage, and in `chronicle decide`,
+so a dry run and the module agree on what fits.
 
 What a run spends:
 
@@ -166,30 +170,30 @@ What a run spends:
   string) copies that side.
 - A predicate's strings are handed back once it has answered. Every arm's
   `when` up to the one that matches is evaluated, and none of what they built
-  stays under the outcome, so concatenating in many conditions costs only the
+  stays under the result, so concatenating in many conditions costs only the
   largest of them.
 - A nested message copies its fields once more. A kilobyte document inside
   a context message costs about two kilobytes; inside a context inside a
   context, three.
 
-So an outcome the size of a record (4096 B at the full tier, the most a
-`decision` node emits) fits with two levels of nesting around its strings.
+So a result the size of a record (4096 B above `TINY`, the most a
+`decision` module emits) fits with two levels of nesting around its strings.
 
 Running out is a named fault, never a clipped string:
 
 - On a record, building past the arena fails the run closed. The `decision`
-  node counts it in `inputs_failed` and logs `[decision] failed closed at rule
+  module counts it in `inputs_failed` and logs `[decision] failed closed at rule
   <i>: scratch arena overflow: the strings this branch builds pass
   STAGE_SCRATCH_CAP`; `chronicle decide <decision_hex> <record_hex>` prints
   `error: decision failed at rule <i>: scratch arena overflow: …` for the same
   record, and `chronicle eval` names a compute stage's overflow the same way.
-  An outcome that builds within the arena but encodes past one record is a
-  different bound, named as such: `error: outcome frame larger than a decision
-  node's record (REC_BUF 4096 B)` (the node counts it in `errors_encode`).
+  A result that builds within the arena but encodes past one record is a
+  different bound, named as such: `error: result frame larger than a decision
+  instance's record (REC_BUF 4096 B)` (the module counts it in `errors_encode`).
 - Before any record, a branch whose literals alone pass the arena,
   whatever the record holds and with every field taken as empty, can never
   complete, so it is refused where it is written. `chronicle author` and
-  `chronicle graph` print `error: <decision>: rule <i> outcome builds at least
+  `chronicle graph` print `error: <decision>: rule <i> result builds at least
   <N> B of strings on any record; a stage's scratch arena (STAGE_SCRATCH_CAP)
   holds 12288 B` (`a branch` from `graph`, `program <k>` from `decision`), and
   an engine handed such a container refuses it at load: `[decision] FAULT: a
@@ -250,9 +254,9 @@ a single collection cell.
 ## Connector wire edges
 
 A dataplane's wire edges (the body of a request built from a record, the
-body of an answer parsed back into one) are [`ser` / `rd` byte
+body of a response parsed back into one) are [encode and decode
 programs](wire-codec.md) supplied as a generic `pipeline` module's `encode` /
-`decode` / `reply_decode` params. The rest of an exchange (its id, method,
+`decode` / `response_decode` params. The rest of an exchange (its id, method,
 target, status and content type) maps to record fields by the pipeline's field
 map, so no program frames an exchange record.
 
@@ -262,7 +266,7 @@ Wire edges are pipeline params rather than sealed canonical artefacts, which is
 also why they never appear in a Plan's artefact refs.
 
 Protocol I/O itself is not a Chronicle concern at all: a connector is a
-provider module that another project owns, composed as a graph node and
+provider module that another project owns, composed as a module instance and
 resolved from the Fluxor OCI store by pin; see
 [connectors.md](../architecture/connectors.md) and `graph_lower_core`'s
 `Connector`, which maps an effect to the provider that realises it.
@@ -281,7 +285,7 @@ installed, `fluxor exec chronicle -- <command>` does
 | `chronicle author <plan_hex>` | compile and seal every artefact, printing `<name> <digest>` for each and `PLAN <digest>` last |
 | `chronicle graph <plan_hex> <pipeline> [target] [bindings]` | lower a pipeline to bootable graph YAML, binding each effect's resource from `[bindings]` (see [connectors.md](../architecture/connectors.md)) |
 | `chronicle compile-source <schema> <param> <type> <source>` | type-check source handed over at runtime → `ir` hex |
-| `chronicle compile-stages <schema> <param> <type> <src>…` | the same, as a chain → `ir_stages` hex |
+| `chronicle compile-stages <schema> <param> <type> <src>…` | the same, as a chain → `ir` hex |
 | `chronicle release <default_tag> <tag>:<prog_hex>…` | build the multi-version `versions` param |
 | `chronicle release-ctl add\|default\|remove <tag> [hex]` | hot-reload control message for a live instance |
 | `chronicle slot-verify <image_digest_hex> [abi_hex]` | stream-check a stored OTA slot image |
@@ -317,4 +321,4 @@ Schema artefact. Connector wire edges are pipeline params, not declarations
 - [running.md](running.md): from a plan to a running graph
 - [../architecture/model.md](../architecture/model.md): the artefact model and identity
 - [../architecture/dataplane.md](../architecture/dataplane.md): how authored artefacts run on a device
-- [wire-codec.md](wire-codec.md): the `ser` and `rd` byte-codec programs
+- [wire-codec.md](wire-codec.md): encode and decode programs

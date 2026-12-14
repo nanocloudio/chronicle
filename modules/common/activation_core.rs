@@ -7,8 +7,8 @@
 // runtime lacks, or require a resource binding nobody supplied. Activating it
 // anyway would fail later, in the middle of serving traffic, instead of here.
 //
-// So this runs the spec's ordered sequence and refuses at the first failing
-// step, mirroring the host's `resolve_activation`:
+// So this runs the ordered activation sequence and refuses at the first
+// failing step (`resolve_activation`):
 //
 //   1. digest recomputed and checked      (plansig_core)
 //   2. signature by a trusted signer      (plansig_core)

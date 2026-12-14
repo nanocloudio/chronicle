@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SMTP submission E2E, self-contained (no container runtime). The smtp .fmod is
 # WAVE's — Wave owns protocol mechanics, Conclave owns message meaning — and
-# chronicle composes it as a graph node. `support/smtp_sink.py` is the
+# chronicle composes it as a module instance. `support/smtp_sink.py` is the
 # counterparty: it speaks the lockstep ESMTP the module drives and captures the
 # delivered message, so the assertion is both the module's status line AND the
 # message arriving intact.

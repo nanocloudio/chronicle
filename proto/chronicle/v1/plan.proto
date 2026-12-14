@@ -14,7 +14,7 @@ message Plan {
 
   // Content of the plan, referenced by digest (content-addressed).
   repeated ArtefactRef schemas = 2;         // descriptor bundles
-  repeated ArtefactRef expressions = 3;     // checked CEL ASTs / bytecode
+  repeated ArtefactRef expressions = 3;
   repeated ArtefactRef transformations = 4;
   repeated ArtefactRef decisions = 5;
   repeated ArtefactRef aggregations = 6;
@@ -27,7 +27,7 @@ message Plan {
   // Dependencies on other Plans by digest.
   repeated ArtefactRef dependencies = 10;
 
-  // Capabilities required/optional of the runtime (spec: CAPABILITY MODEL).
+  // Capabilities the plan requires of the runtime, or uses when present.
   repeated CapabilityRequirement capabilities = 11;
 
   // Entry points: pipelines exposed as the plan's activatable surfaces.
@@ -63,15 +63,15 @@ enum ProvenanceClass {
 message Signature {
   string algorithm = 1;   // e.g. "ed25519"
   bytes signature = 2;    // over the plan's content_digest
-  bytes signer = 3;       // signer fingerprint / public key id
+  bytes signer = 3;       // the signer's 32-byte Ed25519 public key
 }
 
-// Activation is a sequence, not a message, but the resolution is recorded for
-// audit/rollback (spec §7 Plan activation): fetch by digest -> verify digest
-// and signatures -> resolve dependencies -> load descriptors -> validate checked
-// CEL -> validate artefact references -> resolve capabilities -> bind resources
-// -> prepare state -> cross activation barrier -> atomically activate -> drain
-// prior digest.
+// Activation is a sequence, not a message: the runtime recomputes the digest,
+// checks the signature against its trusted signers, resolves dependencies and
+// pinned artefact references, checks required capabilities and confirms the
+// required bindings, refusing at the first step that fails
+// (modules/common/activation_core.rs). This message would record the result for
+// audit and rollback; no toolchain writes it and no runtime reads it.
 message ResolvedActivation {
   Digest plan = 1;
   repeated Digest resolved_dependencies = 2;

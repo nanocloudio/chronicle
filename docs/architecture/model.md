@@ -24,7 +24,7 @@ Three standards carry the model:
 | 1 | Schema | a descriptor closure: portable types and structural compatibility | `schema.proto` |
 | 2 | Expression | a pure scalar computation in checked CEL | `expression.proto` |
 | 3 | Transformation | a typed input to a typed output message | `transformation.proto` |
-| 4 | Decision | ordered rules choosing one outcome | `decision.proto` |
+| 4 | Decision | ordered rules choosing one result | `decision.proto` |
 | 5 | Aggregation | stateful event-time computation: windows, watermarks, keyed lanes | `aggregation.proto` |
 | 6 | Pipeline | artefacts and effects composed into a typed workflow | `pipeline.proto` |
 | 7 | Plan | the immutable deployment and compatibility unit that bundles the others | `plan.proto` |
@@ -73,7 +73,8 @@ through it.
 
 Every artefact, and the Plan that bundles them, is identified by the sha256 of
 its canonical serialisation. An OCI Plan is fetched by digest and verified byte
-for byte, and a [pipeline version](versioning.md) is a tag bound to a digest, so
+for byte, and a [pipeline version](versioning.md) is a tag bound to a digest of its
+program, so
 the same tag resolves to the same bytecode on every instance of a fleet. The
 canonical encoder writes fields in field-number order and omits default values,
 so equal content always produces equal bytes.
@@ -90,7 +91,7 @@ every number is an integer, so the same input yields the same bits on every
 target.
 
 A Pipeline adds effects, and the claim widens to match. A pipeline's output is
-a function of its inputs and the answers its effects return. Chronicle does not
+a function of its inputs and the responses its effects return. Chronicle does not
 make an external system deterministic; it makes everything around one
 deterministic, and it puts every interaction with the outside world in one
 explicit place, the effect.
@@ -117,8 +118,10 @@ The canonical Pipeline proto follows the same placement: it has no retry,
 timeout, compensation or commit field. A requester holds no clock of its own;
 its wait is bounded by its provider, which answers the exchange contract's
 TIMEOUT outcome (504) for a backend that does not answer. A provider that
-accepts records declares `stream.ordered_ack.sink`, and its acknowledgement is
-what makes a record durable.
+accepts records declares `stream.ordered_ack.sink`, and its acknowledgement
+means what its `ack` fact says: Chronicle's pipeline declares `transport`
+(handed on), so only a provider whose acknowledgement is durable makes a record
+durable.
 
 ## The portable type subset
 
@@ -130,19 +133,21 @@ Protobuf is the canonical type system, and a device runs a defined subset of it:
   ([dataplane.md](dataplane.md#the-typed-record-frame)).
 - Numbers are integers. A fractional quantity is a scaled integer whose scale
   the schema fixes (cents, thousandths, milliseconds). `double` and `float` are
-  refused when a schema is compiled (`UnsupportedType`).
+  refused when the plan's message types are parsed (`UnsupportedType`).
 - Field numbers `1..=239` are data. `240..=255` belong to the engines: `255` is
   the version selector, `254` the carry and `253` the exchange status.
 - Repetition is a field that occurs more than once. A map stage quantifies over
   a repeated message field. There are no map or list values in the VM.
 
-The toolchain checks a schema against this subset when it compiles one, so a
-type the runtime cannot carry is refused when the plan is authored, not when it
+The toolchain checks a plan's message types against this subset when it parses
+them, so a type the runtime cannot carry is refused when the plan is authored, not when it
 runs.
 
 ## Resources
 
-A Resource is a dependency contract, not an artefact. A pipeline names the
+A Resource is a dependency contract. An effect references it like an artefact
+(`ARTEFACT_KIND_RESOURCE`), but it holds no logic and is not one of the seven
+artefacts. A pipeline names the
 resources it needs (`resource orders_store required;`) and acts on them through
 effects. A deployment binds each resource to a provider module and its
 parameters. The contract is part of plan identity: the Plan records each
@@ -172,13 +177,18 @@ first; the table names the members of the others.
 A field in the last class is part of the v1 type namespace, but no toolchain
 writes it and no runtime reads it, so it carries no behaviour.
 
+A Plan's capabilities (`CapabilityRequirement`, such as
+`expression.cel.strict.v1`) are what the plan needs of the runtime, checked at
+activation. They are separate from a Fluxor module's capabilities, such as
+`stream.ordered_ack.sink`, which a module declares and the build checks.
+
 ## One implementation
 
 The runtime lives in `modules/common/*_core.rs`: `no_std`, allocation-free
 sources that the `.fmod` modules `include!` verbatim. For the evaluator, the
-staged pipeline, the byte codecs, the aggregation kernel, the version table and
+staged pipeline, the wire codecs, the aggregation kernel, the version table and
 every other core there is exactly one implementation, and it is the one a device
-runs. Nothing a module includes comes from a cargo crate.
+runs. No core comes from a cargo crate; a module links only Fluxor's SDK.
 
 A program's meaning is the output its bytecode produces. A compiler or VM change
 that alters the output of an existing program changes the meaning of programs

@@ -1,15 +1,15 @@
 //! Decision executor — a Fluxor `.fmod` app module.
 //!
 //! PARAM-DRIVEN: the decision table is NOT baked — it arrives as a `decision`
-//! module param (a `blob`: the serialized container `[nrules][when,outcome]…[default]`,
+//! module param (a `blob`: the serialized container `[nrules][when,result]…[default]`,
 //! see `decision_core.rs`). So one decision binary runs ANY Decision: the compiler
-//! emits each predicate/outcome program, a config packs the container, and this
-//! module runs a first-hit policy over an input record, emitting the selected
-//! outcome as the next record frame.
+//! emits each predicate/result program, a config packs the container, and this
+//! module runs first-hit rules over an input record, emitting the selected
+//! result as the next record frame.
 //!
 //! A decision is not a single VM program, because the VM has no branching
 //! opcode — a program constructs one message and cannot select among several.
-//! It is a first-hit driver over several programs, run either as this node or
+//! It is a first-hit driver over several programs, run either as this instance or
 //! inline as a `STAGE_KIND_DECISION` pipeline stage. The driver lives in
 //! `decision_core.rs`, which this module and the test harness both `include!`,
 //! so the tests run the code that ships.
@@ -35,7 +35,7 @@ pub mod dec {
     include!("../../common/pipeline_core.rs");
     include!("../../common/decision_core.rs");
     include!("../../common/blob_core.rs");
-    include!("../../common/outcome_core.rs");
+    include!("../../common/disposition_core.rs");
     include!("../../common/io_core.rs");
     include!("../../common/accounting_core.rs");
     include!("../../common/syschan_core.rs");
@@ -54,7 +54,7 @@ include!("../../common/telemetry_core.rs");
 ///
 /// The same bound `expression` and `pipeline` carry, and it has to be: the three
 /// sit on one channel family carrying the same typed records, so a `decision`
-/// holding less than the node feeding it would drop exactly the records that node
+/// holding less than the instance feeding it would drop exactly the records that instance
 /// had gone to the trouble of carrying. That is a GRAPH-wide constraint, not a
 /// per-module choice — `limit_register.md` records it and the gate holds the three
 /// to one derivation.
@@ -75,17 +75,17 @@ include!("../../common/telemetry_core.rs");
 const TINY: bool = abi::config::TARGET_CLASS == abi::config::target_class::TINY;
 const REC_BUF: usize = if TINY { 512 } else { 4096 };
 
-/// The decision param: the container itself, a `blob` written straight into
+/// The `program` param: the decision container itself, a `blob` written straight into
 /// this buffer as it arrives (hex once doubled every program in a graph's
-/// config, and this node's state with it).
+/// config, and this instance's state with it).
 ///
 /// `CONT_BUF` carries the largest table the authoring path can produce — a
-/// full `author_core::MAX_RULE` decision — so a container this node is handed
+/// full `author_core::MAX_RULE` decision — so a container this instance is handed
 /// is refused for its arm count at authoring rather than truncated here. A
-/// param that does overrun is a FAULT: the node names it and refuses input,
+/// param that does overrun is a FAULT: the instance names it and refuses input,
 /// because a truncated container decodes to a different policy.
 ///
-/// TAKEN from `pipeline_core` rather than restated, and tiered by arena like
+/// TAKEN from `pipeline_core` rather than restated, and keyed on the target class like
 /// `REC_BUF` above. A bound chosen here independently of the authoring path
 /// drifts from it in one of two directions, and both are wrong: too large, and
 /// the buffer holds a container no author can produce; too small — the RP2040
@@ -94,8 +94,8 @@ const REC_BUF: usize = if TINY { 512 } else { 4096 };
 ///
 /// On a full-arena target the bound is `author_core::BIN_BUF`, so the engine
 /// loads anything the authoring path can assemble. The buffer lives in module
-/// STATE, so it costs state and not a PIC frame: 16 KiB an instance at the full
-/// tier — negligible against a 256 MiB (BCM2712) arena.
+/// STATE, so it costs state and not a PIC frame: 16 KiB an instance above
+/// `TINY` — negligible against a 960 MiB (bcm2712) arena.
 const CONT_BUF: usize = if TINY {
     dec::MAX_CONTAINER_BIN
 } else {
@@ -117,8 +117,8 @@ struct ModuleState {
     prog: BlobIn,
     cont: [u8; CONT_BUF],
     cont_len: u16,
-    /// The common accounting taxonomy: a delivered non-empty outcome is
-    /// `inputs_succeeded`, an empty-outcome filter `inputs_policy_dropped`, an
+    /// The common accounting taxonomy: a delivered non-empty result is
+    /// `inputs_succeeded`, an empty-result filter `inputs_policy_dropped`, an
     /// admission refusal `inputs_rejected`, and any terminal processing failure
     /// `inputs_failed`. The reason splits below (frame, encode, absent) refine
     /// `inputs_failed`.
@@ -127,7 +127,7 @@ struct ModuleState {
     /// (malformed frames) is distinguishable from a broken program. A refinement of
     /// `inputs_failed`, not an addition to it.
     errors_frame: u32,
-    /// Output-frame encode failures (oversized outcome).
+    /// Output-frame encode failures (oversized result).
     errors_encode: u32,
     /// Records whose predicate read an absent field that nothing absorbed —
     /// the decision failed closed (`DecisionError::Absent`). Named apart from
@@ -139,16 +139,16 @@ struct ModuleState {
     /// seen and a steady failure cannot flood the log.
     failed_closed: u32,
     failed_log_at: u32,
-    /// 1 = configuration fault at init: the node refuses input (declared
+    /// 1 = configuration fault at init: the instance refuses input (declared
     /// metric; the named reason was logged once at error level).
     faulted: u32,
     /// Current operating mode (`Mode` as u8), published as `module_mode`.
     mode: u8,
     /// Wall-clock ms of the last telemetry publish (throttle state).
     tlm_last_ms: u64,
-    /// Records that matched no rule and took the DEFAULT outcome.
+    /// Records that matched no rule and took the DEFAULT result.
     no_match: u32,
-    /// The rule index that produced the most recent outcome (`0xFFFF` = the default,
+    /// The rule index that produced the most recent result (`0xFFFF` = the default,
     /// or none yet) — the `Fired` audit, published as a gauge.
     last_rule: u16,
 }
@@ -158,7 +158,7 @@ fluxor_rt::define_params! {
 
     // `blob`: the container's own bytes, in chunks of at most 255, the first
     // led by its whole length (blob_core).
-    1, decision, blob, 0 => |s, d, len| {
+    1, program, blob, 0 => |s, d, len| {
         s.prog.take(&mut s.cont, core::slice::from_raw_parts(d, len));
     };
 }
@@ -214,21 +214,21 @@ pub extern "C" fn module_new(
         s.errors_absent = 0;
         s.faulted = 0;
 
-        // FAULT DISCIPLINE: a `decision` param that was PROVIDED but is
+        // FAULT DISCIPLINE: a `program` param that was PROVIDED but is
         // broken — a truncated container, a program this build
         // cannot run — is a configuration fault, named once at error level;
-        // the node then refuses input (visible backpressure) rather than
+        // the instance then refuses input (visible backpressure) rather than
         // sitting inert while records vanish. "No param" stays distinct.
         parse_tlv(s, params, params_len);
         let mut fault: &'static [u8] = b"";
         if s.prog.given() {
             match s.prog.whole() {
                 Some(n) => s.cont_len = n as u16,
-                None => fault = b"[decision] FAULT: decision param cut short or past its buffer",
+                None => fault = b"[decision] FAULT: program param cut short or past its buffer",
             }
         }
         if s.cont_len > 0 {
-            // Load-time scan of every rule's when/outcome and the default:
+            // Load-time scan of every rule's when/result and the default:
             // unknown opcodes, truncation, builtins not in this variant.
             match scan_decision_container(&s.cont[..s.cont_len as usize]) {
                 Ok(()) => {}
@@ -248,7 +248,7 @@ pub extern "C" fn module_new(
             s.faulted = 1;
             dev_log(sys, 1, fault.as_ptr(), fault.len());
         } else if s.cont_len == 0 {
-            dev_log(sys, 3, b"[decision] no decision param".as_ptr(), 28);
+            dev_log(sys, 3, b"[decision] no program param".as_ptr(), 27);
         } else {
             dev_log(sys, 3, b"[decision] init".as_ptr(), 15);
         }
@@ -286,7 +286,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             tlm_counter(sys, midx, t, b + 3, s.errors_encode as u64);
             tlm_counter(sys, midx, t, b + 4, s.no_match as u64);
             tlm_gauge(sys, midx, t, b + 5, s.last_rule as u64);
-            // work units — VM instructions across predicates + the chosen outcome.
+            // work units — VM instructions across predicates + the chosen result.
             tlm_counter(sys, midx, t, b + 6, s.acct.work_units);
             tlm_counter(sys, midx, t, b + 7, s.errors_absent as u64);
         }
@@ -310,7 +310,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             &mut ran,
             &mut s.acct,
         );
-        // The audit: which branch produced the outcome, or where a run that
+        // The audit: which branch produced the result, or where a run that
         // decided nothing stopped.
         match ran {
             Ran::Fired(Branch::Rule(i)) => s.last_rule = u16::from(i),
@@ -328,7 +328,7 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
         // The step core has already recorded every disposition into `acct`. The
         // wrapper adds the failure-reason SPLITS that refine `inputs_failed`: a
-        // frame-decode failure (a miswired channel) and an oversized-outcome
+        // frame-decode failure (a miswired channel) and an oversized-result
         // encode failure; `errors_absent` is counted from the audit above.
         match r {
             StepResult::Failed(Reason::Malformed) => {

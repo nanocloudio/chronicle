@@ -4,7 +4,8 @@
 
 A single pipeline instance can hold several versions of its program at once and
 choose one per record: the default, or the version the record's selector names.
-A version is a tag bound to a content digest, and a tag is bound once, so the
+A version is a tag bound to a content digest (an 8-byte sha256 prefix of its
+program), and a tag is bound once, so the
 same tag runs the same bytecode on every instance in a fleet. A fleet can run
 mixed versions during a rollout without a separate deployment per version, and
 never serves a record under a version it did not name.
@@ -23,9 +24,10 @@ header. For each record, the pipeline resolves the selector against its loaded
   another version, and counted in the `unavailable` metric (a split of
   `inputs_failed`). Nothing goes downstream. If the record belongs to an
   exchange, that exchange is answered `503`, the canonical status of the
-  exchange contract's BUSY outcome: not here, ask another instance.
+  exchange contract's BUSY outcome: the request may be repeated, here once the
+  version arrives or at another instance.
 
-Selection is per pipeline node: each node reads field 255 of the record it is
+Selection is per pipeline instance: each instance reads field 255 of the record it is
 given and resolves it against its own table.
 
 ## Tags are immutable
@@ -60,7 +62,7 @@ The version table changes at run time through the module's `control` port (a
   keeps the version it already resolved. A held tag must arrive with the digest
   it holds.
 - `SET_DEFAULT` repoints the default: a blue-green flip.
-- `REMOVE_VERSION` drops a drained version and frees its slot. The default is
+- `REMOVE_VERSION` drops a drained version and frees its table entry. The default is
   never removed (`RemovesDefault`); flip it first.
 
 None of these needs a restart or drops a request. `ADD_VERSION` followed by

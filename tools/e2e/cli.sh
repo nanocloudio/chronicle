@@ -22,7 +22,7 @@ REC=03010003006f2d3102000600637573742d3903010800fa00000000000000
 
 # The full ON-DEVICE authoring loop: compile both stages from CEL source with
 # the no-alloc front end, assemble the container, and require it byte-identical
-# to the pinned `ir_stages` param (the $IR above), through the applet end to end.
+# to the pinned `ir` param (the $IR above), through the applet end to end.
 SCHEMA='Order{id:str@1,customer_id:str@2,amount:int@3};Norm{id:str@1,amount:int@2};Enr{id:str@1,amount:int@2,doubled:int@3}'
 N=$(cli compile "$SCHEMA" 'order:Order' 'Norm{ id: order.id, amount: order.amount }' 2>/dev/null)
 E=$(cli compile "$SCHEMA" 'n:Norm' 'Enr{ id: n.id, amount: n.amount, doubled: n.amount * 2 }' 2>/dev/null)
@@ -61,7 +61,7 @@ else
   no "cli digest" "got='$got'"
 fi
 
-# Decision authoring on device: compile the predicate, the hit outcome and the
+# Decision authoring on device: compile the predicate, the hit result and the
 # default, then assemble the first-hit container `run_decision` consumes, pinned
 # byte for byte. A change to the container format moves this value: derive the
 # new one from the format, never by copying what the applet now prints.
@@ -83,7 +83,7 @@ fi
 # the account the decision module logs, alongside `errors_absent`.
 got=$(cli decide "$want" 0103010800dc05000000000000 2>/dev/null)
 if [ "$got" = "rule 0 01020108000100000000000000" ]; then
-  ok "cli decide fires the matching rule and prints its outcome frame"
+  ok "cli decide fires the matching rule and prints its result frame"
 else
   no "cli decide hit" "got='$got'"
 fi
@@ -102,8 +102,8 @@ else
 fi
 
 # Aggregation authoring on device: key/event-time/emit programs plus the
-# operator set, assembled into the IR-def container the engine lowers at load.
-# Pinned to the `ir_def` param every examples/aggregation/ graph ships.
+# operator set, assembled into the aggregation IR container the engine lowers at load.
+# Pinned to the `ir` param every examples/aggregation/ graph ships.
 AS='Order{customer_id:str@1,created_at:int@2,amount:int@3};St{order_count:int@1,gross_total:int@2};Win{start:int@1,end:int@2};Ctx{key:str@1,state:St@2,window:Win@3};CustomerTotal{customer_id:str@1,order_count:int@2,gross_total:int@3,window_start:int@4,window_end:int@5}'
 K=$(cli compile "$AS" 'order:Order' 'order.customer_id' 2>/dev/null)
 T=$(cli compile "$AS" 'order:Order' 'order.created_at' 2>/dev/null)
@@ -112,7 +112,7 @@ E=$(cli compile "$AS" 'ctx:Ctx' 'CustomerTotal{ customer_id: ctx.key, order_coun
 got=$(cli agg 100 10 64 0 0 "$K" "$T" "$E" '0:' "1:$A" 2>/dev/null)
 want=64000000000000000a00000000000000400000000000000000000000000000000000000008000500010100000014080005000102000000144d000500010100000012010000000500020200000001000000120200000005000202000000020000001203000000050002030000000100000012040000000500020300000002000000120500000013020000000108000500010300000014
 if [ "$got" = "$want" ]; then
-  ok "cli agg reproduces the pinned ir_def container"
+  ok "cli agg reproduces the pinned agg_ir container"
 else
   no "cli agg" "got='$got'"
 fi

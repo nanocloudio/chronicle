@@ -52,7 +52,7 @@ pub struct PackedOp<'a> {
     pub selector: Prog<'a>,
 }
 
-/// The five scalar fields every aggregation `def` container opens with.
+/// The five scalar fields every aggregation definition container opens with.
 ///
 /// `window_step` of 0 (or equal to `window_size`) is tumbling; a
 /// `correction_horizon` of 0 disables retractable corrections, so late data is
@@ -148,7 +148,7 @@ pub fn pack_stages(out: &mut [u8], stages: &[Prog], routes: &[u8]) -> Result<usi
     Ok(p)
 }
 
-/// The pipeline `ir_stages` container: `[nstages:u8]` then per stage
+/// The pipeline `ir` container: `[nstages:u8]` then per stage
 /// `[route:u8][ir_len:u16 LE][flat_ir]`.
 ///
 /// The IR-shipping counterpart of [`pack_stages`]: the device lowers each stage
@@ -163,23 +163,23 @@ pub fn pack_ir_stages(out: &mut [u8], stages: &[&[u8]], routes: &[u8]) -> Result
 }
 
 /// The `decision` container `decision_core::run_decision` consumes:
-/// `[nrules:u8]`, then per rule `[when prog][outcome prog]`, then the default.
+/// `[nrules:u8]`, then per rule `[when prog][result prog]`, then the default.
 ///
-/// `when` programs are Bool-typed; outcomes construct a message.
+/// `when` programs are Bool-typed; results construct a message.
 pub fn pack_decision(
     out: &mut [u8],
     rules: &[(Prog, Prog)],
     default: &Prog,
 ) -> Result<usize, PackError> {
     let mut p = pk_u8(out, 0, count_u8(rules.len())?)?;
-    for (when, outcome) in rules {
+    for (when, result) in rules {
         p = pk_prog(out, p, when)?;
-        p = pk_prog(out, p, outcome)?;
+        p = pk_prog(out, p, result)?;
     }
     pk_prog(out, p, default)
 }
 
-/// The aggregation `def` container:
+/// The aggregation definition container:
 ///
 /// ```text
 ///   [window:i64][lateness:i64][max_lanes:u32][window_step:i64][correction_horizon:i64]
@@ -206,7 +206,7 @@ pub fn pack_agg_def(
     Ok(p)
 }
 
-/// The aggregation IR-`def` container — the IR analogue of [`pack_agg_def`].
+/// The aggregation IR container — the IR analogue of [`pack_agg_def`].
 ///
 /// Same 36-byte header; each program is a flat checked IR instead of pre-lowered
 /// bytecode, which the aggregation module transcodes at load. "It lowered" means
@@ -250,7 +250,7 @@ pub fn pack_op_head(out: &mut [u8], p: usize, kind: u8, param: u16) -> Result<us
     pk_put(out, p, &param.to_le_bytes())
 }
 
-/// The 36-byte scalar header both `def` container forms share.
+/// The 36-byte scalar header both definition container forms share.
 fn pk_agg_header(out: &mut [u8], hdr: &AggHeader) -> Result<usize, PackError> {
     let mut p = pk_i64(out, 0, hdr.window_size)?;
     p = pk_i64(out, p, hdr.lateness)?;
