@@ -29,7 +29,7 @@
 //                    ['requires' IDENT (',' IDENT)*] ['ensures' IDENT (',' IDENT)*] BODY
 //   decision      := 'decision' IDENT '(' IDENT ':' type ')' '->' type '{' rule* '}'
 //   rule          := 'when' EXPR '->' EXPR ';' | 'default' '->' EXPR ';'
-//   resource      := 'resource' IDENT ['required'] (';' | '{' rclause+ '}')
+//   resource      := 'resource' QNAME ['required'] (';' | '{' rclause+ '}')
 //   rclause       := 'kind' IDENT ';' | 'operation' IDENT IDENT type '->' type ';'
 //   import        := 'import' QNAME '@' 'sha256:' HEX64 ';'
 //   pipeline      := 'pipeline' IDENT '(' IDENT ':' type ')' '->' type '{' stage* '}'
@@ -38,7 +38,8 @@
 //                  | 'return' IDENT ';'
 //   aggregation   := 'aggregation' IDENT '(' IDENT ':' type ')' '->' type '{' aclause* '}'
 //   aclause       := 'key' EXPR ';' | 'event_time' EXPR ';'
-//                  | 'window' ('tumbling' INT | 'sliding' INT INT) ';'
+//                  | 'window' ('tumbling' INT | 'sliding' INT INT
+//                             | 'rolling' INT 'events' INT) ';'
 //                  | 'lateness' INT ';' | 'horizon' INT ';' | 'lanes' INT ';'
 //                  | 'trigger' ('continuous' | 'count' INT | 'events' INT) ';'
 //                  | 'operator' IDENT '=' opkind ['where' EXPR] ';' | 'emit' EXPR ';'
@@ -123,6 +124,8 @@ pub enum PlanErrorKind {
     UnknownResourceKind,
     /// A sliding window whose step passes its size.
     WindowShape,
+    /// A rolling window with a trigger, a horizon or a collection operator.
+    RollingWindow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -284,6 +287,7 @@ pub struct OperatorDecl {
 
 pub const WINDOW_TUMBLING: u8 = 0;
 pub const WINDOW_SLIDING: u8 = 1;
+pub const WINDOW_ROLLING: u8 = 2;
 
 /// `trigger` kinds, in the engine's numbering (`agg_core::EmitTrigger`). No
 /// `trigger` clause is on close only.
@@ -303,6 +307,9 @@ pub struct AggregationDecl {
     pub window_kind: u8,
     pub window_size_ms: i64,
     pub window_step_ms: i64,
+    /// A rolling window's `events`: the latest events kept a key. 0 for the
+    /// other kinds.
+    pub window_events: u32,
     pub lateness_ms: i64,
     pub horizon_ms: i64,
     pub trigger_kind: u8,
@@ -1344,6 +1351,13 @@ fn parse_aggregation(
                     p.i = at;
                     return p.err(PlanErrorKind::WindowShape);
                 }
+            } else if p.keyword(b"rolling") {
+                d.window_kind = WINDOW_ROLLING;
+                d.window_size_ms = p.int_in(1, i64::MAX)?;
+                if !p.keyword(b"events") {
+                    return p.err(PlanErrorKind::UnknownDeclaration);
+                }
+                d.window_events = p.int_in(1, u32::MAX as i64)? as u32;
             } else {
                 return p.err(PlanErrorKind::UnknownDeclaration);
             }
@@ -1412,6 +1426,12 @@ fn parse_aggregation(
     }
     if !seen[2] || !seen[5] || d.key.is_empty() || d.event_time.is_empty() || d.emit.is_empty() {
         return p.err(PlanErrorKind::MissingClause);
+    }
+    // A rolling window answers each event once, and for good: nothing to fire
+    // early, and no closed window to correct. Its operators fold the events
+    // it keeps, which have no collection cell.
+    if d.window_kind == WINDOW_ROLLING && (seen[4] || seen[7] || has_collection) {
+        return p.err(PlanErrorKind::RollingWindow);
     }
     d.n_ops = (doc.n_operators - first) as u16;
     Ok(d)

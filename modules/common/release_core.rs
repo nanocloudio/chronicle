@@ -177,8 +177,8 @@ fn tag_msg(out: &mut [u8], op: u8, tag: &[u8]) -> Result<usize, ReleaseError> {
     Ok(2 + tag.len())
 }
 
-/// Hot-reload control message: add (or replace, if the tag exists) a version
-/// carrying pre-lowered bytecode.
+/// Hot-reload control message: add a version carrying
+/// pre-lowered bytecode. A tag held under another digest refuses it.
 pub fn add_version_msg(
     out: &mut [u8],
     tag: &[u8],
@@ -188,7 +188,7 @@ pub fn add_version_msg(
     add_msg(out, vctl::ADD_VERSION, tag, program, digest)
 }
 
-/// Hot-reload control message: add (or replace) a version carrying an IR-stages
+/// Hot-reload control message: add a version carrying an IR-stages
 /// container the target LOWERS on apply.
 ///
 /// Ships the checked IR to a running instance so it re-derives the bytecode

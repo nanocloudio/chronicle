@@ -18,9 +18,9 @@ buffer behind it are one number on every target.
 |---|---|---|---|---|---|---|
 | aggregation | bcm2712,rp2350,rp2040,linux | record_in | input | 4096 (thumbv8m 1024, thumbv6m 512) | 4096 (thumbv8m 1024, thumbv6m 512) | 27 |
 | aggregation | bcm2712,rp2350,rp2040,linux | result_out | output | 4096 (thumbv8m 1024, thumbv6m 512) | 4098 (thumbv8m 1026, thumbv6m 514) | 27 |
-| aggregation | bcm2712,rp2350,rp2040,linux | barrier_in | input | 64 | 256 | 27 |
-| aggregation | bcm2712,rp2350,rp2040,linux | checkpoint_out | output | 40960 (thumbv6m 4096) | 40962 (thumbv6m 4098) | 27 |
-| aggregation | bcm2712,rp2350,rp2040,linux | proposal_out | output | 512 | 514 | 27 |
+| aggregation | bcm2712,rp2350,rp2040,linux | barrier_in | input |  | 4096 | 27 |
+| aggregation | bcm2712,rp2350,rp2040,linux | checkpoint_out | output | 61440 (thumbv8m 40960, thumbv6m 4096) | 61442 (thumbv8m 40962, thumbv6m 4098) | 27 |
+| aggregation | bcm2712,rp2350,rp2040,linux | proposal_out | output | 2051 | 2053 | 27 |
 | aggregation | bcm2712,rp2350,rp2040,linux | assigned_in | input | 64 | 256 | 27 |
 | aggregation | bcm2712,rp2350,rp2040,linux | leader_in | input | 64 | 256 | 27 |
 | chronicle_cli | bcm2712,linux | args | input |  | 131328 |  |
@@ -55,8 +55,8 @@ module does not declare that target.
 
 | Module | bcm2712 | rp2350 | rp2040 |
 |---|---:|---:|---:|
-| aggregation | 222,464 | 116,864 | 13,504 |
-| chronicle_cli | 414,272 | n/a | n/a |
+| aggregation | 899,648 | 116,928 | 13,568 |
+| chronicle_cli | 479,872 | n/a | n/a |
 | decision | 24,768 | 24,768 | 7,360 |
 | expression | 9,408 | 9,408 | 2,240 |
 | pipeline | 279,872 | 145,664 | 29,696 |

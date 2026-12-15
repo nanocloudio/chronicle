@@ -12,12 +12,11 @@
 //     out-of-order events land in the correct window rather than eagerly rolling;
 //   * KEYED lanes with bounded cardinality (a fixed lane array; a new key past
 //     the ceiling is answered absent + audited);
-//   * the fixed-size monoid operators COUNT/SUM/MIN/MAX/AVG (all retractable,
-//     each a couple of i64s), plus ONE COLLECTION operator (DISTINCT/TOPK/
-//     QUANTILE) over a bounded sorted multiset (`Coll`). The collection operators
-//     are NON-RETRACTABLE: a late correction freezes them and audits the skipped
-//     value (`non_retractable_drops`) rather than mutating an answer already
-//     reported.
+//   * the fixed-size monoid operators COUNT/SUM/MIN/MAX/AVG
+//     (each a couple of i64s), plus ONE COLLECTION operator (DISTINCT/TOPK/
+//     QUANTILE) over a bounded sorted multiset (`Coll`). A late correction
+//     folds into every operator alike: a finalized pane keeps its cell, so the
+//     corrected answer is the one the whole window gives.
 //   * EXACT or ABSENT: arithmetic is checked, never wrapped or saturated. A value
 //     that overflowed, and a collection answer from a cell that could not keep
 //     every value it needed, is emitted ABSENT (its `state` field left null) and
@@ -26,7 +25,10 @@
 //     watermark re-folds into its finalized (still-retained) pane and re-emits;
 //     beyond the horizon (or once the pane is reclaimed) it is dropped + audited.
 //   * a typed EMIT: the finished state is projected through checked-CEL bytecode
-//     over a synthesized `ctx = {key, state, window}` message.
+//     over a synthesized `ctx = {key, state, window, event}` message. A field
+//     it cannot compute is left absent, and an answer that still does not
+//     encode goes out with its state absent; neither stops the engine or
+//     holds an event back (`emit_failures`).
 //
 // Bounded-state contract (deterministic): each lane holds at most `MAX_PANES`
 // live panes (open or finalized-within-horizon); a finalized pane is reclaimed
@@ -44,13 +46,13 @@
 
 // ── Capacities, supplied by the mounting site ───────────────────────────────
 //
-// The four `AGG_CAP_*` constants below are DECLARED BY WHOEVER MOUNTS THIS CORE,
+// The six `AGG_CAP_*` constants below are DECLARED BY WHOEVER MOUNTS THIS CORE,
 // before the `include!`. Nothing here chooses them.
 //
 // They are the dominant term in the mounting module's state, not a detail: the
-// emission queue, the snapshot staging buffer and its hex decode are all
-// `MAX_LANES x MAX_PANES` products, so they scale as the product of two of these
-// and together they outweigh every other buffer the engine holds. What a target
+// emission queue and the collection cells are `MAX_LANES x MAX_PANES` products,
+// so they scale as the product of two of these, and with the checkpoint buffer
+// they outweigh every other buffer the engine holds. What a target
 // can afford for them is a property of that target's state arena, which this core
 // cannot see.
 //
@@ -78,13 +80,29 @@ pub const MAX_PANES: usize = AGG_CAP_PANES;
 /// lane can keep would fold into panes that are immediately evicted, which reads
 /// as silently dropped aggregation rather than as the capacity limit it is.
 pub const MAX_WIN_PER_EVENT: usize = AGG_CAP_PANES;
+/// The largest checkpoint the mount stages and resumes from.
+pub const MAX_SNAPSHOT: usize = AGG_CAP_CKPT;
+/// The largest frame one answer encodes to. A larger answer goes out with its
+/// state absent instead, and one whose key alone is past it is not delivered;
+/// either is counted (`AggState::emit_failures`).
+pub const EMIT_FRAME_CAP: usize = AGG_CAP_FRAME;
+/// Strings a `key`, an `event_time`, a selector or a filter may build, and
+/// those `emit` may.
+const EVENT_SCRATCH: usize = AGG_EVENT_SCRATCH;
+/// — as much as an answer holds, and twice that where the stack is not an RP
+/// core's, so a nested message may hold strings built for it.
+const EMIT_SCRATCH: usize = if cfg!(target_pointer_width = "64") {
+    2 * AGG_CAP_FRAME
+} else {
+    AGG_CAP_FRAME
+};
 /// Maximum length of a byte-string partition key.
 ///
 /// NOT scaled with the others. A key is an identity, not a quantity: truncating
 /// it would merge two distinct keys into one lane and silently aggregate across
 /// them, and 48 bytes is what a routing key needs regardless of how many of them
 /// a die can hold. A key too long is refused (`AggError::KeyTooLong`).
-pub const KEY_CAP: usize = 48;
+pub const KEY_CAP: usize = AGG_KEY_CAP;
 
 // The capacities must be coherent, and a reduced class is where an incoherent set
 // would first appear. Asserted here so a mount that halves one and forgets
@@ -134,35 +152,28 @@ impl AggOp {
 /// every layout change and only the current version is accepted, so a
 /// checkpoint written under another layout is refused rather than misread. The
 /// capacities the layout is sized by (`MAX_OPS`, `MAX_PANES`) are recorded in
-/// the header and must match, so a checkpoint from another class is refused too;
-/// and a checkpoint with bytes past its end is refused, not partly read.
-pub const CKPT_VER: u8 = 4;
+/// the header and must match, as must the definition (`AggState::bind`); a
+/// class with the same ones resumes it if its keys fit that class's lanes. A
+/// checkpoint with bytes past its end is refused, not partly read.
+pub const CKPT_VER: u8 = 6;
 
 /// Buckets of the refusal record: a key refused a lane marks its bucket with
 /// the event's time, so a lane the key takes later knows which of its windows
 /// may hold an event it never folded. Keys sharing a bucket share the mark,
 /// which only ever makes an answer absent, never wrong.
-pub const REFUSED_BUCKETS: usize = 8;
+pub const REFUSED_BUCKETS: usize = AGG_REFUSED_BUCKETS;
 const _: () = assert!(REFUSED_BUCKETS.is_power_of_two());
 
 /// The refusal-record bucket of a key: FNV-1a over a type tag and its bytes.
 fn refused_bucket(is_int: bool, int: i64, bytes: &[u8]) -> usize {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |b: u8| {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    };
-    mix(is_int as u8);
+    let mut h = Fnv::new();
+    h.bytes(&[is_int as u8]);
     if is_int {
-        for b in int.to_le_bytes() {
-            mix(b);
-        }
+        h.int(int);
     } else {
-        for &b in bytes {
-            mix(b);
-        }
+        h.bytes(bytes);
     }
-    (h & (REFUSED_BUCKETS as u64 - 1)) as usize
+    (h.0 & (REFUSED_BUCKETS as u64 - 1)) as usize
 }
 
 /// The bit of a checkpointed cell's length byte that marks the cell saturated.
@@ -357,13 +368,17 @@ pub enum EmitTrigger {
     /// wall-clock), bounding emit latency regardless of key distribution.
     /// `period` is at least 1.
     OnProcessing(u32),
+    /// A ROLLING window: each event is answered once, over the key's events
+    /// in the `window_size` up to and including it. The count is how many of a
+    /// key's latest events are kept to answer from, at least 1.
+    Rolling(u32),
 }
 
 impl EmitTrigger {
     /// Decode the definition container's trailing trigger bytes, which end the
     /// container. Empty is `OnClose`; otherwise a kind byte — `0` OnClose,
-    /// `1` Continuous, `2` OnCount, `3` OnProcessing — and for the last two a
-    /// `[count:u32 LE]` of at least 1. `None` for anything else: an unknown
+    /// `1` Continuous, `2` OnCount, `3` OnProcessing, `4` Rolling — and for the
+    /// last three a `[count:u32 LE]` of at least 1. `None` for anything else: an unknown
     /// kind, a missing or zero count, or bytes past the trigger. A definition
     /// whose emit policy cannot be read is refused, never run with another.
     pub fn decode(tail: &[u8]) -> Option<Self> {
@@ -376,6 +391,7 @@ impl EmitTrigger {
             [1] => Some(EmitTrigger::Continuous),
             [2, n @ ..] => count(n).map(EmitTrigger::OnCount),
             [3, n @ ..] => count(n).map(EmitTrigger::OnProcessing),
+            [4, n @ ..] => count(n).map(EmitTrigger::Rolling),
             _ => None,
         }
     }
@@ -402,7 +418,7 @@ pub struct AggSpec<'a> {
     /// Pane stride for sliding windows; `0` (or `== window_size`) is tumbling.
     pub window_step: i64,
     pub lateness: i64,
-    /// Allowed lateness for retractable corrections after a window finalizes: a
+    /// Allowed lateness for corrections after a window finalizes: a
     /// late event whose time is `>= watermark - correction_horizon` re-folds into
     /// the finalized window and re-emits. `0` disables corrections (late = drop).
     pub correction_horizon: i64,
@@ -430,13 +446,157 @@ impl AggSpec<'_> {
             self.window_size
         }
     }
+
+    /// Whether this target can run the definition: its operators fit, its
+    /// trigger can fire, and its window fits the memory a lane holds. The
+    /// module asks at load and [`ingest`] on every event, so a definition that
+    /// passes never leaves a window short for want of room.
+    pub fn check(&self) -> Result<(), AggError> {
+        if self.ops.len() > MAX_OPS {
+            return Err(AggError::TooManyOps);
+        }
+        let collections = self.ops.iter().filter(|o| o.kind.is_collection()).count();
+        if collections > 1 {
+            return Err(AggError::TooManyCollections);
+        }
+        if self.window_size <= 0 || self.lateness < 0 || self.correction_horizon < 0 {
+            return Err(AggError::PaneBudget);
+        }
+        let lanes = (self.max_lanes as usize).min(MAX_LANES);
+        let checkpoints = |lane: usize| {
+            if agg_ckpt_bytes(lanes, lane) > MAX_SNAPSHOT {
+                Err(AggError::CheckpointBudget)
+            } else {
+                Ok(())
+            }
+        };
+        if let EmitTrigger::Rolling(events) = self.emit_trigger {
+            let words = u64::from(events).saturating_mul(self.rolling_entry_words() as u64);
+            return if events == 0 {
+                Err(AggError::BadTrigger)
+            } else if collections > 0
+                || self.window_step != 0
+                || self.correction_horizon != 0
+                || words > ROLLING_WORDS as u64
+            {
+                Err(AggError::PaneBudget)
+            } else {
+                checkpoints(agg_ckpt_rolling_lane(words as usize, MAX_OPS, COLL_CAP))
+            };
+        }
+        if matches!(
+            self.emit_trigger,
+            EmitTrigger::OnCount(0) | EmitTrigger::OnProcessing(0)
+        ) {
+            return Err(AggError::BadTrigger);
+        }
+        let panes = agg_panes_needed(
+            self.window_size,
+            self.step(),
+            self.lateness,
+            self.correction_horizon,
+        );
+        if self.window_step < 0 || self.window_step > self.window_size || panes > MAX_PANES as i64 {
+            return Err(AggError::PaneBudget);
+        }
+        checkpoints(agg_ckpt_window_lane(
+            panes as usize,
+            self.ops.len(),
+            if collections > 0 { COLL_CAP } else { 0 },
+        ))
+    }
+
+    /// Words one kept event takes in a rolling lane.
+    fn rolling_entry_words(&self) -> usize {
+        agg_rolling_entry_words(self.ops.iter().filter(|o| o.kind != AggOp::Count).count())
+    }
+
+    /// Refuse a definition one of whose programs this build cannot run: an
+    /// opcode or a builtin it does not have. [`check`](Self::check) is the
+    /// per-event half; this is asked once, at load.
+    pub fn scan(&self) -> Result<(), AggError> {
+        for code in [self.key_code, self.time_code, self.emit_code] {
+            scan_code(code).map_err(AggError::Eval)?;
+        }
+        for op in self.ops {
+            scan_code(op.selector).map_err(AggError::Eval)?;
+            scan_code(op.predicate).map_err(AggError::Eval)?;
+        }
+        Ok(())
+    }
+
+    /// A fingerprint of what the state is made of: the window, the lateness,
+    /// the key and time programs, and each operator with its selector and
+    /// filter. A checkpoint carries it, so state built by one definition is
+    /// never read as another's. The lateness is part of it because it says
+    /// which windows have closed: under a longer one, a window already
+    /// reclaimed would open again without the events it had. What the answers
+    /// do not depend on (`emit`, lanes, horizon, an early trigger) is not.
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = Fnv::new();
+        h.int(self.window_size);
+        h.int(self.step());
+        h.int(self.lateness);
+        h.int(match self.emit_trigger {
+            EmitTrigger::Rolling(n) => i64::from(n),
+            _ => 0,
+        });
+        h.program(self.key_code);
+        h.program(self.time_code);
+        for op in self.ops {
+            let (kind, param) = match op.kind {
+                AggOp::Count => (0, 0),
+                AggOp::Sum => (1, 0),
+                AggOp::Min => (2, 0),
+                AggOp::Max => (3, 0),
+                AggOp::Avg => (4, 0),
+                AggOp::Distinct => (5, 0),
+                AggOp::TopK(k) => (6, k),
+                AggOp::Quantile(q) => (7, q),
+            };
+            h.int(kind);
+            h.int(i64::from(param));
+            h.program(op.selector);
+            h.program(op.predicate);
+        }
+        h.0
+    }
+}
+
+/// What a checkpoint ends in: FNV-1a over the bytes before it.
+fn ckpt_checksum(bytes: &[u8]) -> u64 {
+    let mut h = Fnv::new();
+    h.bytes(bytes);
+    h.0
+}
+
+/// FNV-1a, 64-bit.
+struct Fnv(u64);
+
+impl Fnv {
+    const fn new() -> Self {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    fn int(&mut self, v: i64) {
+        self.bytes(&v.to_le_bytes());
+    }
+    /// Length first, so no two lists of programs run together.
+    fn program(&mut self, code: &[u8]) {
+        self.int(code.len() as i64);
+        self.bytes(code);
+    }
 }
 
 /// Deterministic aggregation failures. Never panics on malformed input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggError {
     Eval(EvalError),
-    Emit(PipeError),
     BadFrame,
     /// The `key` or a selector produced a value of the wrong type.
     BadType,
@@ -449,16 +609,21 @@ pub enum AggError {
     /// More than one collection operator (Distinct/TopK/Quantile): the pane
     /// holds one collection cell, so a second could only report a wrong answer.
     TooManyCollections,
-    /// A negative event time. Windows start at 0, so no window holds it;
-    /// refused rather than folded into nothing.
+    /// An event time no window holds: negative, since windows start at 0, or
+    /// so late that the window it starts would end past the last time there
+    /// is. Refused rather than folded into nothing.
     BadTime,
     /// An `OnCount` or `OnProcessing` trigger with a count of 0, which would
     /// never fire.
     BadTrigger,
     /// A window shape a lane cannot hold: a step past the size, or more panes
     /// a key than `MAX_PANES` ([`agg_panes_needed`]), so some window would
-    /// find no pane and be left short.
+    /// find no pane and be left short. For a rolling window: more events kept
+    /// than a lane has room for, a step, a horizon, or a collection operator.
     PaneBudget,
+    /// The lanes it asks for could hold more than one checkpoint carries
+    /// ([`MAX_SNAPSHOT`]), so some state could not be saved.
+    CheckpointBudget,
 }
 
 /// One monoid accumulator cell; interpreted by the operator's kind.
@@ -666,13 +831,74 @@ pub struct AggState {
     colls: [Coll; MAX_LANES * MAX_PANES],
     /// Values a full `Coll` could not retain exactly.
     coll_overflows: u32,
-    /// Late values skipped by a NON-RETRACTABLE operator during a correction.
-    non_retractable_drops: u32,
+    /// Answers some part of which `emit` could not give.
+    emit_failures: u32,
+    /// Answers not delivered at all. Counted for the running module alone, so
+    /// not checkpointed.
+    answers_lost: u32,
     /// Emitted values withheld (absent) because their arithmetic overflowed.
     arith_overflows: u32,
+    /// The watermark at which the next pane is to be finalized or reclaimed, so
+    /// an event that closes nothing looks at no other lane. Never late;
+    /// `i64::MIN`, as after a restore, means it is not known.
+    due: i64,
+    /// The [`AggSpec::fingerprint`] of the definition this state belongs to
+    /// ([`AggState::bind`]); 0 for a state no definition was bound to.
+    definition: u64,
     /// Per bucket, the latest event time of a key refused a lane (`i64::MIN`
     /// for none). See [`REFUSED_BUCKETS`].
     refused: [i64; REFUSED_BUCKETS],
+}
+
+/// Words one pane lends a rolling window: its accumulators and its collection
+/// cell.
+const PANE_WORDS: usize = agg_rolling_words(1, MAX_OPS, COLL_CAP);
+/// Words a rolling lane keeps its events in: all of its panes' memory. A
+/// rolling window has no panes, so a lane lends it theirs — the state is no
+/// larger for it, and the checkpoint, which writes what its panes hold,
+/// carries the events with no layout of its own.
+const ROLLING_WORDS: usize = agg_rolling_words(MAX_PANES, MAX_OPS, COLL_CAP);
+
+// A rolling lane's events: entry `i` is `[time][mask][value…]` — the event's
+// time, a bit per operator that folds it, and one value per operator that
+// selects one — at word `i * entry words`. Pane 0 says how many are held
+// (`since_emit`) and the newest one's time (`window_start`).
+impl AggState {
+    fn rolling_word(&self, li: usize, w: usize) -> i64 {
+        let (pi, r) = (w / PANE_WORDS, w % PANE_WORDS);
+        if r < 2 * MAX_OPS {
+            let acc = &self.lanes[li].panes[pi].accs[r / 2];
+            if r.is_multiple_of(2) {
+                acc.a
+            } else {
+                acc.b
+            }
+        } else {
+            self.colls[li * MAX_PANES + pi].vals[r - 2 * MAX_OPS]
+        }
+    }
+
+    fn set_rolling_word(&mut self, li: usize, w: usize, v: i64) {
+        let (pi, r) = (w / PANE_WORDS, w % PANE_WORDS);
+        if !self.lanes[li].panes[pi].used {
+            self.lanes[li].panes[pi] = Pane::empty();
+            self.lanes[li].panes[pi].used = true;
+            self.colls[li * MAX_PANES + pi] = Coll::empty();
+        }
+        if r < 2 * MAX_OPS {
+            let acc = &mut self.lanes[li].panes[pi].accs[r / 2];
+            if r.is_multiple_of(2) {
+                acc.a = v;
+            } else {
+                acc.b = v;
+            }
+        } else {
+            let cell = &mut self.colls[li * MAX_PANES + pi];
+            cell.vals[r - 2 * MAX_OPS] = v;
+            // As many values as are in use: what a checkpoint writes.
+            cell.len = cell.len.max((r - 2 * MAX_OPS + 1) as u8);
+        }
+    }
 }
 
 /// Index of the single collection operator in `spec.ops`, if any.
@@ -712,9 +938,43 @@ impl AggState {
         self.pane_overflows = 0;
         self.processing_clock = 0;
         self.coll_overflows = 0;
-        self.non_retractable_drops = 0;
+        self.emit_failures = 0;
+        self.answers_lost = 0;
         self.arith_overflows = 0;
+        self.due = i64::MIN;
+        self.definition = 0;
         self.refused = [i64::MIN; REFUSED_BUCKETS];
+    }
+
+    /// Say which definition this state belongs to. `false`, and the state
+    /// unchanged, when a checkpoint restored it and `spec` cannot go on from
+    /// it: it is another definition's, or names none; it holds more lanes than
+    /// `spec` allows; or it holds a collection cell longer than the operator
+    /// keeps.
+    pub fn bind(&mut self, spec: &AggSpec) -> bool {
+        let fingerprint = spec.fingerprint();
+        if self.definition != fingerprint && (self.definition != 0 || self.lane_count != 0) {
+            return false;
+        }
+        let held = self.lanes.iter().filter(|l| l.active).count();
+        if held as u64 > u64::from(spec.max_lanes) {
+            return false;
+        }
+        if !matches!(spec.emit_trigger, EmitTrigger::Rolling(_)) {
+            let mut most = 0usize;
+            for op in spec.ops {
+                match op.kind {
+                    AggOp::TopK(k) => most = (k as usize).min(COLL_CAP),
+                    AggOp::Distinct | AggOp::Quantile(_) => most = COLL_CAP,
+                    _ => {}
+                }
+            }
+            if self.colls.iter().any(|c| c.len as usize > most) {
+                return false;
+            }
+        }
+        self.definition = fingerprint;
+        true
     }
 
     pub fn new() -> Self {
@@ -729,8 +989,11 @@ impl AggState {
             processing_clock: 0,
             colls: [Coll::empty(); MAX_LANES * MAX_PANES],
             coll_overflows: 0,
-            non_retractable_drops: 0,
+            emit_failures: 0,
+            answers_lost: 0,
             arith_overflows: 0,
+            due: i64::MIN,
+            definition: 0,
             refused: [i64::MIN; REFUSED_BUCKETS],
         }
     }
@@ -745,10 +1008,24 @@ impl AggState {
     pub fn arith_overflows(&self) -> u32 {
         self.arith_overflows
     }
-    /// Late values a collection operator refused during a correction, because
-    /// Distinct/TopK/Quantile cannot retract an answer they already reported.
-    pub fn non_retractable_drops(&self) -> u32 {
-        self.non_retractable_drops
+    /// Answers `emit` could not give whole: a field it could not compute went
+    /// out absent, or the answer did not encode and went out with its state
+    /// absent, or not at all ([`answers_lost`](Self::answers_lost)).
+    pub fn emit_failures(&self) -> u32 {
+        self.emit_failures
+    }
+    /// Answers that could not be delivered even with their state absent.
+    pub fn answers_lost(&self) -> u32 {
+        self.answers_lost
+    }
+    /// Account for one answer.
+    fn answered(&mut self, a: Answer) {
+        if a != Answer::Whole {
+            self.emit_failures = self.emit_failures.saturating_add(1);
+        }
+        if a == Answer::Lost {
+            self.answers_lost = self.answers_lost.saturating_add(1);
+        }
     }
     pub fn lane_overflows(&self) -> u32 {
         self.lane_overflows
@@ -779,33 +1056,36 @@ impl AggState {
     /// Serialize the full aggregation state into `out` deterministically — a
     /// CHECKPOINT for replay/recovery (the durable-state capability).
     /// Layout, all little-endian:
-    ///   [ver][max_ops:u8][max_panes:u8][max_event_time:i64]
+    ///   [ver][max_ops:u8][max_panes:u8][definition:u64][max_event_time:i64]
     ///   [lane_overflows:u32][late_drops:u32][corrections:u32][pane_overflows:u32]
-    ///   [coll_overflows:u32][non_retractable_drops:u32][arith_overflows:u32]
+    ///   [coll_overflows:u32][emit_failures:u32][arith_overflows:u32]
     ///   [refused:i64 × REFUSED_BUCKETS]
     ///   [nlanes:u8]
     ///   per active lane: [slot:u8][key_is_int:u8] then (int) [key_int:i64] or (bytes)
     ///     [key_len:u16][key…]; [refused_at:i64][npanes:u8]
-    ///   per used pane: [finalized:u8][window_start:i64] [a:i64][b:i64]×MAX_OPS
-    ///     [since_emit:u32][coll_len:u8, 0x80 set when saturated]
+    ///   per used pane: [finalized:u8][window_start:i64]
+    ///     [naccs:u8] [a:i64][b:i64]×naccs [since_emit:u32][coll_len:u8, 0x80 set when saturated]
     ///     [coll value:i64 × coll_len]
-    ///   [processing_clock:u64]
-    /// and nothing after it.
-    /// Every accumulator is written (not just active ops), so snapshot/restore
-    /// need no `AggSpec` — and the collection cell rides with its pane for the
-    /// same reason, length-prefixed so an empty cell costs one byte. Returns the
+    ///   [processing_clock:u64][checksum:u64 over every byte before it]
+    /// and nothing after it. The checksum finds damage, not forgery: whoever
+    /// stores a checkpoint answers for who may write it.
+    /// A pane's accumulators are written up to the last one that is not zero,
+    /// and the rest restore as the zeros they are, so snapshot/restore need no
+    /// `AggSpec` and an operator the definition does not have costs nothing.
+    /// The collection cell rides with its pane, length-prefixed. Returns the
     /// byte length, or `None` if `out` is too small. Deterministic:
     /// lanes/panes are emitted in slot order and each cell is already sorted.
     pub fn snapshot(&self, out: &mut [u8]) -> Option<usize> {
         let mut p = 0usize;
         ckpt_put(out, &mut p, &[CKPT_VER, MAX_OPS as u8, MAX_PANES as u8])?;
+        ckpt_put(out, &mut p, &self.definition.to_le_bytes())?;
         ckpt_put(out, &mut p, &self.max_event_time.to_le_bytes())?;
         ckpt_put(out, &mut p, &self.lane_overflows.to_le_bytes())?;
         ckpt_put(out, &mut p, &self.late_drops.to_le_bytes())?;
         ckpt_put(out, &mut p, &self.corrections.to_le_bytes())?;
         ckpt_put(out, &mut p, &self.pane_overflows.to_le_bytes())?;
         ckpt_put(out, &mut p, &self.coll_overflows.to_le_bytes())?;
-        ckpt_put(out, &mut p, &self.non_retractable_drops.to_le_bytes())?;
+        ckpt_put(out, &mut p, &self.emit_failures.to_le_bytes())?;
         ckpt_put(out, &mut p, &self.arith_overflows.to_le_bytes())?;
         for r in &self.refused {
             ckpt_put(out, &mut p, &r.to_le_bytes())?;
@@ -851,8 +1131,13 @@ impl AggState {
                 if pane.used {
                     ckpt_put(out, &mut p, &[pane.finalized as u8])?;
                     ckpt_put(out, &mut p, &pane.window_start.to_le_bytes())?;
+                    let mut naccs = MAX_OPS;
+                    while naccs > 0 && pane.accs[naccs - 1].a == 0 && pane.accs[naccs - 1].b == 0 {
+                        naccs -= 1;
+                    }
+                    ckpt_put(out, &mut p, &[naccs as u8])?;
                     let mut k = 0;
-                    while k < MAX_OPS {
+                    while k < naccs {
                         ckpt_put(out, &mut p, &pane.accs[k].a.to_le_bytes())?;
                         ckpt_put(out, &mut p, &pane.accs[k].b.to_le_bytes())?;
                         k += 1;
@@ -872,11 +1157,13 @@ impl AggState {
             li += 1;
         }
         ckpt_put(out, &mut p, &self.processing_clock.to_le_bytes())?;
+        let sum = ckpt_checksum(&out[..p]);
+        ckpt_put(out, &mut p, &sum.to_le_bytes())?;
         Some(p)
     }
 
     /// Reconstruct an `AggState` from a [`snapshot`](Self::snapshot). `None` on a
-    /// truncated or malformed checkpoint (another version, another class's
+    /// damaged or malformed checkpoint (its checksum, another version, another class's
     /// `MAX_OPS`/`MAX_PANES`, over-cap counts, bytes past its end) —
     /// fail-closed, never a half-built state. Every count is range-checked
     /// against MAX_LANES / MAX_PANES / KEY_CAP / COLL_CAP before use.
@@ -898,19 +1185,24 @@ impl AggState {
     }
 
     fn fill_from(&mut self, bytes: &[u8]) -> Option<()> {
+        let (bytes, sum) = bytes.split_at_checked(bytes.len().checked_sub(8)?)?;
+        if ckpt_checksum(bytes) != u64::from_le_bytes(sum.try_into().ok()?) {
+            return None;
+        }
         let mut p = 0usize;
         let hdr = ckpt_get(bytes, &mut p, 3)?;
         if hdr[0] != CKPT_VER || hdr[1] as usize != MAX_OPS || hdr[2] as usize != MAX_PANES {
             return None;
         }
         let st = self;
+        st.definition = u64::from_le_bytes(ckpt_get(bytes, &mut p, 8)?.try_into().ok()?);
         st.max_event_time = i64::from_le_bytes(ckpt_get(bytes, &mut p, 8)?.try_into().ok()?);
         st.lane_overflows = u32::from_le_bytes(ckpt_get(bytes, &mut p, 4)?.try_into().ok()?);
         st.late_drops = u32::from_le_bytes(ckpt_get(bytes, &mut p, 4)?.try_into().ok()?);
         st.corrections = u32::from_le_bytes(ckpt_get(bytes, &mut p, 4)?.try_into().ok()?);
         st.pane_overflows = u32::from_le_bytes(ckpt_get(bytes, &mut p, 4)?.try_into().ok()?);
         st.coll_overflows = u32::from_le_bytes(ckpt_get(bytes, &mut p, 4)?.try_into().ok()?);
-        st.non_retractable_drops = u32::from_le_bytes(ckpt_get(bytes, &mut p, 4)?.try_into().ok()?);
+        st.emit_failures = u32::from_le_bytes(ckpt_get(bytes, &mut p, 4)?.try_into().ok()?);
         st.arith_overflows = u32::from_le_bytes(ckpt_get(bytes, &mut p, 4)?.try_into().ok()?);
         let mut b = 0;
         while b < REFUSED_BUCKETS {
@@ -952,8 +1244,12 @@ impl AggState {
                 pane.finalized = ckpt_get(bytes, &mut p, 1)?[0] != 0;
                 pane.window_start =
                     i64::from_le_bytes(ckpt_get(bytes, &mut p, 8)?.try_into().ok()?);
+                let naccs = ckpt_get(bytes, &mut p, 1)?[0] as usize;
+                if naccs > MAX_OPS {
+                    return None;
+                }
                 let mut k = 0;
-                while k < MAX_OPS {
+                while k < naccs {
                     pane.accs[k].a =
                         i64::from_le_bytes(ckpt_get(bytes, &mut p, 8)?.try_into().ok()?);
                     pane.accs[k].b =
@@ -1026,8 +1322,13 @@ pub enum Durability {
 /// under a *different* term gives no proof our specific entry survived a leader
 /// change — treated as `Superseded`, never `Durable`. Deterministic, no clocks,
 /// bounded (one checkpoint in flight); the horizon is monotone.
+///
+/// An index means something only within its partition: consensus runs several
+/// logs and commits all of them on one stream. The gate follows one partition's
+/// horizon at a time, the pending checkpoint's while there is one.
 #[derive(Debug, Clone, Copy)]
 pub struct BarrierGate {
+    partition: u16,
     committed_term: u64,
     committed_index: u64,
     /// `(append_term, append_index)` of the checkpoint awaiting durability.
@@ -1043,17 +1344,30 @@ impl Default for BarrierGate {
 impl BarrierGate {
     pub const fn new() -> Self {
         BarrierGate {
+            partition: 0,
             committed_term: 0,
             committed_index: 0,
             pending: None,
         }
     }
 
-    /// Record that a checkpoint's snapshot was appended to the replicated log at
+    fn follow(&mut self, partition: u16) {
+        if partition != self.partition {
+            self.partition = partition;
+            self.committed_term = 0;
+            self.committed_index = 0;
+        }
+    }
+
+    /// Record that a checkpoint's snapshot was appended to `partition`'s log at
     /// `(term, index)`. At most one checkpoint is tracked at a time; a new append
     /// replaces any still-pending one (the newer snapshot supersedes the older).
-    pub fn appended(&mut self, term: u64, index: u64) {
+    /// The verdict is of the horizon already seen: the commit may arrive before
+    /// the word of where the entry went.
+    pub fn appended(&mut self, partition: u16, term: u64, index: u64) -> Durability {
+        self.follow(partition);
         self.pending = Some((term, index));
+        self.judge()
     }
 
     /// Whether a checkpoint is currently awaiting durability.
@@ -1069,17 +1383,26 @@ impl BarrierGate {
         self.committed_term
     }
 
-    /// Feed a commit horizon `(term, index)` from `consensus.committed_entries`.
-    /// Advances the (monotone) horizon and returns the durability verdict for the
-    /// pending checkpoint. On `Durable` the pending slot is cleared; on
-    /// `Superseded` it is retained so the caller can re-append and try again.
-    pub fn horizon(&mut self, term: u64, index: u64) -> Durability {
+    /// Feed a commit horizon `(term, index)` of `partition` from
+    /// `consensus.committed_entries`. Advances the (monotone) horizon and
+    /// returns the durability verdict for the pending checkpoint. On `Durable`
+    /// the pending slot is cleared; on `Superseded` it is retained so the caller
+    /// can re-append and try again.
+    pub fn horizon(&mut self, partition: u16, term: u64, index: u64) -> Durability {
+        if self.pending.is_some() && partition != self.partition {
+            return Durability::Pending;
+        }
+        self.follow(partition);
         if index > self.committed_index {
             self.committed_index = index;
         }
         if term > self.committed_term {
             self.committed_term = term;
         }
+        self.judge()
+    }
+
+    fn judge(&mut self) -> Durability {
         match self.pending {
             None => Durability::Pending,
             Some((at, ai)) => {
@@ -1102,10 +1425,48 @@ impl BarrierGate {
     }
 }
 
+/// One committed entry on `consensus.committed_entries`, whose payload opens
+/// `[partition:u16 LE][term:u64 LE][index:u64 LE]` before the entry's bytes.
+pub const MSG_COMMITTED_ENTRY: u8 = 0x24;
+/// Bytes of that payload a horizon is read from.
+pub const COMMITTED_ENTRY_HDR: usize = 18;
+
+/// `(partition, term, index)` of a `MSG_COMMITTED_ENTRY` payload; `None` when
+/// it is too short to name them.
+pub fn decode_committed_entry(payload: &[u8]) -> Option<(u16, u64, u64)> {
+    let b = payload.get(..COMMITTED_ENTRY_HDR)?;
+    Some((
+        u16::from_le_bytes([b[0], b[1]]),
+        u64::from_le_bytes([b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]]),
+        u64::from_le_bytes([b[10], b[11], b[12], b[13], b[14], b[15], b[16], b[17]]),
+    ))
+}
+
+/// One tagged proposal on `consensus.proposals_tagged`, whose payload is
+/// `[corr:u64 LE][body]`.
+pub const MSG_CLIENT_PROPOSAL: u8 = 0x10;
+
+/// Who leads, on `consensus.leader_state`: `[leader:u8][term:u64 LE]`, `leader`
+/// `LEADER_UNKNOWN` while nobody does. The port carries other messages too,
+/// which a reader skips.
+pub const MSG_LEADER_HINT: u8 = 0x09;
+pub const LEADER_UNKNOWN: u8 = 0xFF;
+
+/// The term a framed message on `consensus.leader_state` names a leader for;
+/// `None` for any other message, and while no leader is known.
+pub fn decode_leader_term(buf: &[u8]) -> Option<u64> {
+    match buf.first_chunk::<12>()? {
+        [MSG_LEADER_HINT, _, _, leader, term @ ..] if *leader != LEADER_UNKNOWN => {
+            Some(u64::from_le_bytes(*term))
+        }
+        _ => None,
+    }
+}
+
 /// Framed `MSG_PROPOSAL_ASSIGNED` on `consensus.proposal_assigned`:
 /// `[0x14][len:u16][corr:u64 LE][pid:u16][index:u64 LE][term:u64 LE]` — the
-/// term the entry was appended in (an index names an entry only with its
-/// term; a shorter, term-less form is read as such).
+/// term the entry was appended in, since an index names an entry only with its
+/// partition and term.
 pub const MSG_PROPOSAL_ASSIGNED: u8 = 0x14;
 /// Framed `MSG_PROPOSAL_REFUSED` on the same port:
 /// `[0x27][len:u16][corr:u64 LE][status:u8][leader:u8]` — the tagged proposal
@@ -1126,12 +1487,12 @@ pub const REFUSED_OUTCOME_UNKNOWN: u8 = 0x07;
 /// One message on `consensus.proposal_assigned`, decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProposalReply {
-    /// Proposal `corr` was appended at log `index`, in `term` when the
-    /// message carries it.
+    /// Proposal `corr` was appended to `partition`'s log at `index`, in `term`.
     Assigned {
         corr: u64,
+        partition: u16,
         index: u64,
-        term: Option<u64>,
+        term: u64,
     },
     /// Proposal `corr` was refused with `status` (`REFUSED_*`); `leader` is the
     /// leader the refusing node knows (0xFF none).
@@ -1149,14 +1510,17 @@ pub fn decode_proposal_reply(buf: &[u8]) -> ProposalReply {
         ]))
     };
     match buf.first() {
-        Some(&MSG_PROPOSAL_ASSIGNED) if buf.len() >= 21 => match (u64_at(3), u64_at(13)) {
-            (Some(corr), Some(index)) => ProposalReply::Assigned {
-                corr,
-                index,
-                term: u64_at(21),
-            },
-            _ => ProposalReply::Other,
-        },
+        Some(&MSG_PROPOSAL_ASSIGNED) if buf.len() >= 29 => {
+            match (u64_at(3), u64_at(13), u64_at(21)) {
+                (Some(corr), Some(index), Some(term)) => ProposalReply::Assigned {
+                    corr,
+                    partition: u16::from_le_bytes([buf[11], buf[12]]),
+                    index,
+                    term,
+                },
+                _ => ProposalReply::Other,
+            }
+        }
         Some(&MSG_PROPOSAL_REFUSED) if buf.len() >= 13 => match u64_at(3) {
             Some(corr) => ProposalReply::Refused {
                 corr,
@@ -1178,10 +1542,13 @@ pub const REFUSED_RETRY_MS: u64 = 250;
 /// What a checkpoint producer does with one reply on `proposal_assigned`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplyAction {
-    /// Its in-flight proposal was appended at this `(index, term)` while it
-    /// is staged: hand it to the barrier gate. `term` is `None` when the
-    /// assignment does not carry one (the producer stamps the term it knows).
-    Append { index: u64, term: Option<u64> },
+    /// Its in-flight proposal was appended here while it is staged: hand it to
+    /// the barrier gate.
+    Append {
+        partition: u16,
+        term: u64,
+        index: u64,
+    },
     /// Its in-flight proposal was refused: the correlation is spent (nothing
     /// will ever answer it), so it proposes again under a fresh one, no sooner
     /// than `retry_at_ms` (never 0).
@@ -1209,9 +1576,14 @@ pub fn proposal_reply_action(
     match decode_proposal_reply(buf) {
         ProposalReply::Assigned {
             corr: c,
+            partition,
             index,
             term,
-        } if c == corr && proposed && staged => ReplyAction::Append { index, term },
+        } if c == corr && proposed && staged => ReplyAction::Append {
+            partition,
+            term,
+            index,
+        },
         ProposalReply::Refused {
             corr: c, status, ..
         } if c == corr && proposed => {
@@ -1341,40 +1713,43 @@ fn agg_as_int(v: Value) -> Result<i64, AggError> {
     }
 }
 
-/// Ingest one event frame; finalized windows are delivered to `emit` as encoded
-/// output frames. Returns after the watermark-driven finalize pass.
+/// Run one of the event's programs, resolving a string it builds in `arena`.
+fn eval_event<'v>(
+    code: &'v [u8],
+    ev: &'v [Message<'v>],
+    cost: u64,
+    arena: &'v mut [u8; EVENT_SCRATCH],
+) -> Result<Value<'v>, AggError> {
+    let mut scratch = Scratch::new(arena);
+    let (off, len, framed) = match eval_scratch(code, ev, &mut scratch, cost) {
+        Ok(Value::Scratch { off, len }) => (off, len, false),
+        Ok(Value::ScratchFrame { off, len }) => (off, len, true),
+        Ok(v) => return Ok(v),
+        Err(e) => return Err(AggError::Eval(e)),
+    };
+    let Scratch { buf, .. } = scratch;
+    let buf: &'v [u8] = buf;
+    let b = buf
+        .get(off as usize..off as usize + len as usize)
+        .ok_or(AggError::Eval(EvalError::ScratchOverflow))?;
+    Ok(if framed {
+        Value::Frame(b)
+    } else {
+        Value::Bytes(b)
+    })
+}
+
+/// Ingest one event frame; every answer it causes is delivered to `emit` as an
+/// encoded output frame. An `Err` refuses the event: it moved no state, and
+/// nothing was delivered. Once the event is folded nothing fails: an answer
+/// that cannot be given whole is counted ([`AggState::emit_failures`]).
 pub fn ingest<F: FnMut(&[u8])>(
     state: &mut AggState,
     spec: &AggSpec,
     event_frame: &[u8],
     mut emit: F,
 ) -> Result<(), AggError> {
-    if spec.ops.len() > MAX_OPS {
-        return Err(AggError::TooManyOps);
-    }
-    if spec.ops.iter().filter(|o| o.kind.is_collection()).count() > 1 {
-        return Err(AggError::TooManyCollections);
-    }
-    if matches!(
-        spec.emit_trigger,
-        EmitTrigger::OnCount(0) | EmitTrigger::OnProcessing(0)
-    ) {
-        return Err(AggError::BadTrigger);
-    }
-    if spec.window_size <= 0
-        || spec.window_step < 0
-        || spec.window_step > spec.window_size
-        || spec.lateness < 0
-        || spec.correction_horizon < 0
-        || agg_panes_needed(
-            spec.window_size,
-            spec.step(),
-            spec.lateness,
-            spec.correction_horizon,
-        ) > MAX_PANES as i64
-    {
-        return Err(AggError::PaneBudget);
-    }
+    spec.check()?;
 
     // Decode the event.
     let mut fields = [Field {
@@ -1391,21 +1766,30 @@ pub fn ingest<F: FnMut(&[u8])>(
     // Everything the event is judged by — key, time, every operator's value —
     // is evaluated BEFORE any state moves: an event refused here leaves the
     // clock, the watermark and the lane table exactly as they were.
-    let key_val = eval(spec.key_code, &ev, spec.key_cost).map_err(AggError::Eval)?;
-    let (key_is_int, key_int, key_bytes): (bool, i64, &[u8]) = match key_val {
-        Value::Int(i) => (true, i, &[]),
-        Value::Uint(u) => (true, i64::try_from(u).map_err(|_| AggError::BadType)?, &[]),
-        Value::Bytes(b) | Value::Frame(b) => (false, 0, b),
-        Value::Str(s) => (false, 0, s.as_bytes()),
-        _ => return Err(AggError::BadType),
-    };
-    // Reject an over-long key — never prefix-truncate it into an alias of
-    // another key.
-    if !key_is_int && key_bytes.len() > KEY_CAP {
-        return Err(AggError::KeyTooLong);
-    }
-    let t = agg_as_int(eval(spec.time_code, &ev, spec.time_cost).map_err(AggError::Eval)?)?;
-    if t < 0 {
+    let mut arena = [0u8; EVENT_SCRATCH];
+    let mut key_buf = [0u8; KEY_CAP];
+    let (key_is_int, key_int, key_len) =
+        match eval_event(spec.key_code, &ev, spec.key_cost, &mut arena)? {
+            Value::Int(i) => (true, i, 0),
+            Value::Uint(u) => (true, i64::try_from(u).map_err(|_| AggError::BadType)?, 0),
+            v => {
+                let b = match v {
+                    Value::Bytes(b) => b,
+                    Value::Str(s) => s.as_bytes(),
+                    _ => return Err(AggError::BadType),
+                };
+                // Reject an over-long key — never prefix-truncate it into an
+                // alias of another key.
+                key_buf
+                    .get_mut(..b.len())
+                    .ok_or(AggError::KeyTooLong)?
+                    .copy_from_slice(b);
+                (false, 0, b.len())
+            }
+        };
+    let key_bytes = &key_buf[..key_len];
+    let t = agg_as_int(eval_event(spec.time_code, &ev, spec.time_cost, &mut arena)?)?;
+    if t < 0 || t.checked_add(spec.window_size).is_none() {
         return Err(AggError::BadTime);
     }
     // Per-operator: whether its filter takes this event, and if so the value it
@@ -1417,7 +1801,7 @@ pub fn ingest<F: FnMut(&[u8])>(
     while k < spec.ops.len() {
         let op = spec.ops[k];
         take[k] = op.predicate.is_empty()
-            || match eval(op.predicate, &ev, op.pred_cost).map_err(AggError::Eval)? {
+            || match eval_event(op.predicate, &ev, op.pred_cost, &mut arena)? {
                 Value::Bool(b) => b,
                 Value::Null => false,
                 _ => return Err(AggError::BadType),
@@ -1425,7 +1809,7 @@ pub fn ingest<F: FnMut(&[u8])>(
         if take[k] {
             vals[k] = match op.kind {
                 AggOp::Count => 0,
-                _ => agg_as_int(eval(op.selector, &ev, op.sel_cost).map_err(AggError::Eval)?)?,
+                _ => agg_as_int(eval_event(op.selector, &ev, op.sel_cost, &mut arena)?)?,
             };
         }
         k += 1;
@@ -1438,11 +1822,20 @@ pub fn ingest<F: FnMut(&[u8])>(
         state.max_event_time = t;
     }
     let watermark = state.max_event_time.saturating_sub(spec.lateness);
+    let rolling = match spec.emit_trigger {
+        EmitTrigger::Rolling(events) => Some(events as usize),
+        _ => None,
+    };
+    let event = event_frame;
 
     // Close what the new watermark closes BEFORE routing: the event belongs
     // only to windows ending after it, so this changes no pane's contents, and
     // the panes and lanes it frees are free for this event's windows.
-    finalize_and_gc(state, spec, watermark, &mut emit)?;
+    if rolling.is_some() {
+        release_rolling(state, spec, watermark);
+    } else {
+        finalize_and_gc(state, spec, watermark, &mut emit);
+    }
 
     // Resolve (or open) the lane for this key: a released slot first, then a
     // new one, while fewer than the ceiling are held.
@@ -1476,13 +1869,20 @@ pub fn ingest<F: FnMut(&[u8])>(
                         lane.key_len = n;
                     }
                     lane.refused_at = state.refused[refused_bucket(key_is_int, key_int, key_bytes)];
+                    if rolling.is_some() {
+                        // The key may have held a lane before, released once
+                        // its events were this old (`release_rolling`).
+                        lane.refused_at = lane
+                            .refused_at
+                            .max(watermark.saturating_sub(spec.window_size));
+                    }
                     if i == state.lane_count {
                         state.lane_count += 1;
                     }
                     Some(i)
                 }
                 _ => {
-                    state.lane_overflows += 1;
+                    state.lane_overflows = state.lane_overflows.saturating_add(1);
                     // Remember the refusal: a lane this key takes later must
                     // not answer a window holding this event as if it were
                     // all there.
@@ -1494,20 +1894,30 @@ pub fn ingest<F: FnMut(&[u8])>(
         }
     };
 
+    let key_val = if key_is_int {
+        Value::Int(key_int)
+    } else {
+        Value::Bytes(key_bytes)
+    };
+    if let Some(events) = rolling {
+        let held = match lane_idx {
+            Some(li) => keep_rolling(state, spec, events, li, t, &take, &vals),
+            None => None,
+        };
+        emit_rolling(state, spec, held, key_val, t, event, &mut emit);
+        return Ok(());
+    }
+
     // No lane: the key is answered all the same, each of its open windows
     // with its state absent, so a consumer can tell an aggregate that was
     // not kept from one that was.
     if lane_idx.is_none() {
         let mut wins = [0i64; MAX_WIN_PER_EVENT];
         let nw = windows_for(spec, t, &mut wins);
-        let key_val = if key_is_int {
-            Value::Int(key_int)
-        } else {
-            Value::Bytes(key_bytes)
-        };
         for &w in &wins[..nw] {
             if w.saturating_add(spec.window_size) > watermark {
-                emit_absent(spec, key_val, w, &mut emit)?;
+                let a = emit_absent(spec, key_val, w, Cause::partial(event), &mut emit);
+                state.answered(a);
             }
         }
     }
@@ -1524,17 +1934,17 @@ pub fn ingest<F: FnMut(&[u8])>(
             // Closed for every key once the watermark reaches its end.
             let closed = w.saturating_add(spec.window_size) <= watermark;
             if closed {
-                // Late data on a finalized window: fold a retractable correction
+                // Late data on a finalized window: fold a correction
                 // and re-emit if the pane is still retained and within horizon;
                 // otherwise drop + audit.
                 let within = t >= watermark.saturating_sub(spec.correction_horizon);
                 match state.lanes[i].find_pane(w) {
                     Some(pi) if within => {
-                        fold_pane(state, spec, i, pi, &take, &vals, true);
-                        state.corrections += 1;
-                        emit_pane(state, spec, i, pi, &mut emit)?;
+                        fold_pane(state, spec, i, pi, &take, &vals);
+                        state.corrections = state.corrections.saturating_add(1);
+                        emit_pane(state, spec, i, pi, Cause::correction(event), &mut emit);
                     }
-                    _ => state.late_drops += 1,
+                    _ => state.late_drops = state.late_drops.saturating_add(1),
                 }
             } else {
                 let pane = match state.lanes[i].find_pane(w) {
@@ -1543,6 +1953,7 @@ pub fn ingest<F: FnMut(&[u8])>(
                         // A freshly claimed slot may be reusing a reclaimed
                         // pane's cell, so reset it with the accumulators.
                         Some(pi) => {
+                            state.due = state.due.min(w.saturating_add(spec.window_size));
                             state.colls[i * MAX_PANES + pi] = Coll::empty();
                             Some(pi)
                         }
@@ -1551,29 +1962,36 @@ pub fn ingest<F: FnMut(&[u8])>(
                 };
                 match pane {
                     Some(pi) => {
-                        fold_pane(state, spec, i, pi, &take, &vals, false);
+                        fold_pane(state, spec, i, pi, &take, &vals);
                         // Explicit trigger: `Continuous` early-fires the pane's
                         // running partial every event; `OnCount(n)` fires every
                         // `n` events (resetting the pane counter). The on-close
                         // final still fires later via finalize_and_gc.
                         match spec.emit_trigger {
                             EmitTrigger::Continuous => {
-                                emit_pane(state, spec, i, pi, &mut emit)?;
+                                emit_pane(state, spec, i, pi, Cause::partial(event), &mut emit);
                             }
                             EmitTrigger::OnCount(n) => {
                                 if state.lanes[i].panes[pi].since_emit >= n {
-                                    emit_pane(state, spec, i, pi, &mut emit)?;
+                                    emit_pane(state, spec, i, pi, Cause::partial(event), &mut emit);
                                     state.lanes[i].panes[pi].since_emit = 0;
                                 }
                             }
                             // OnProcessing flushes all panes together after the
-                            // event, below — nothing per-pane here.
-                            EmitTrigger::OnProcessing(_) | EmitTrigger::OnClose => {}
+                            // event, below — nothing per-pane here. A rolling
+                            // window has no panes and was answered above.
+                            EmitTrigger::OnProcessing(_)
+                            | EmitTrigger::OnClose
+                            | EmitTrigger::Rolling(_) => {}
                         }
                     }
-                    None => state.pane_overflows += 1,
+                    None => state.pane_overflows = state.pane_overflows.saturating_add(1),
                 }
             }
+        }
+        // Every window it fell in had closed: the lane holds nothing.
+        if !state.lanes[i].panes.iter().any(|p| p.used) {
+            state.lanes[i] = Lane::empty();
         }
     }
 
@@ -1584,45 +2002,180 @@ pub fn ingest<F: FnMut(&[u8])>(
         // `period` is at least 1 (refused above otherwise); `checked_rem`
         // keeps the remainder free of a panic path all the same.
         if state.processing_clock.checked_rem(u64::from(period)) == Some(0) {
-            flush_live_panes(state, spec, &mut emit)?;
+            flush_live_panes(state, spec, &mut emit);
         }
     }
 
-    finalize_and_gc(state, spec, watermark, &mut emit)
+    Ok(())
+}
+
+/// Release every rolling lane whose events have all left the window of any
+/// event at or after the watermark. An event older than that finds them gone,
+/// so the lane it takes answers it absent (`Lane::refused_at`).
+fn release_rolling(state: &mut AggState, spec: &AggSpec, watermark: i64) {
+    let cutoff = watermark.saturating_sub(spec.window_size);
+    let n = state.lane_count;
+    for lane in state.lanes[..n].iter_mut() {
+        if lane.active && lane.panes[0].window_start <= cutoff {
+            *lane = Lane::empty();
+        }
+    }
+}
+
+/// Keep this event in its key's rolling lane `li`, in place of the oldest one
+/// when the lane already holds `events`. Letting one go marks its time
+/// (`Lane::refused_at`), so a window that may have held it answers absent.
+/// Returns the lane, or `None` when the event itself is the one let go.
+fn keep_rolling(
+    state: &mut AggState,
+    spec: &AggSpec,
+    events: usize,
+    li: usize,
+    t: i64,
+    take: &[bool; MAX_OPS],
+    vals: &[i64; MAX_OPS],
+) -> Option<usize> {
+    let width = spec.rolling_entry_words();
+    let head = &state.lanes[li].panes[0];
+    let (held, newest) = if head.used {
+        ((head.since_emit as usize).min(events), head.window_start)
+    } else {
+        (0, t)
+    };
+    let mut slot = held;
+    if held == events {
+        slot = 0;
+        let mut i = 1;
+        while i < held {
+            if state.rolling_word(li, i * width) < state.rolling_word(li, slot * width) {
+                slot = i;
+            }
+            i += 1;
+        }
+        let gone = state.rolling_word(li, slot * width).min(t);
+        // Still in this event's window: an answer lost to the bound.
+        if gone > t.saturating_sub(spec.window_size) {
+            state.coll_overflows = state.coll_overflows.saturating_add(1);
+        }
+        let lane = &mut state.lanes[li];
+        lane.refused_at = lane.refused_at.max(gone);
+        if gone == t {
+            return None;
+        }
+    }
+    let at = slot * width;
+    let mut mask = 0i64;
+    let mut v = 2;
+    for (k, op) in spec.ops.iter().enumerate() {
+        if take[k] {
+            mask |= 1 << k;
+        }
+        if op.kind != AggOp::Count {
+            state.set_rolling_word(li, at + v, if take[k] { vals[k] } else { 0 });
+            v += 1;
+        }
+    }
+    state.set_rolling_word(li, at, t);
+    state.set_rolling_word(li, at + 1, mask);
+    let head = &mut state.lanes[li].panes[0];
+    head.since_emit = held.max(slot + 1) as u32;
+    head.window_start = newest.max(t);
+    Some(li)
+}
+
+/// Answer an event of a rolling window, over the events lane `li` keeps whose
+/// time is in `(t - window_size, t]`. Absent when the event was not kept, or
+/// when its window may have held one that was not.
+fn emit_rolling<F: FnMut(&[u8])>(
+    state: &mut AggState,
+    spec: &AggSpec,
+    li: Option<usize>,
+    key: Value,
+    t: i64,
+    event: &[u8],
+    cb: &mut F,
+) {
+    let cause = Cause {
+        phase: WindowPhase::Final,
+        event: Some(event),
+    };
+    let start = t.saturating_add(1).saturating_sub(spec.window_size);
+    let li = match li {
+        Some(li) if start > state.lanes[li].refused_at => li,
+        _ => {
+            let a = emit_absent(spec, key, start, cause, cb);
+            state.answered(a);
+            return;
+        }
+    };
+    let width = spec.rolling_entry_words();
+    let held = state.lanes[li].panes[0].since_emit as usize;
+    let mut fields = [Field {
+        number: 0,
+        value: Value::Null,
+    }; MAX_OPS];
+    let mut withheld = 0u32;
+    let mut v = 2;
+    for (k, op) in spec.ops.iter().enumerate() {
+        let mut acc = Acc::init(op.kind);
+        let mut i = 0;
+        while i < held {
+            let at = i * width;
+            let et = state.rolling_word(li, at);
+            if et >= start && et <= t && state.rolling_word(li, at + 1) & (1 << k) != 0 {
+                let x = match op.kind {
+                    AggOp::Count => 0,
+                    _ => state.rolling_word(li, at + v),
+                };
+                acc.fold(op.kind, x);
+            }
+            i += 1;
+        }
+        if op.kind != AggOp::Count {
+            v += 1;
+        }
+        let value = acc.value(op.kind);
+        if value.is_none() && acc.b == ACC_OVERFLOWED {
+            withheld += 1;
+        }
+        fields[k] = Field {
+            number: (k + 1) as u32,
+            value: match value {
+                Some(x) => Value::Int(x),
+                None => Value::Null,
+            },
+        };
+    }
+    let state_msg = Message {
+        fields: &fields[..spec.ops.len()],
+    };
+    let a = emit_answer(spec, key, start, &state_msg, cause, cb);
+    state.answered(a);
+    state.arith_overflows = state.arith_overflows.saturating_add(withheld);
 }
 
 /// Emit every live (used, not-yet-finalized) pane's running partial, in stable
 /// `(lane, pane)` slot order. The deterministic OnProcessing flush; leaves pane
 /// state intact (panes still finalize on close as usual).
-fn flush_live_panes<F: FnMut(&[u8])>(
-    state: &mut AggState,
-    spec: &AggSpec,
-    emit: &mut F,
-) -> Result<(), AggError> {
+fn flush_live_panes<F: FnMut(&[u8])>(state: &mut AggState, spec: &AggSpec, emit: &mut F) {
     let mut li = 0;
     while li < state.lane_count {
         let mut pi = 0;
         while pi < MAX_PANES {
             let p = &state.lanes[li].panes[pi];
             if p.used && !p.finalized {
-                emit_pane(state, spec, li, pi, emit)?;
+                emit_pane(state, spec, li, pi, Cause::FLUSH, emit);
             }
             pi += 1;
         }
         li += 1;
     }
-    Ok(())
 }
 
-/// Fold this event's per-operator values into a lane's pane.
-///
-/// `retractable_only` marks a LATE CORRECTION to an already-finalized window.
-/// The fixed-size monoids are retractable and merge-safe, so a correction folds
-/// into them exactly. The collection operators are NOT: Distinct/TopK/Quantile
-/// are defined over a multiset that has already been reported, and folding into
-/// them after the fact would silently change a published answer with no way to
-/// retract it. So they are frozen and the skipped value is AUDITED — a result
-/// that stopped being complete says so.
+/// Fold this event's per-operator values into a lane's pane. A late correction
+/// folds like any other event: a finalized pane keeps its accumulators and its
+/// collection cell until it is reclaimed, so what it answers next is what the
+/// whole window gives, or absent when a cell could not keep every value.
 fn fold_pane(
     state: &mut AggState,
     spec: &AggSpec,
@@ -1630,19 +2183,14 @@ fn fold_pane(
     pi: usize,
     take: &[bool; MAX_OPS],
     vals: &[i64; MAX_OPS],
-    retractable_only: bool,
 ) {
     let ck = coll_op_index(spec);
     let mut k = 0;
     while k < spec.ops.len() {
         if !take[k] {
-            // Its filter skipped this event: nothing to fold or to freeze.
+            // Its filter skipped this event: nothing to fold.
         } else if Some(k) == ck {
-            if retractable_only {
-                // Non-retractable: freeze and audit rather than mutate a
-                // result that has already been emitted.
-                state.non_retractable_drops = state.non_retractable_drops.saturating_add(1);
-            } else if !state.colls[li * MAX_PANES + pi].fold(spec.ops[k].kind, vals[k]) {
+            if !state.colls[li * MAX_PANES + pi].fold(spec.ops[k].kind, vals[k]) {
                 state.coll_overflows = state.coll_overflows.saturating_add(1);
             }
         } else {
@@ -1662,36 +2210,38 @@ fn finalize_and_gc<F: FnMut(&[u8])>(
     spec: &AggSpec,
     watermark: i64,
     emit: &mut F,
-) -> Result<(), AggError> {
+) {
+    if watermark < state.due {
+        return;
+    }
     loop {
-        // Select the least (window_start, lane) pane still needing finalization.
-        let mut best: Option<(i64, usize, usize)> = None;
+        // The earliest window still to finalize, then that window in every
+        // lane, in lane order: a lane holds it in one pane at most.
+        let n = state.lane_count;
+        let Some(w) = state.lanes[..n]
+            .iter()
+            .flat_map(|l| l.panes.iter())
+            .filter(|p| p.used && !p.finalized && p.end(spec) <= watermark)
+            .map(|p| p.window_start)
+            .min()
+        else {
+            break;
+        };
         let mut li = 0;
-        while li < state.lane_count {
-            let mut pi = 0;
-            while pi < MAX_PANES {
-                let p = &state.lanes[li].panes[pi];
-                if p.used && !p.finalized && p.end(spec) <= watermark {
-                    let cand = (p.window_start, li, pi);
-                    best = match best {
-                        None => Some(cand),
-                        Some(b) if (cand.0, cand.1) < (b.0, b.1) => Some(cand),
-                        Some(b) => Some(b),
-                    };
+        while li < n {
+            if let Some(pi) = state.lanes[li].find_pane(w) {
+                if !state.lanes[li].panes[pi].finalized {
+                    emit_pane(state, spec, li, pi, Cause::FINAL, emit);
+                    state.lanes[li].panes[pi].finalized = true;
                 }
-                pi += 1;
             }
             li += 1;
         }
-        let Some((_, li, pi)) = best else { break };
-        // Finalized only once its final has been emitted: a failed emit leaves
-        // the pane open, so the next pass emits it again rather than never.
-        emit_pane(state, spec, li, pi, emit)?;
-        state.lanes[li].panes[pi].finalized = true;
     }
 
     // Reclaim finalized panes that can receive no further corrections.
     let cutoff = watermark.saturating_sub(spec.correction_horizon);
+    let mut due = i64::MAX;
     let mut li = 0;
     while li < state.lane_count {
         let mut pi = 0;
@@ -1699,6 +2249,13 @@ fn finalize_and_gc<F: FnMut(&[u8])>(
             let p = &state.lanes[li].panes[pi];
             if p.used && p.finalized && p.end(spec) <= cutoff {
                 state.lanes[li].panes[pi] = Pane::empty();
+            } else if p.used {
+                let kept = if p.finalized {
+                    spec.correction_horizon
+                } else {
+                    0
+                };
+                due = due.min(p.end(spec).saturating_add(kept));
             }
             pi += 1;
         }
@@ -1710,7 +2267,62 @@ fn finalize_and_gc<F: FnMut(&[u8])>(
         }
         li += 1;
     }
-    Ok(())
+    state.due = due;
+}
+
+/// What an answer says about its window, read as `ctx.window.phase`.
+#[derive(Clone, Copy)]
+enum WindowPhase {
+    /// `partial`: the window is still open, and may answer again.
+    Partial,
+    /// `final`: the watermark closed it, or it is a rolling window's one answer.
+    Final,
+    /// `correction`: a late event changed an answer already given.
+    Correction,
+}
+
+impl WindowPhase {
+    /// The phase's name and its length. By value: a table of names would hold
+    /// pointers, which a position-independent module cannot carry.
+    fn name(self) -> ([u8; 10], usize) {
+        match self {
+            WindowPhase::Partial => (*b"partial\0\0\0", 7),
+            WindowPhase::Final => (*b"final\0\0\0\0\0", 5),
+            WindowPhase::Correction => (*b"correction", 10),
+        }
+    }
+}
+
+/// Why an answer is emitted.
+#[derive(Clone, Copy)]
+struct Cause<'a> {
+    phase: WindowPhase,
+    /// The frame of the event this answers, read as `ctx.event`; none when the
+    /// watermark closed the window, or a periodic flush emitted it.
+    event: Option<&'a [u8]>,
+}
+
+impl<'a> Cause<'a> {
+    const FINAL: Cause<'static> = Cause {
+        phase: WindowPhase::Final,
+        event: None,
+    };
+    const FLUSH: Cause<'static> = Cause {
+        phase: WindowPhase::Partial,
+        event: None,
+    };
+    fn partial(event: &'a [u8]) -> Self {
+        Cause {
+            phase: WindowPhase::Partial,
+            event: Some(event),
+        }
+    }
+    fn correction(event: &'a [u8]) -> Self {
+        Cause {
+            phase: WindowPhase::Correction,
+            event: Some(event),
+        }
+    }
 }
 
 /// Project a lane pane's window through the emit bytecode and deliver the encoded
@@ -1724,8 +2336,9 @@ fn emit_pane<F: FnMut(&[u8])>(
     spec: &AggSpec,
     lane_idx: usize,
     pane_idx: usize,
+    cause: Cause,
     cb: &mut F,
-) -> Result<(), AggError> {
+) {
     let lane = &state.lanes[lane_idx];
     let pane = &lane.panes[pane_idx];
     let window_start = pane.window_start;
@@ -1737,7 +2350,9 @@ fn emit_pane<F: FnMut(&[u8])>(
     // The window may hold an event of this key that found no lane: absent,
     // never a short count.
     if window_start <= lane.refused_at {
-        return emit_absent(spec, key_val, window_start, cb);
+        let a = emit_absent(spec, key_val, window_start, cause, cb);
+        state.answered(a);
+        return;
     }
 
     // state message: op i -> field (i+1) = Int(value).
@@ -1778,9 +2393,41 @@ fn emit_pane<F: FnMut(&[u8])>(
     let state_msg = Message {
         fields: &state_fields[..spec.ops.len()],
     };
-    emit_ctx(spec, key_val, window_start, &state_msg, cb)?;
+    let a = emit_answer(spec, key_val, window_start, &state_msg, cause, cb);
+    state.answered(a);
     state.arith_overflows = state.arith_overflows.saturating_add(withheld);
-    Ok(())
+}
+
+/// How one answer went out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// Every field `emit` sets was computed, or absent because it copies
+    /// something absent.
+    Whole,
+    /// A field could not be computed and is absent, or the state is.
+    Short,
+    /// Nothing that encodes: not delivered.
+    Lost,
+}
+
+/// Give one answer, and say how it went: as `emit` constructs it, or with its
+/// state absent when that does not encode.
+fn emit_answer<F: FnMut(&[u8])>(
+    spec: &AggSpec,
+    key: Value,
+    window_start: i64,
+    state_msg: &Message,
+    cause: Cause,
+    cb: &mut F,
+) -> Answer {
+    match emit_ctx(spec, key, window_start, state_msg, cause, cb) {
+        Some(0) => Answer::Whole,
+        Some(_) => Answer::Short,
+        None => match emit_absent(spec, key, window_start, cause, cb) {
+            Answer::Lost => Answer::Lost,
+            _ => Answer::Short,
+        },
+    }
 }
 
 /// Answer key `key`'s window `window_start` with every operator absent: the
@@ -1791,8 +2438,9 @@ fn emit_absent<F: FnMut(&[u8])>(
     spec: &AggSpec,
     key: Value,
     window_start: i64,
+    cause: Cause,
     cb: &mut F,
-) -> Result<(), AggError> {
+) -> Answer {
     let mut state_fields = [Field {
         number: 0,
         value: Value::Null,
@@ -1805,19 +2453,26 @@ fn emit_absent<F: FnMut(&[u8])>(
     let state_msg = Message {
         fields: &state_fields[..spec.ops.len()],
     };
-    emit_ctx(spec, key, window_start, &state_msg, cb)
+    match emit_ctx(spec, key, window_start, &state_msg, cause, cb) {
+        Some(0) => Answer::Whole,
+        Some(_) => Answer::Short,
+        None => Answer::Lost,
+    }
 }
 
-/// Project `ctx = {key, state, window}` through the emit bytecode and deliver
-/// the encoded frame to `cb`.
+/// Project `ctx = {key, state, window, event}` through the emit bytecode and deliver
+/// the encoded frame to `cb`. Returns how many fields could not be computed and
+/// were left absent, or `None`, with nothing delivered, when no frame came of it.
 fn emit_ctx<F: FnMut(&[u8])>(
     spec: &AggSpec,
     key: Value,
     window_start: i64,
     state_msg: &Message,
+    cause: Cause,
     cb: &mut F,
-) -> Result<(), AggError> {
-    // window message: start=1, end=2.
+) -> Option<u32> {
+    // window message: start=1, end=2, phase=3.
+    let (phase, phase_len) = cause.phase.name();
     let window_fields = [
         Field {
             number: 1,
@@ -1827,12 +2482,16 @@ fn emit_ctx<F: FnMut(&[u8])>(
             number: 2,
             value: Value::Int(window_start.saturating_add(spec.window_size)),
         },
+        Field {
+            number: 3,
+            value: Value::Bytes(&phase[..phase_len]),
+        },
     ];
     let window_msg = Message {
         fields: &window_fields,
     };
 
-    // ctx = {1: key, 2: state, 3: window}.
+    // ctx = {1: key, 2: state, 3: window, 4: event}.
     let ctx_fields = [
         Field {
             number: 1,
@@ -1846,6 +2505,13 @@ fn emit_ctx<F: FnMut(&[u8])>(
             number: 3,
             value: Value::Msg(&window_msg),
         },
+        Field {
+            number: 4,
+            value: match cause.event {
+                Some(e) => Value::Frame(e),
+                None => Value::Null,
+            },
+        },
     ];
     let ctx = Message {
         fields: &ctx_fields,
@@ -1853,14 +2519,18 @@ fn emit_ctx<F: FnMut(&[u8])>(
 
     let params = [ctx];
     let mut builder = Builder::new();
-    match eval_full(spec.emit_code, &params, &mut builder, spec.emit_cost) {
-        Ok(EvalResult::Constructed) => {
-            let mut scratch = [0u8; 256];
-            let n = encode_frame(&builder.message(), &mut scratch).map_err(AggError::Emit)?;
-            cb(&scratch[..n]);
-            Ok(())
-        }
-        Ok(EvalResult::Scalar(_)) => Err(AggError::Emit(PipeError::NotConstructed)),
-        Err(e) => Err(AggError::Eval(e)),
-    }
+    let mut arena = [0u8; EMIT_SCRATCH];
+    let mut scratch = Scratch::new(&mut arena);
+    let unset = eval_fields(
+        spec.emit_code,
+        &params,
+        &mut builder,
+        &mut scratch,
+        spec.emit_cost,
+    )
+    .ok()?;
+    let mut frame = [0u8; EMIT_FRAME_CAP];
+    let n = encode_frame_scratch(&builder.message(), &scratch, &mut frame).ok()?;
+    cb(&frame[..n]);
+    Some(unset)
 }

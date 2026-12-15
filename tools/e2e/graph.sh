@@ -91,7 +91,7 @@ esac
 
 # A numeric param is emitted UNQUOTED: a provider's u32 decoder rejects
 # `"250"`, and which params are numeric is the provider's fact.
-BIND_NUM='orders_store,mqtt,mqtt_sink,0.1.0,PUBLISH,keepalive_s=#250;topic=orders'
+BIND_NUM='orders_store,pg,pg_client,0.1.0,,keepalive_s=#250;database=orders'
 out=$(cli graph "$eff" process bcm2712 "$BIND_NUM" 2>/dev/null)
 case "$out" in
   *"keepalive_s: 250"*) ok "a numeric param is emitted unquoted" ;;

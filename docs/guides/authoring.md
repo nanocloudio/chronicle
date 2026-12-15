@@ -20,6 +20,7 @@ plan commerce.process_order {
   message commerce.Order { id: string = 1; customer_id: string = 2; total: commerce.Money = 3; }
   message commerce.NormalizedOrder { id: string = 1; total: int = 2; }
   message commerce.Route { kind: int = 1; order_id: string = 2; }
+  message commerce.Ack { order_id: string = 1; route: int = 2; }
 
   enum AUTOMATIC = 0;
   enum MANUAL_REVIEW = 1;
@@ -30,18 +31,21 @@ plan commerce.process_order {
   transformation normalize(order: commerce.Order) -> commerce.NormalizedOrder {
     commerce.NormalizedOrder { id: order.id, total: order.total.units }
   }
-  decision route(order: commerce.Order) -> commerce.Route {
-    when order.total.units >= 1000 -> commerce.Route { kind: MANUAL_REVIEW, order_id: order.id };
+  decision route(order: commerce.NormalizedOrder) -> commerce.Route {
+    when order.total >= 1000 -> commerce.Route { kind: MANUAL_REVIEW, order_id: order.id };
     default -> commerce.Route { kind: AUTOMATIC, order_id: order.id };
   }
 
-  resource orders_store required;
+  resource orders_store required {
+    kind database;
+    operation put POST commerce.Route -> commerce.Ack;
+  }
 
-  pipeline process(order: commerce.Order) -> commerce.NormalizedOrder {
+  pipeline process(order: commerce.Order) -> commerce.Ack {
     call normalized = normalize(order);
-    call routed = route(order);
-    effect stored = @orders_store.put(normalized);
-    return normalized;
+    call routed = route(normalized);
+    effect stored = @orders_store.put(routed);
+    return stored;
   }
   entry process = process;
 }
@@ -82,7 +86,7 @@ stage         := 'call' IDENT '=' QNAME '(' [IDENT (',' IDENT)*] ')' ['else' IDE
 entry         := 'entry' IDENT '=' IDENT ';'
 aggregation   := 'aggregation' IDENT '(' IDENT ':' type ')' '->' type '{' aclause* '}'
 aclause       := 'key' EXPR ';' | 'event_time' EXPR ';'
-               | 'window' ('tumbling' INT | 'sliding' INT INT) ';'
+               | 'window' ('tumbling' INT | 'sliding' INT INT | 'rolling' INT 'events' INT) ';'
                | 'lateness' INT ';' | 'horizon' INT ';' | 'lanes' INT ';'
                | 'trigger' ('continuous' | 'count' INT | 'events' INT) ';'
                | 'operator' IDENT '=' opkind ['where' EXPR] ';' | 'emit' EXPR ';'
@@ -116,20 +120,31 @@ more than one argument (`a call takes exactly one argument`), and a `call` to an
 An `effect` names a resource the document declares (`effect 's' names resource
 'r', which the document does not declare` otherwise).
 
-They also check what flows through a pipeline, stage by stage:
+A pipeline is a straight line. The first stage reads the pipeline's parameter,
+each later stage reads the stage before it, and `return` names the last one,
+because that is how `graph` wires it. `author` and `graph` refuse any other
+shape, and check the types along the line:
 
-- a stage's argument names the pipeline's parameter or an earlier stage
-  (`stage 'd' reads 'x', which is neither the pipeline's parameter nor an
-  earlier stage`);
-- it is the type the stage reads: a call's target's input type, or the request
-  type of an effect's contract operation (`stage 'o' reads a t.Other, and 'd'
-  is a t.In`);
-- `return` names the parameter or a stage of the pipeline's result type
-  (`pipeline 'process' yields a t.In, and returns 'n', a t.Other`).
+- `stage 'b' reads 'r', and is handed 'a'; a pipeline is a straight line`;
+- `pipeline 'process' returns 'a', and ends at 'b'; a pipeline is a straight
+  line`;
+- a stage is handed the type it reads, its target's input type or the request
+  type of an effect's operation (`stage 'o' reads a t.Other, and 'd' is a
+  t.In`);
+- the last stage yields the pipeline's result type (`pipeline 'process' yields
+  a t.In, and returns 'n', a t.Other`).
 
-A stage yields its target's output type, and an effect its operation's
-response type. An effect on a resource without a contract says neither, so
-nothing that flows into or out of it is compared.
+A stage yields its target's output type, and an effect its operation's response
+type. A value a later stage needs travels in the records between: give the
+message a field for it. (A failure route, below, is the one way past a stage.)
+
+An effect's answer may hold less than its type. A publish answers with no body,
+and a provider that refuses a request answers with a status alone, so the fields
+of the response type are then absent. Read one with `has(...)` where that
+matters.
+
+An effect's `@name` is a plain identifier, so give a resource that a pipeline
+asks a name without dots. A dotted one can only be declared.
 
 A resource `kind` is one of `listener`, `subscription`, `stream`, `upstream`,
 `publisher`, `database`, `state_backend`, `discovery`, `identity`, `secret` or
@@ -148,6 +163,26 @@ A missing clause is `a required clause is missing`. The types `double` and
 `float` are refused (`unsupported type (no double/float scalar)`), and a
 declaration the grammar does not name is `unknown declaration` at its line and
 column.
+
+## Types
+
+A body is checked against the types its document declares, and one that does
+not fit is refused with its place (`it is string where int is wanted for field
+'total' at line 12 column 20`):
+
+- a field takes a value of its declared type, and an `expression` or a
+  construction yields the type it declares. `int` and `uint` stand for each
+  other, and a `string` may fill a `bytes` field; nothing else converts
+  (`string(x)` does, for text);
+- a comparison is between two integers, two bools, or two strings or bytes
+  (`operands of different kinds do not compare`);
+- a `when`, a `where` and a guard are `bool`. A `bool` field stands as a
+  condition by itself.
+
+A `uint` past the largest `int` cannot cross a record, whose integers are
+signed.
+
+## Decisions
 
 A decision's rules take precedence in declaration order: the first whose `when`
 holds wins.
@@ -310,7 +345,7 @@ resource orders_store required {
 pipeline process(o: t.Order) -> t.Order {
   call stamped = stamp(o);
   effect stored = @orders_store.put(stamped);
-  return stamped;
+  return stored;
 }
 ```
 
@@ -318,12 +353,13 @@ pipeline process(o: t.Order) -> t.Order {
 digest beside the others, and the Plan references it. It refuses an effect that
 names no operation of the contract, an operation whose method is neither
 `PUBLISH` nor an HTTP method asking a call, and an operation declared twice;
-`graph` refuses the same. A resource without
-a body has no contract, and an effect on it may name any operation.
+`graph` refuses the same. An effect needs a contract: on a resource declared
+without a body it is refused (`effect 's' asks resource 'store', which has no
+contract; declare its kind and operations`).
 
 When `graph` binds the effect, a binding that leaves its method field empty
 takes the operation's method, and one that states a different method is
-refused. Without a contract the binding must state its method.
+refused.
 
 An operation's request and response types are messages the document declares
 (`resource 'store' operation 'put' carries t.Nope, which the document does not
@@ -350,16 +386,19 @@ aggregation customer_totals(order: commerce.Order) -> commerce.CustomerTotal {
   key order.customer_id;
   event_time order.created_at;
   window tumbling 100;          // or: window sliding <size> <step>;
+                                // or: window rolling <size> events <n>;
   lateness 200;                 // watermark lateness allowance (ms)
   horizon 300;                  // correction horizon (ms): a late event within
-                                // it re-folds into its closed window, which
+                                // it folds into its closed window, if its key
+                                // already has an event there, and the window
                                 // emits a correction
   lanes 16;                     // keys held at once, at most the target's
-                                // (16; 4 on rp2040); a key that finds every
-                                // lane held is answered absent
+                                // (128; 16 on rp2350, 4 on rp2040); a key
+                                // that finds every lane held is answered
+                                // absent
   trigger count 10;             // also emit the running partial every 10th
                                 // event of a pane; omitted, a window emits
-                                // once, at close
+                                // at close, and for each correction
   operator order_count = count;
   operator gross_total = sum(order.total.units);
   operator big_orders = count where order.total.units >= 1000;
@@ -373,7 +412,18 @@ aggregation customer_totals(order: commerce.Order) -> commerce.CustomerTotal {
 `key`, `event_time`, and operator selectors are checked over the input parameter.
 The `emit` construction is checked over a synthesised emit context, `ctx`:
 `ctx.key` (the partition key), `ctx.state.<operator>` (each operator's output, in
-declaration order), and `ctx.window.start` / `ctx.window.end`. Operator kinds:
+declaration order), `ctx.window.start` / `ctx.window.end`, `ctx.window.phase`
+and `ctx.event`.
+
+`ctx.window.phase` says what the answer is: `"partial"` (the window is still
+open and may answer again), `"final"` (the watermark closed it) or
+`"correction"` (a late event changed an answer already given). `ctx.event` is
+the input event the answer is for, so an answer can carry the event's own
+fields (`payment_id: ctx.event.payment_id`). A close and a periodic flush
+(`trigger events N`) answer no one event: there `ctx.event` is absent, and so
+is every field read from it.
+
+Operator kinds:
 `count` (no selector), `sum`/`avg`/`min`/`max`/`distinct` `(<selector>)`, and
 `topk`/`quantile` `(<n>, <selector>)`: `topk`'s `n` is the number of largest
 values summed, 1..=65535; `quantile`'s is a permille, 0..=1000. An aggregation
@@ -383,8 +433,34 @@ a single collection cell.
 An operator's `where` filter is a bool over the input parameter: the operator
 folds an event only when it is true. False and unknown (it read an absent
 field) skip that operator alone; the others still fold the event. A `min`,
-`max` or `avg` that took no event in a window is null in `ctx.state`. Without
-a `horizon`, an event whose window has already closed is dropped and counted.
+`max` or `avg` that took no event in a window is null in `ctx.state`.
+
+An event whose window has already closed corrects that window when it is within
+the `horizon` and its key already has an event there: every operator folds it,
+and the window emits again. Any other event for a closed window is dropped and
+counted (`late_drops`), as is every one when there is no `horizon`. The
+watermark follows the latest event time seen, so one event far in the future
+closes every window before it.
+
+Types and sizes:
+
+- `key` is an `int`, `uint`, `string` or `bytes`, and `ctx.key` has that type. A
+  string or bytes key holds at most 48 bytes.
+- `event_time` and the selectors are integers. An event time is zero or more,
+  and a window's end after it must fit an `int`.
+- A key, time, selector or filter may each build up to 128 bytes of strings.
+- `distinct` and `quantile` hold up to 16 values a window (4 on rp2040); with
+  more, the operator is absent. `topk` is exact while `k` is within that number.
+- An answer holds at most 256 bytes (128 on rp2350 and rp2040). A larger one
+  goes out with its `ctx.state` absent, and one that is too large even then is
+  not delivered. A field whose value faults is left absent. All three are
+  counted in `emit_failures`.
+
+An event whose key, time, selector or filter faults, or whose key, time or
+selector reads an absent field, is refused whole: no operator folds it, and it
+is counted in `inputs_failed`. A selector runs only on the events its filter
+takes, so a field an event may lack is filtered on: `sum(o.tip) where
+has(o.tip)`.
 
 Each lane holds a fixed number of window panes (8; 4 on rp2040). A lane needs
 `ceil((size + lateness + horizon) / step)` of them at once (a tumbling
@@ -404,6 +480,44 @@ absent, so a consumer can tell an aggregate that was not kept from one that
 was. A lane the key takes later answers absent for every window that may hold
 an event it never folded. Read an aggregate with `has(...)` where a missing
 one must not pass, as in `when !has(w.n) -> …`.
+
+An instance's whole state is checkpointed as one record of at most 61,440
+bytes (40,960 on rp2350, 4,096 on rp2040). A definition whose lanes could hold
+more is refused the same way: 128 lanes of a tumbling window with no lateness
+or horizon always fit, and of a sliding window of 8 panes with two operators; more operators or a collection
+operator there means fewer lanes.
+
+`window rolling <size> events <n>` answers each event once, over its key's
+events in `(t - size, t]`, where `t` is the event's time: exact to the
+millisecond, with no alignment and no step.
+
+```
+aggregation recent(p: payments.Payment) -> payments.Recent {
+  key p.customer_id;
+  event_time p.timestamp_ms;
+  window rolling 60000 events 16;
+  lanes 128;
+  operator n = count;
+  operator total = sum(p.amount_minor);
+  emit payments.Recent { payment_id: ctx.event.payment_id,
+    n: ctx.state.n, total: ctx.state.total };
+}
+```
+
+A lane keeps its key's latest `n` events. When a window may have held an event
+that was let go, the answer's `ctx.state` is absent; it is never a short count.
+Choose `n` above the most events a rule needs to see: a rule that rejects on
+more than three needs four or more, and a burst past `n` is answered absent,
+which `when !has(w.n)` catches. A lane has room for
+`256 / (2 + operators other than count)` events (48 in place of 256 on rp2040),
+and the checkpoint bound above covers `n` as well: 16 events of one sum fit 128
+lanes, 64 events fit 36.
+
+The answer is over the events that have arrived. An event up to `lateness`
+behind the latest one finds its key's history, and is answered over its own
+window; one further behind may be answered absent. Answers already given are
+not revised, so a rolling window takes no `horizon`, and no `trigger`. Its
+operators are `count`, `sum`, `avg`, `min` and `max`.
 
 `trigger` adds early emissions to the close emission, which always fires:
 `continuous` emits the running partial of every window an event touches,

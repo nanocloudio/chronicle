@@ -67,11 +67,16 @@ A program is terminated by `ser::FINISH`.
 
 Values reach the stack the same way the expression VM loads them
 (`LOAD_PARAM`/`GET_FIELD`), so a codec inherits the evaluator's field access
-without a second mechanism.
+without a second mechanism. The evaluator's constants and integer arithmetic are
+available too.
+
+A value an encode program writes must be there: `VAL`, `INT`, `PAD` or `LEN` of
+an absent field fails the record.
 
 ## Decode programs (`rd`): bytes to record
 
-A program is terminated by `op::FINISH_MSG`.
+A program is terminated by `op::FINISH_MSG`. `PUSH_STR` (a constant),
+`STORE_LOCAL` and `LOAD_LOCAL` are the evaluator's and work here too.
 
 | opcode | operands | effect |
 |---|---|---|
@@ -88,7 +93,7 @@ A program is terminated by `op::FINISH_MSG`.
 | `H2MSG` | — | walk HTTP/2 frames to DATA; push its gRPC message |
 | `PBFIELD` | `n:u32` | pop a protobuf message, push field `n` (absent → null) |
 | `FIELD` | `n:u8` | pop a Chronicle record frame, push field `n` (absent → null) |
-| `JSONAT` | — | pop a path, pop a document, push the value there (absent → null): the path is data |
+| `JSONAT` | — | pop a path, pop a document, push the value there (absent → null): the path is data. A string comes back as it is written in the document, its escapes undecoded |
 | `JSONDEF` | — | pop raw, pop a path, pop a document, push it with `"key":raw` inserted where the path (`k` or `parent.k`) has nothing; built in scratch |
 | `PCTDEC` | — | pop a value, push it URL-decoded as a query string is (`%XX`, `+` → space); built in scratch |
 | `BEFORE` | `len:u16`, bytes | pop a value, push the part before the first occurrence (the whole value if absent) |

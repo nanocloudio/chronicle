@@ -17,13 +17,13 @@ modules_ready || { no plan-aggregation "fluxor modules build failed"; finish; ex
 hex_of() { python3 -c 'import sys;print(open(sys.argv[1],"rb").read().hex())' "$1"; }
 mkdir -p "$E2E_GEN"
 
-# Lower a document with the CLI applet, then build the graph it emits. Each
+# Lower a document with the CLI applet (its entry `totals`, or $3), then build the graph it emits. Each
 # build replaces the image `run_text` runs, so the applet is rebuilt first.
 lower() {
   local yaml=$E2E_GEN/plan-agg-$1-$E2E_RUN.yaml
   build_graph packaging/applet/chronicle/linux.yaml || { no plan-aggregation "cli build"; return 1; }
   printf '%s' "$2" > "$yaml.plan"
-  run_text "" 10 -- graph "$(hex_of "$yaml.plan")" totals linux > "$yaml" 2>/dev/null
+  run_text "" 10 -- graph "$(hex_of "$yaml.plan")" "${3:-totals}" linux > "$yaml" 2>/dev/null
   grep -q '^target:' "$yaml" || { no plan-aggregation "$1 did not lower: $(head -1 "$yaml")"; return 1; }
   build_graph "$yaml" || { no plan-aggregation "$1 graph build"; return 1; }
 }
@@ -58,6 +58,34 @@ if lower count "${DOC/    lanes 64;/    lanes 64;
     "$first$first"*) ok "a plan's count trigger emits the running partial before the close" ;;
     *) no plan-aggregation "count trigger: got=$got" ;;
   esac
+fi
+
+# A rolling window answers every event once, over the 60 s up to it, with the
+# event's own id. The fourth payment, 59.999 s after the first, is refused; the
+# fifth, at 60.001 s, has only the last three in its window and itself, so it is
+# refused too; the sixth, a minute on, is alone and passes.
+if lower rolling "$(cat examples/authoring/rolling_rule.plan)" screen; then
+  events=$(python3 - <<'PY'
+import struct
+def s(n, v): b = v.encode(); return bytes([n, 0]) + struct.pack("<H", len(b)) + b
+def i(n, v): return bytes([n, 1, 8, 0]) + struct.pack("<q", v)
+for k, t in enumerate([0, 10, 20, 59999, 60001, 120002]):
+    print((bytes([4]) + s(1, f"p{k}") + s(2, "alice") + i(3, 100) + i(4, t)).hex(), end="")
+PY
+)
+  got=$(run_hex "$events" 6 | python3 -c '
+import struct, sys
+b, p = bytes.fromhex(sys.stdin.read().strip()), 0
+while p < len(b):
+    n, p, out = b[p], p + 1, []
+    for _ in range(n):
+        ty, ln = b[p + 1], struct.unpack("<H", b[p + 2:p + 4])[0]
+        v = b[p + 4:p + 4 + ln]; p += 4 + ln
+        out.append(v.decode() if ty == 0 else str(struct.unpack("<q", v)[0]))
+    print(":".join(out), end=" ")')
+  want="p0:1:approve p1:2:approve p2:3:approve p3:4:reject p4:4:reject p5:1:approve "
+  [ "$got" = "$want" ] && ok "a plan's rolling window answers each event once, exactly and by its id" \
+    || no plan-aggregation "rolling: got=$got"
 fi
 
 finish

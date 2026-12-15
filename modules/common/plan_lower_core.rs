@@ -186,9 +186,12 @@ pub fn split_qname(qualified: &[u8]) -> (&[u8], &[u8]) {
 /// The `emit` expression does not read the input event — it reads a `ctx`
 /// message the engine builds from the finished window: the partition key, one
 /// int field per operator (numbered in operator order, matching the engine's
-/// state layout), and the window bounds. Those three messages do not appear in
+/// state layout), the window's bounds and phase, and the event the answer is
+/// for. Those three messages do not appear in
 /// the document, so they are synthesized here, named after the aggregation so
 /// two aggregations in one plan cannot collide.
+///
+/// `key` is the type the aggregation's key comes to, which `ctx.key` has.
 ///
 /// `base_len` is the length of the schema text already in `out`; the context is
 /// appended after it, in a fixed order (State, Window, EmitCtx).
@@ -197,6 +200,7 @@ pub fn plan_agg_emit_schema(
     agg: &AggregationDecl,
     arena: &PlanArena,
     package: &[u8],
+    key: &CTy,
     out: &mut [u8],
     base_len: usize,
 ) -> Result<usize, LowerDocError> {
@@ -225,11 +229,20 @@ pub fn plan_agg_emit_schema(
     }
     p = put(out, p, b"};")?;
 
-    p = emit_fq(p, out, b".Window{start:int@1,end:int@2};")?;
+    p = emit_fq(p, out, b".Window{start:int@1,end:int@2,phase:str@3};")?;
 
-    p = emit_fq(p, out, b".EmitCtx{key:str@1,state:")?;
+    p = emit_fq(p, out, b".EmitCtx{key:")?;
+    p = match key {
+        CTy::Int => put(out, p, b"int")?,
+        CTy::Uint => put(out, p, b"uint")?,
+        CTy::Bytes => put(out, p, b"bytes")?,
+        _ => put(out, p, b"str")?,
+    };
+    p = put(out, p, b"@1,state:")?;
     p = emit_fq(p, out, b".State@2,window:")?;
-    p = emit_fq(p, out, b".Window@3};")?;
+    p = emit_fq(p, out, b".Window@3,event:")?;
+    p = put(out, p, agg.input_type.of(src))?;
+    p = put(out, p, b"@4};")?;
     Ok(p)
 }
 

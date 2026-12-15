@@ -3,7 +3,7 @@
 # The aggregation definition is NOT baked — the `ir` param (hex) is a serialized
 # container carrying window/step/lateness/lanes/correction_horizon + the key/
 # event_time/emit programs + the operator set (sliding windows, out-of-order
-# events, and retractable corrections are all supported). One aggregation binary
+# events, and corrections are all supported). One aggregation binary
 # runs any Aggregation, chosen by param — shipped as checked IR the engine
 # lowers at load (`lower_def`), re-deriving each program's cost rather than
 # trusting it. Regenerate on device (tools/e2e/cli.sh does, and pins the result):

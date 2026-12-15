@@ -188,6 +188,10 @@ and allocation-free:
 - **Windows**: tumbling and sliding, panes aligned by size and step. Several
   panes are open per lane at once, so an out-of-order event lands in the
   correct window.
+- **Rolling windows**: one answer per event, over its key's events in the
+  `size` up to and including it. A lane keeps the key's latest N events in the
+  memory its panes would take, and an event let go marks its time, so a window
+  that may have held it answers absent.
 - **Watermark**: `max_event_time − lateness`. A pane finalises when its end
   falls at or below the watermark.
 - **Lanes**: bounded keyed cardinality, counted in keys held at once. A lane
@@ -197,32 +201,51 @@ and allocation-free:
   state absent. The key's bucket in a small refusal record keeps the event's
   time, so a lane the key takes later emits absent for any window that may
   hold the refused event.
-- **Pane budget**: a lane holds `MAX_PANES` panes, and a definition needing
-  more than `ceil((size + lateness + horizon) / step)` of them is refused at
-  load. Panes the new watermark closes are finalised and reclaimed before an
+- **Pane budget**: a lane holds `MAX_PANES` panes, and a definition needs
+  `ceil((size + lateness + horizon) / step)` of them. One that needs more than
+  a lane holds is refused at load. Panes the new watermark closes are finalised and reclaimed before an
   event is routed, so within the budget an event always finds its panes.
-- **Fixed-size operators**: `Count`, `Sum`, `Min`, `Max` and `Avg`, each
-  retractable.
+- **Fixed-size operators**: `Count`, `Sum`, `Min`, `Max` and `Avg`.
 - **Corrections**: a late event within `correction_horizon` folds into its
-  finalised, still-retained pane and re-emits it; beyond the horizon it is
-  dropped.
+  finalised pane and emits it again, whatever the operator. It needs that pane:
+  an event past the horizon, or the first its key has in a window already
+  closed, is dropped (`late_drops`).
 - **Emit**: the finished state is projected through checked-CEL bytecode over a
-  synthesised `ctx = {key, state, window}` message.
+  synthesised `ctx = {key, state, window, event}` message: the window carries
+  its phase (partial, final or correction), and `event` is the event the answer
+  is for, when there is one. A field of the answer whose value faults is left
+  absent. An answer larger than `EMIT_FRAME_MAX` goes out with its state absent,
+  and one whose key alone is too large is not delivered (`outputs_failed`). All
+  are counted in `emit_failures`, and none holds back the event or the state.
+- **Refused events**: an event the engine cannot place (a key, time, selector or
+  filter that faults, a key over 48 bytes, an absent or negative time) changes
+  nothing and is counted in `inputs_failed`.
+- **Checkpoint**: the whole state as one record, resumed from through the
+  `state` param. A definition whose lanes could hold more than one record
+  carries is refused at load. The checkpoint names the definition it was taken
+  under (window, lateness, key, event time and operators) and resumes no other,
+  nor one that holds more lanes than the definition allows. It ends in a
+  checksum, so a damaged one is refused and the instance faults rather than start
+  empty; the checksum does not show who wrote it. It holds no input position: whoever replays the input after a restore must
+  resume it after the last event the checkpoint took, or events count twice.
+
+An instance can also put its checkpoints in a replicated log. With
+`proposal_out` wired to clustor's consensus, it takes no event until its starting
+state is committed, then proposes a checkpoint every `checkpoint_every` events.
+One log entry carries at most 2,048 bytes, so a larger state faults at the start
+and is later not proposed, counted in `proposals_refused`. The instance does not
+learn whether a later proposal committed, and nothing reads one back from the
+log: a restart resumes from the `state` param, which the deployment supplies.
 
 `Distinct`, `TopK` and `Quantile` run on device too. They fold a bounded sorted
 cell drawn from a fixed pool indexed by a derived `(lane, pane)` slot, so they
 cost no state in a deployment that uses only the fixed-size operators. TopK's `k` and
 Quantile's permille travel in the container with the operator. TopK stays exact
-past the cell ceiling, because it evicts the smallest value, which it would
-have discarded anyway. A Distinct or Quantile cell that saturates has no exact
+past the cell ceiling while `k` is within it, because it evicts the smallest
+value, which it would have discarded anyway. A Distinct or Quantile cell that saturates has no exact
 value: its value is emitted absent and the loss counted in `coll_overflows()`,
 never passed off as exact. A Count, Sum or Avg that overflows i64 is emitted
 absent the same way, counted in `arith_overflows()`.
-
-The collection operators are not retractable: a late correction within the
-horizon folds the monoids but freezes a collection cell, and the refusal is
-counted in `non_retractable_drops()`. Folding late data into a Distinct would
-make the result depend on arrival order.
 
 ## Param-driven execution
 

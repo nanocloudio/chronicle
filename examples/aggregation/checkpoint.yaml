@@ -8,7 +8,7 @@
 #   # feed one event; the snapshot bytes appear on stdout after the build log:
 #   printf '\x03\x01\x00\x05\x00alice\x02\x01\x08\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x03\x01\x08\x00\x64\x00\x00\x00\x00\x00\x00\x00' \
 #     | fluxor run examples/aggregation/checkpoint.yaml | xxd | tail
-#   # -> a snapshot: [ver=1][max_event_time=10][counters][nlanes=1][alice lane…]
+#   # -> a snapshot: [ver][capacities][definition][max_event_time=10][counters][refusals][nlanes=1][alice lane…]
 target: linux
 tick_us: 100
 platform:

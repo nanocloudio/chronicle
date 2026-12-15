@@ -75,6 +75,9 @@ pub fn append_celc_err(out: &mut [u8], at: usize, e: CelcErr) -> usize {
         E::NotAMessage { .. } => append(out, at, b"selected into a non-message"),
         E::NotBool => append(out, at, b"operand is not bool"),
         E::NotInteger => append(out, at, b"operand is not integer"),
+        E::NotComparable => append(out, at, b"operands of different kinds do not compare"),
+        E::FieldType { want, got, .. } => append_type_clash(out, at, want, got, b" for field"),
+        E::ResultType { want, got } => append_type_clash(out, at, want, got, b""),
         E::NestedConstruction => append(out, at, b"nested construction"),
         E::Depth => append(out, at, b"expression too deep"),
         E::Capacity => append(out, at, b"input too large"),
@@ -88,6 +91,29 @@ pub fn append_celc_err(out: &mut [u8], at: usize, e: CelcErr) -> usize {
             b"reserved field number (240..=255) used other than as its fixed type",
         ),
     }
+}
+
+/// `it is <got> where <want> is wanted<what>`, by type code.
+fn append_type_clash(out: &mut [u8], at: usize, want: u8, got: u8, what: &[u8]) -> usize {
+    let name = |out: &mut [u8], at: usize, code: u8| match code {
+        0 => append(out, at, b"int"),
+        1 => append(out, at, b"uint"),
+        2 => append(out, at, b"bool"),
+        3 => append(out, at, b"string"),
+        4 => append(out, at, b"bytes"),
+        5 => append(out, at, b"a message"),
+        _ => append(out, at, b"int, string or bytes"),
+    };
+    let mut p = append(out, at, b"it is ");
+    p = if want == 5 && got == 5 {
+        append(out, p, b"another message")
+    } else {
+        name(out, p, got)
+    };
+    p = append(out, p, b" where ");
+    p = name(out, p, want);
+    p = append(out, p, b" is wanted");
+    append(out, p, what)
 }
 
 pub fn put_prog(cont: &mut [u8], w: &mut usize, code: &[u8], cost: u64) -> bool {
@@ -217,19 +243,21 @@ pub fn append_release_reason(out: &mut [u8], at: usize, e: ReleaseError) -> usiz
 }
 
 pub const MAX_ARGV: usize = 24;
-pub const MAX_SET: usize = 8;
+/// Items one comma-separated argument lists: as many as the artefacts a plan
+/// seals, so `activate` can be told of every one.
+pub const MAX_SET: usize = MAX_ART;
+/// Artefacts one document seals.
+pub const MAX_ART: usize = 24;
 
 /// The compile work buffers one `.plan` artefact is assembled in: the
 /// container, the lowered code, and the digest-free encoding the two-pass
 /// seal needs. All three live in module STATE (`chronicle_cli::State`), never
 /// on the PIC stack, so the bound costs state rather than a frame.
-///
-/// Sized for the largest artefact kind, which is a decision: a packed
-/// container grows with its arms, and the shipping examples measure 74-138
-/// bytes per arm depending on how many fields the result constructs. A full
-/// `MAX_RULE` table is therefore ~4.5 KB at the richer end, so 16 KiB leaves
-/// the arm count as the bound an author meets rather than the buffer.
 pub const BIN_BUF: usize = 16384;
+/// The largest artefact `author` seals: a decision holds its container's
+/// bytecode and the source of every arm beside it, so three times the largest
+/// container an engine loads.
+pub const SEAL_BUF: usize = 3 * MAX_CONTAINER_BIN_FULL;
 
 /// The authoring buffer must be able to assemble anything a runtime engine will
 /// accept. Stated as an assertion because the two numbers live in different
@@ -254,7 +282,7 @@ const _: () = assert!(BIN_BUF >= MAX_CONTAINER_BIN_FULL);
 /// machine's arm count follows its states rather than its author's restraint:
 /// a lifecycle with a handful of states, each with an entry and an exit
 /// condition, reaches the twenties without padding. 32 is that shape with
-/// headroom, and the arms live in `RuleCode` in module state, so the bound
+/// headroom, and the arms' programs live in a [`CodePool`], so the bound
 /// costs state and not a PIC frame.
 pub const MAX_RULE: usize = 32;
 
@@ -321,35 +349,50 @@ fn stage_calls_expression(out: &mut [u8], target: &[u8]) -> (usize, i32) {
     )
 }
 
-/// Bytecode one arm's `when` or result program may compile to.
-///
-/// 512 bytes because the long arm is not the predicate but the result: a
-/// pass-through arm in a chained decision constructs every field of its
-/// record, and a predicate testing a discriminant against several values
-/// compiles longer than one testing it against a single value.
-pub const RULE_CODE: usize = 512;
+/// Bytecode the programs of one declaration may compile to together: as much
+/// as the largest container an engine loads, so `author` seals whatever `graph`
+/// lowers.
+pub const CODE_POOL: usize = 2 * MAX_CONTAINER_BIN_FULL;
 
-/// The per-rule compile buffers, in module state (`2 * MAX_RULE * RULE_CODE`
-/// = 32 KiB) rather than on the stack, which is why raising the bound costs
-/// state and not a PIC frame.
-pub struct RuleCode {
-    pub wcode: [[u8; RULE_CODE]; MAX_RULE],
-    pub ocode: [[u8; RULE_CODE]; MAX_RULE],
+/// Where one declaration's programs are compiled, end to end. In module state,
+/// not on the stack, so the bound costs state and not a PIC frame.
+pub struct CodePool {
+    pub buf: [u8; CODE_POOL],
 }
 
-impl RuleCode {
+impl CodePool {
     pub const fn new() -> Self {
         Self {
-            wcode: [[0u8; RULE_CODE]; MAX_RULE],
-            ocode: [[0u8; RULE_CODE]; MAX_RULE],
+            buf: [0u8; CODE_POOL],
         }
     }
 }
 
-impl Default for RuleCode {
+impl Default for CodePool {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A program in a [`CodePool`]: where it begins and its length.
+type PoolSpan = (usize, usize);
+
+fn in_pool(pool: &[u8], (at, len): PoolSpan) -> &[u8] {
+    pool.get(at..at + len).unwrap_or(&[])
+}
+
+/// `error:` for an artefact that did not seal. Its declaration has compiled,
+/// so what is left is its size.
+fn seal_refused(out: &mut [u8], name: &[u8]) -> (usize, i32) {
+    let mut p = append(out, 0, b"error: '");
+    p = append(out, p, name);
+    p = append(
+        out,
+        p,
+        b"' is too large to seal: an artefact holds at most ",
+    );
+    p = append_u32(out, p, SEAL_BUF as u32);
+    (append(out, p, b" bytes\n"), 1)
 }
 
 pub fn print_digest(out: &mut [u8], d: &[u8; 32]) -> (usize, i32) {
@@ -477,17 +520,37 @@ pub enum CompileWhy {
     NotBool,
 }
 
-/// Compile one CEL body against a schema+params into flat IR, then lower it to
-/// bytecode. Returns `(bytecode_len, cost_bound)`.
+/// Compile one CEL body, which must come to `want`, against a schema+params
+/// into flat IR, then lower it to bytecode. Returns `(bytecode_len, cost_bound)`.
 pub fn compile_one(
     schema: &[u8],
     params: &[u8],
     body: &[u8],
+    want: Want,
     ir: &mut [u8],
     code: &mut [u8],
 ) -> Result<(usize, u64), CompileWhy> {
-    let ilen = celc_compile_auto(schema, params, body, ir).map_err(CompileWhy::Celc)?;
-    lower_flat(&ir[..ilen], code).map_err(CompileWhy::Lower)
+    let (n, cost, _) = compile_typed(schema, params, body, want, ir, code)?;
+    Ok((n, cost))
+}
+
+/// [`compile_one`], and the type the body came to.
+fn compile_typed(
+    schema: &[u8],
+    params: &[u8],
+    body: &[u8],
+    want: Want,
+    ir: &mut [u8],
+    code: &mut [u8],
+) -> Result<(usize, u64, CTy), CompileWhy> {
+    let (n, ty) = celc_compile_as(schema, params, body, want, ir).map_err(CompileWhy::Celc)?;
+    let (len, cost) = lower_flat(&ir[..n], code).map_err(CompileWhy::Lower)?;
+    Ok((len, cost, ty))
+}
+
+/// The type a document's declaration names, as the compiler names it.
+fn declared<'t>(src: &'t [u8], ty: Span) -> Want<'t> {
+    Want::Type(schema_type_name(ty.of(src)))
 }
 
 /// [`compile_one`] for a predicate: the body must type-check to a bool, or it is
@@ -565,38 +628,36 @@ pub fn agg_ir_container(
     let mut params = [0u8; 256];
     let plen = plan_params_text(src, ag.param_name, ag.input_type, &mut params)
         .map_err(|_| AggIrError::TooLarge)?;
-    // `emit` reads `ctx`, whose type is synthesized from the operator set.
-    let elen = plan_agg_emit_schema(src, ag, arena, pkg, schema, slen)
-        .map_err(|_| AggIrError::TooLarge)?;
-    let mut eparams = [0u8; 256];
-    let eplen =
-        plan_agg_emit_params(src, ag, pkg, &mut eparams).map_err(|_| AggIrError::TooLarge)?;
 
-    // Each program's IR lands in `ir` end to end; `spans` says where.
-    let mut used = 0usize;
-    let mut compile =
-        |body: &[u8], emit: bool, filter: bool| -> Result<(usize, usize), CompileWhy> {
-            let dst = ir
-                .get_mut(used..)
-                .ok_or(CompileWhy::Lower(LowerError::Overflow))?;
-            let n = if filter {
-                compile_bool_ir(&schema[..slen], &params[..plen], body, dst)?
-            } else if emit {
-                celc_compile_auto(&schema[..elen], &eparams[..eplen], body, dst)
-                    .map_err(CompileWhy::Celc)?
-            } else {
-                celc_compile_auto(&schema[..slen], &params[..plen], body, dst)
-                    .map_err(CompileWhy::Celc)?
-            };
-            let span = (used, n);
-            used += n;
-            Ok(span)
+    // Each program's IR lands in `ir` end to end; `spans` says where. `None`
+    // asks for a filter, a bool.
+    fn compile(
+        (schema, params): (&[u8], &[u8]),
+        body: &[u8],
+        want: Option<Want>,
+        ir: &mut [u8],
+        used: &mut usize,
+    ) -> Result<((usize, usize), CTy), CompileWhy> {
+        let dst = ir
+            .get_mut(*used..)
+            .ok_or(CompileWhy::Lower(LowerError::Overflow))?;
+        let (n, ty) = match want {
+            None => (compile_bool_ir(schema, params, body, dst)?, CTy::Bool),
+            Some(want) => {
+                celc_compile_as(schema, params, body, want, dst).map_err(CompileWhy::Celc)?
+            }
         };
-    let key = compile(ag.key.of(src), false, false).map_err(|w| body_err(b"the key", w, ag.key))?;
-    let time = compile(ag.event_time.of(src), false, false)
+        let span = (*used, n);
+        *used += n;
+        Ok((span, ty))
+    }
+    let mut used = 0usize;
+    let int = Some(Want::Type(b"int"));
+    let event = (&schema[..slen], &params[..plen]);
+    let (key, key_ty) = compile(event, ag.key.of(src), Some(Want::Key), ir, &mut used)
+        .map_err(|w| body_err(b"the key", w, ag.key))?;
+    let (time, _) = compile(event, ag.event_time.of(src), int, ir, &mut used)
         .map_err(|w| body_err(b"the event_time", w, ag.event_time))?;
-    let emit =
-        compile(ag.emit.of(src), true, false).map_err(|w| body_err(b"the emit", w, ag.emit))?;
     let mut sel = [(0usize, 0usize); MAX_OP];
     let mut fil = [(0usize, 0usize); MAX_OP];
     let mut kinds = [(0u8, 0u16); MAX_OP];
@@ -604,7 +665,7 @@ pub fn agg_ir_container(
         let o = arena.operators[ag.first_op as usize + k];
         kinds[k] = (agg_kind_to_container(o.kind), o.param as u16);
         if !o.selector.is_empty() {
-            sel[k] = compile(o.selector.of(src), false, false).map_err(|w| {
+            (sel[k], _) = compile(event, o.selector.of(src), int, ir, &mut used).map_err(|w| {
                 let mut part = [0u8; 24];
                 let q = append(&mut part, 0, b"operator ");
                 let q = append_u32(&mut part, q, k as u32);
@@ -613,7 +674,7 @@ pub fn agg_ir_container(
             })?;
         }
         if !o.filter.is_empty() {
-            fil[k] = compile(o.filter.of(src), false, true).map_err(|w| {
+            (fil[k], _) = compile(event, o.filter.of(src), None, ir, &mut used).map_err(|w| {
                 let mut part = [0u8; 24];
                 let q = append(&mut part, 0, b"operator ");
                 let q = append_u32(&mut part, q, k as u32);
@@ -622,6 +683,21 @@ pub fn agg_ir_container(
             })?;
         }
     }
+
+    // `emit` reads `ctx`, whose type is synthesized from the operator set.
+    let elen = plan_agg_emit_schema(src, ag, arena, pkg, &key_ty, schema, slen)
+        .map_err(|_| AggIrError::TooLarge)?;
+    let mut eparams = [0u8; 256];
+    let eplen =
+        plan_agg_emit_params(src, ag, pkg, &mut eparams).map_err(|_| AggIrError::TooLarge)?;
+    let (emit, _) = compile(
+        (&schema[..elen], &eparams[..eplen]),
+        ag.emit.of(src),
+        Some(declared(src, ag.output_type)),
+        ir,
+        &mut used,
+    )
+    .map_err(|w| body_err(b"the emit", w, ag.emit))?;
 
     let at = |(o, n): (usize, usize)| &ir[o..o + n];
     let mut ops = [PackedIrOp {
@@ -650,9 +726,16 @@ pub fn agg_ir_container(
         },
         correction_horizon: ag.horizon_ms,
     };
-    let trigger = AggTrigger {
-        kind: ag.trigger_kind,
-        count: ag.trigger_count,
+    let trigger = if ag.window_kind == WINDOW_ROLLING {
+        AggTrigger {
+            kind: 4,
+            count: ag.window_events,
+        }
+    } else {
+        AggTrigger {
+            kind: ag.trigger_kind,
+            count: ag.trigger_count,
+        }
     };
     pack_agg_ir_def(
         out,
@@ -686,6 +769,9 @@ pub fn append_celc_fault(
         | E::UnknownFunction(s, e)
         | E::BadCallArgs(s, e) => Some((s, e)),
         E::UnknownField {
+            field_s, field_e, ..
+        }
+        | E::FieldType {
             field_s, field_e, ..
         } => Some((field_s, field_e)),
         E::UnknownMessageType { buf: BUF_SRC, s, e } => Some((s, e)),
@@ -1044,9 +1130,8 @@ pub fn contract_op(
         .copied()
 }
 
-/// An effect names a resource the document declares. On one with a contract
-/// it must name one of its operations; on one without, any operation word
-/// stands, since nothing declares them.
+/// An effect names a resource the document declares, whose contract declares
+/// the operation it asks: the contract is what types the effect.
 /// `Some` is the refusal.
 fn effect_refused(
     out: &mut [u8],
@@ -1063,7 +1148,19 @@ fn effect_refused(
         p = append(out, p, b"', which the document does not declare\n");
         return Some((p, 1));
     };
-    if !r.contract || contract_op(arena, src, &r, st.operation.of(src)).is_some() {
+    if !r.contract {
+        let mut p = append(out, 0, b"error: effect '");
+        p = append(out, p, st.name.of(src));
+        p = append(out, p, b"' asks resource '");
+        p = append(out, p, st.target.of(src));
+        p = append(
+            out,
+            p,
+            b"', which has no contract; declare its kind and operations\n",
+        );
+        return Some((p, 1));
+    }
+    if contract_op(arena, src, &r, st.operation.of(src)).is_some() {
         return None;
     }
     let mut p = append(out, 0, b"error: effect '");
@@ -1076,8 +1173,8 @@ fn effect_refused(
 
 /// The first contract of the document that cannot be sealed: more operations
 /// than [`MAX_RESOURCE_OPS`], an operation declared twice, a method that asks
-/// no exchange, or a type the document does not declare. `author` and `graph` both check it, so a document one
-/// refuses the other does too.
+/// no exchange, or a type the document does not declare. `author` and `graph`
+/// both check it, so a document one refuses the other does too.
 fn contracts_refused(
     out: &mut [u8],
     arena: &PlanArena,
@@ -1157,7 +1254,7 @@ fn call_types(arena: &PlanArena, doc: &Doc, src: &[u8], symbol: &[u8]) -> Option
 
 /// The types stage `st` reads and yields, where the document says: a call's
 /// from its target's declaration, an effect's from its resource's contract
-/// operation. An effect on a resource without a contract says neither.
+/// operation. `None` for a stage another check refuses.
 fn stage_types(
     arena: &PlanArena,
     doc: &Doc,
@@ -1184,12 +1281,12 @@ fn stage_argument<'a>(arena: &PlanArena, src: &'a [u8], st: &StageDecl) -> &'a [
     }
 }
 
-/// The first place a value of one type flows where another is read in
-/// pipeline `pl`: a stage's argument that names neither the parameter nor an
-/// earlier stage, or is not the type the stage reads, or a `return` that is
-/// not the pipeline's result type. A value whose type the document does not
-/// say (an effect's on a resource without a contract) is not compared.
-/// `author` and `graph` both check it.
+/// Where pipeline `pl` is not a straight line of typed stages. The graph
+/// hands each stage what the stage before it yields, and answers with what the
+/// last one yields, so a document that names any other value describes a
+/// pipeline that would not run as written. The first stage reads the
+/// parameter; each is handed the type it reads; and the last yields the
+/// pipeline's result type. `author` and `graph` both check it.
 fn flow_refused(
     out: &mut [u8],
     arena: &PlanArena,
@@ -1198,39 +1295,35 @@ fn flow_refused(
     pkg: &[u8],
     pl: &PipelineDecl,
 ) -> Option<(usize, i32)> {
+    const LINE: &[u8] = b"'; a pipeline is a straight line\n";
     let first = pl.first_stage as usize;
     let n = (pl.n_stages as usize).min(MAX_PIPELINE_STAGES);
-    // The type a name in scope holds: the parameter's, or an earlier stage's
-    // yield. `Some(None)` is a name in scope whose type is not said.
-    let held = |name: &[u8], before: usize| -> Option<Option<Span>> {
-        if let Some(j) = (0..before)
-            .rev()
-            .find(|&j| arena.stages[first + j].name.of(src) == name)
-        {
-            return Some(stage_types(arena, doc, src, pkg, &arena.stages[first + j]).map(|t| t.1));
-        }
-        (pl.port_name.of(src) == name).then_some(Some(pl.input_type))
-    };
+    // What the next stage is handed: the name the document gives it, and its
+    // type where a declaration says one.
+    let mut name = pl.port_name;
+    let mut holds = Some(pl.input_type);
     for k in 0..n {
         let st = arena.stages[first + k];
-        let arg = stage_argument(arena, src, &st);
-        if arg.is_empty() {
-            continue;
+        // A stage carries one binding; a call naming more arguments, or none,
+        // would be sealed as a different call.
+        if st.kind != STAGE_EFFECT && st.n_args != 1 {
+            return Some((
+                append(out, 0, b"error: a call takes exactly one argument\n"),
+                1,
+            ));
         }
-        let Some(has) = held(arg, k) else {
+        let arg = stage_argument(arena, src, &st);
+        if arg != name.of(src) {
             let mut p = append(out, 0, b"error: stage '");
             p = append(out, p, st.name.of(src));
             p = append(out, p, b"' reads '");
             p = append(out, p, arg);
-            p = append(
-                out,
-                p,
-                b"', which is neither the pipeline's parameter nor an earlier stage\n",
-            );
-            return Some((p, 1));
-        };
-        let reads = stage_types(arena, doc, src, pkg, &st).map(|t| t.0);
-        if let (Some(has), Some(reads)) = (has, reads) {
+            p = append(out, p, b"', and is handed '");
+            p = append(out, p, name.of(src));
+            return Some((append(out, p, LINE), 1));
+        }
+        let types = stage_types(arena, doc, src, pkg, &st);
+        if let (Some(has), Some((reads, _))) = (holds, types) {
             if has.of(src) != reads.of(src) {
                 let mut p = append(out, 0, b"error: stage '");
                 p = append(out, p, st.name.of(src));
@@ -1243,22 +1336,21 @@ fn flow_refused(
                 return Some((append(out, p, b"\n"), 1));
             }
         }
+        name = st.name;
+        holds = types.map(|t| t.1);
     }
     let ret = pl.return_stage.of(src);
-    match held(ret, n) {
-        None => {
-            let mut p = append(out, 0, b"error: pipeline '");
-            p = append(out, p, pl.name.of(src));
-            p = append(out, p, b"' returns '");
-            p = append(out, p, ret);
-            p = append(
-                out,
-                p,
-                b"', which is neither its parameter nor one of its stages\n",
-            );
-            Some((p, 1))
-        }
-        Some(Some(t)) if t.of(src) != pl.output_type.of(src) => {
+    if ret != name.of(src) {
+        let mut p = append(out, 0, b"error: pipeline '");
+        p = append(out, p, pl.name.of(src));
+        p = append(out, p, b"' returns '");
+        p = append(out, p, ret);
+        p = append(out, p, b"', and ends at '");
+        p = append(out, p, name.of(src));
+        return Some((append(out, p, LINE), 1));
+    }
+    match holds {
+        Some(t) if t.of(src) != pl.output_type.of(src) => {
             let mut p = append(out, 0, b"error: pipeline '");
             p = append(out, p, pl.name.of(src));
             p = append(out, p, b"' yields a ");
@@ -1281,6 +1373,7 @@ fn agg_fit_refused(
     out: &mut [u8],
     src: &[u8],
     ag: &AggregationDecl,
+    arena: &PlanArena,
     target: &[u8],
 ) -> Option<(usize, i32)> {
     let class = if target.is_empty() {
@@ -1294,7 +1387,17 @@ fn agg_fit_refused(
         ag.window_size_ms
     };
     let need = agg_panes_needed(ag.window_size_ms, step, ag.lateness_ms, ag.horizon_ms);
-    let (what, have, hold): (&[u8], i64, usize) = if need > agg_panes_for(class) as i64 {
+    let ops = &arena.operators[ag.first_op as usize..][..ag.n_ops as usize];
+    let rolling = ag.window_kind == WINDOW_ROLLING;
+    let values = ops.iter().filter(|o| o.kind != AGG_COUNT).count();
+    let kept = agg_rolling_events_for(class, values);
+    let (what, have, hold): (&[u8], i64, usize) = if rolling && ag.window_events as usize > kept {
+        (
+            b" events a key, and with its operators a lane",
+            i64::from(ag.window_events),
+            kept,
+        )
+    } else if !rolling && need > agg_panes_for(class) as i64 {
         (
             b" window panes a key, (size + lateness + horizon) / step, and a lane",
             need,
@@ -1306,8 +1409,40 @@ fn agg_fit_refused(
             ag.n_ops as i64,
             agg_ops_for(class),
         )
+    } else if ag.max_lanes as usize > agg_lanes_for(class) {
+        (
+            b" lanes, and an instance",
+            i64::from(ag.max_lanes),
+            agg_lanes_for(class),
+        )
     } else {
-        return None;
+        // What its lanes checkpoint at most, as the engine bounds it at load
+        // (`AggSpec::check`).
+        let lane = if rolling {
+            agg_ckpt_rolling_lane(
+                ag.window_events as usize * agg_rolling_entry_words(values),
+                agg_ops_for(class),
+                agg_coll_for(class),
+            )
+        } else {
+            let cell = ops
+                .iter()
+                .any(|o| matches!(o.kind, AGG_DISTINCT | AGG_TOPK | AGG_QUANTILE));
+            agg_ckpt_window_lane(
+                need as usize,
+                ag.n_ops as usize,
+                if cell { agg_coll_for(class) } else { 0 },
+            )
+        };
+        let bytes = agg_ckpt_bytes(ag.max_lanes as usize, lane);
+        if bytes <= agg_ckpt_max_for(class) {
+            return None;
+        }
+        (
+            b" bytes to checkpoint its lanes, and an instance",
+            bytes as i64,
+            agg_ckpt_max_for(class),
+        )
     };
     let mut p = append(out, 0, b"error: aggregation '");
     p = append(out, p, ag.name.of(src));
@@ -1609,7 +1744,7 @@ pub fn map_container(
     let mut params = [0u8; 256];
     let pl = map_params_text(src, d, &mut params).map_err(|()| full)?;
     let code = out.get_mut(MAP_HEADER + 6..).ok_or(full)?;
-    let (clen, cost) = compile_one(schema, &params[..pl], d.when.of(src), st_ir, code)?;
+    let (clen, cost) = compile_bool(schema, &params[..pl], d.when.of(src), st_ir, code)?;
     if clen > u16::MAX as usize {
         return Err(CompileWhy::Lower(LowerError::ProgramTooLong));
     }
@@ -1658,6 +1793,11 @@ pub fn append_plan_reason(out: &mut [u8], at: usize, k: PlanErrorKind) -> usize 
             append(out, at, b"expected `sha256:` and 64 lowercase hex digits")
         }
         PlanErrorKind::UnknownResourceKind => append(out, at, b"unknown resource kind"),
+        PlanErrorKind::RollingWindow => append(
+            out,
+            at,
+            b"a rolling window answers each event once: it takes no trigger, horizon, distinct, topk or quantile",
+        ),
         PlanErrorKind::WindowShape => {
             append(out, at, b"a sliding window's step is at most its size")
         }
@@ -1679,7 +1819,7 @@ pub fn author_document(
     st_code: &mut [u8],
     st_cont: &mut [u8],
     st_scratch: &mut [u8],
-    st_rules: &mut RuleCode,
+    st_pool: &mut CodePool,
     st_out: &mut [u8],
 ) -> (usize, i32) {
     let mut plan_len = 0;
@@ -1690,7 +1830,7 @@ pub fn author_document(
         st_code,
         st_cont,
         st_scratch,
-        st_rules,
+        st_pool,
         st_out,
         &mut plan_len,
     )
@@ -1710,7 +1850,7 @@ pub fn author_document_sealed(
     st_code: &mut [u8],
     st_cont: &mut [u8],
     st_scratch: &mut [u8],
-    st_rules: &mut RuleCode,
+    st_pool: &mut CodePool,
     st_out: &mut [u8],
 ) -> (usize, i32, usize) {
     let mut plan_len = 0;
@@ -1721,7 +1861,7 @@ pub fn author_document_sealed(
         st_code,
         st_cont,
         st_scratch,
-        st_rules,
+        st_pool,
         st_out,
         &mut plan_len,
     );
@@ -1739,7 +1879,7 @@ fn author_into(
     st_code: &mut [u8],
     st_cont: &mut [u8],
     st_scratch: &mut [u8],
-    st_rules: &mut RuleCode,
+    st_pool: &mut CodePool,
     st_out: &mut [u8],
     plan_len: &mut usize,
 ) -> (usize, i32) {
@@ -1765,7 +1905,6 @@ fn author_into(
 
     // Every sealed artefact becomes a Plan entry, so the document produces a
     // deployment unit rather than a loose pile of digests.
-    const MAX_ART: usize = 24;
     let mut rdigest = [[0u8; 32]; MAX_ART];
     let mut rsym = [b"".as_slice(); MAX_ART];
     let mut rkind = [0i32; MAX_ART];
@@ -1794,13 +1933,14 @@ fn author_into(
         let Ok(plen) = plan_params_text(src, d.param_name, d.param_type, &mut params) else {
             return (append(&mut *st_out, 0, b"error: params too large\n"), 1);
         };
-        let mut code = [0u8; 512];
+        let code = &mut st_pool.buf;
         let (clen, cost) = match compile_one(
             &st_prog[..slen],
             &params[..plen],
             d.body.of(src),
+            declared(src, d.result_type),
             &mut *st_code,
-            &mut code,
+            code,
         ) {
             Ok(v) => v,
             Err(why) => {
@@ -1900,7 +2040,7 @@ fn author_into(
             )
         };
         let Ok((_, digest)) = sealed else {
-            return (append(&mut *st_out, 0, b"error: seal failed\n"), 1);
+            return seal_refused(&mut *st_out, header.symbol);
         };
         if nrefs >= MAX_ART {
             return (append(&mut *st_out, 0, b"error: too many artefacts\n"), 1);
@@ -1934,13 +2074,13 @@ fn author_into(
         let Ok(plen) = map_params_text(src, &d, &mut params) else {
             return (append(&mut *st_out, 0, b"error: params too large\n"), 1);
         };
-        let mut code = [0u8; 512];
-        let (clen, cost) = match compile_one(
+        let code = &mut st_pool.buf;
+        let (clen, cost) = match compile_bool(
             &st_prog[..slen],
             &params[..plen],
             d.when.of(src),
             &mut *st_code,
-            &mut code,
+            code,
         ) {
             Ok(v) => v,
             Err(why) => {
@@ -1981,7 +2121,7 @@ fn author_into(
                 max_cost: cost,
             },
         ) else {
-            return (append(&mut *st_out, 0, b"error: seal failed\n"), 1);
+            return seal_refused(&mut *st_out, header.symbol);
         };
         if nrefs >= MAX_ART {
             return (append(&mut *st_out, 0, b"error: too many artefacts\n"), 1);
@@ -2006,26 +2146,24 @@ fn author_into(
                 1,
             );
         }
-        // Caller-owned, in module state — the same rule the document buffers
-        // follow. `MAX_RULE * RULE_CODE` per program is far past what a PIC
-        // frame can hold, so a stack array here would cap the arm count at
-        // the frame rather than at the declared bound.
-        let RuleCode { wcode, ocode } = st_rules;
-        let mut wlen = [0usize; MAX_RULE];
-        let mut olen = [0usize; MAX_RULE];
+        let pool = &mut st_pool.buf;
+        let mut used = 0usize;
+        let mut wcode: [PoolSpan; MAX_RULE] = [(0, 0); MAX_RULE];
+        let mut ocode: [PoolSpan; MAX_RULE] = [(0, 0); MAX_RULE];
         let mut wcost = [0u64; MAX_RULE];
         let mut ocost = [0u64; MAX_RULE];
         for k in 0..d.n_rules as usize {
             let r = arena.rules[d.first_rule as usize + k];
-            match compile_one(
+            match compile_bool(
                 &st_prog[..slen],
                 &params[..plen],
                 r.when.of(src),
                 &mut *st_code,
-                &mut wcode[k],
+                &mut pool[used..],
             ) {
                 Ok((l, c)) => {
-                    wlen[k] = l;
+                    wcode[k] = (used, l);
+                    used += l;
                     wcost[k] = c;
                 }
                 Err(why) => {
@@ -2038,7 +2176,7 @@ fn author_into(
                     );
                 }
             }
-            if let Some(f) = scratch_over(&wcode[k][..wlen[k]]) {
+            if let Some(f) = scratch_over(in_pool(pool, wcode[k])) {
                 let mut what = [0u8; 24];
                 let q = append(&mut what, 0, b"rule ");
                 let q = append_u32(&mut what, q, k as u32);
@@ -2052,11 +2190,13 @@ fn author_into(
                 &st_prog[..slen],
                 &params[..plen],
                 r.result.of(src),
+                declared(src, d.output_type),
                 &mut *st_code,
-                &mut ocode[k],
+                &mut pool[used..],
             ) {
                 Ok((l, c)) => {
-                    olen[k] = l;
+                    ocode[k] = (used, l);
+                    used += l;
                     ocost[k] = c;
                 }
                 Err(why) => {
@@ -2069,7 +2209,7 @@ fn author_into(
                     );
                 }
             }
-            if let Some(f) = scratch_over(&ocode[k][..olen[k]]) {
+            if let Some(f) = scratch_over(in_pool(pool, ocode[k])) {
                 let mut what = [0u8; 24];
                 let q = append(&mut what, 0, b"rule ");
                 let q = append_u32(&mut what, q, k as u32);
@@ -2080,13 +2220,13 @@ fn author_into(
                 );
             }
         }
-        let mut dcode = [0u8; 256];
         let (dlen, dcost) = match compile_one(
             &st_prog[..slen],
             &params[..plen],
             d.default.of(src),
+            declared(src, d.output_type),
             &mut *st_code,
-            &mut dcode,
+            &mut pool[used..],
         ) {
             Ok(v) => v,
             Err(why) => {
@@ -2103,7 +2243,8 @@ fn author_into(
                 )
             }
         };
-        if let Some(f) = scratch_over(&dcode[..dlen]) {
+        let dcode = in_pool(pool, (used, dlen));
+        if let Some(f) = scratch_over(dcode) {
             return (
                 scratch_refused(&mut *st_out, d.name.of(src), b"the default", f),
                 1,
@@ -2132,10 +2273,10 @@ fn author_into(
             rules[k] = RuleSpec {
                 name: &rname[k][..rnlen[k]],
                 when_source: r.when.of(src),
-                when_code: &wcode[k][..wlen[k]],
+                when_code: in_pool(pool, wcode[k]),
                 when_cost: wcost[k],
                 result_source: r.result.of(src),
-                result_code: &ocode[k][..olen[k]],
+                result_code: in_pool(pool, ocode[k]),
                 result_cost: ocost[k],
             };
         }
@@ -2153,12 +2294,12 @@ fn author_into(
                 input_type: d.input_type.of(src),
                 output_type: d.output_type.of(src),
                 default_source: d.default.of(src),
-                default_code: &dcode[..dlen],
+                default_code: dcode,
                 default_cost: dcost,
             },
             &rules[..d.n_rules as usize],
         ) else {
-            return (append(&mut *st_out, 0, b"error: seal failed\n"), 1);
+            return seal_refused(&mut *st_out, header.symbol);
         };
         if nrefs >= MAX_ART {
             return (append(&mut *st_out, 0, b"error: too many artefacts\n"), 1);
@@ -2260,18 +2401,6 @@ fn author_into(
             if run > MAX_INSTANCE_STAGES {
                 return run_too_long(&mut *st_out);
             }
-            // A Stage carries ONE binding; a call naming more arguments would
-            // be sealed as a different call.
-            if st.n_args > 1 {
-                return (
-                    append(
-                        &mut *st_out,
-                        0,
-                        b"error: a call takes exactly one argument\n",
-                    ),
-                    1,
-                );
-            }
             stages[k] = StageSpec {
                 name: st.name.of(src),
                 target_package: pkg,
@@ -2279,15 +2408,7 @@ fn author_into(
                 target_kind,
                 operation: st.operation.of(src),
                 map,
-                argument: if st.arg0.is_empty() {
-                    if st.n_args > 0 {
-                        arena.args[st.first_arg as usize].of(src)
-                    } else {
-                        b""
-                    }
-                } else {
-                    st.arg0.of(src)
-                },
+                argument: stage_argument(&*arena, src, &st),
                 on_failure: st.on_failure.of(src),
             };
         }
@@ -2309,7 +2430,7 @@ fn author_into(
             },
             &stages[..pl.n_stages as usize],
         ) else {
-            return (append(&mut *st_out, 0, b"error: seal failed\n"), 1);
+            return seal_refused(&mut *st_out, header.symbol);
         };
         if nrefs >= MAX_ART {
             return (append(&mut *st_out, 0, b"error: too many artefacts\n"), 1);
@@ -2327,7 +2448,7 @@ fn author_into(
     for i in 0..doc.n_aggregations {
         let ag = arena.aggregations[i];
         // Sealed for any target, so held to what the largest one holds.
-        if let Some(refusal) = agg_fit_refused(&mut *st_out, src, &ag, b"") {
+        if let Some(refusal) = agg_fit_refused(&mut *st_out, src, &ag, arena, b"") {
             return refusal;
         }
         const MAX_OP: usize = 8;
@@ -2346,13 +2467,14 @@ fn author_into(
             return (append(&mut *st_out, 0, b"error: params too large\n"), 1);
         };
 
-        let mut kcode = [0u8; 256];
-        let (klen, kcost) = match compile_one(
+        let pool = &mut st_pool.buf;
+        let (klen, kcost, key_ty) = match compile_typed(
             &st_prog[..slen],
             &params[..plen],
             ag.key.of(src),
+            Want::Key,
             &mut *st_code,
-            &mut kcode,
+            &mut pool[..],
         ) {
             Ok(v) => v,
             Err(why) => {
@@ -2362,13 +2484,15 @@ fn author_into(
                 )
             }
         };
-        let mut tcode = [0u8; 256];
+        let kcode: PoolSpan = (0, klen);
+        let mut used = klen;
         let (tlen, tcost) = match compile_one(
             &st_prog[..slen],
             &params[..plen],
             ag.event_time.of(src),
+            Want::Type(b"int"),
             &mut *st_code,
-            &mut tcode,
+            &mut pool[used..],
         ) {
             Ok(v) => v,
             Err(why) => {
@@ -2386,11 +2510,11 @@ fn author_into(
             }
         };
 
-        let mut scode = [[0u8; 256]; MAX_OP];
-        let mut slen_op = [0usize; MAX_OP];
+        let tcode: PoolSpan = (used, tlen);
+        used += tlen;
+        let mut scode: [PoolSpan; MAX_OP] = [(0, 0); MAX_OP];
         let mut scost = [0u64; MAX_OP];
-        let mut fcode = [[0u8; 256]; MAX_OP];
-        let mut flen_op = [0usize; MAX_OP];
+        let mut fcode: [PoolSpan; MAX_OP] = [(0, 0); MAX_OP];
         let mut fcost = [0u64; MAX_OP];
         for k in 0..ag.n_ops as usize {
             let o = arena.operators[ag.first_op as usize + k];
@@ -2402,10 +2526,11 @@ fn author_into(
                     &params[..plen],
                     o.filter.of(src),
                     &mut *st_code,
-                    &mut fcode[k],
+                    &mut pool[used..],
                 ) {
                     Ok((l, c)) => {
-                        flen_op[k] = l;
+                        fcode[k] = (used, l);
+                        used += l;
                         fcost[k] = c;
                     }
                     Err(why) => {
@@ -2429,11 +2554,13 @@ fn author_into(
                 &st_prog[..slen],
                 &params[..plen],
                 o.selector.of(src),
+                Want::Type(b"int"),
                 &mut *st_code,
-                &mut scode[k],
+                &mut pool[used..],
             ) {
                 Ok((l, c)) => {
-                    slen_op[k] = l;
+                    scode[k] = (used, l);
+                    used += l;
                     scost[k] = c;
                 }
                 Err(why) => {
@@ -2451,7 +2578,8 @@ fn author_into(
         }
 
         // `emit` reads `ctx`, whose type is synthesized from the operator set.
-        let Ok(elen_schema) = plan_agg_emit_schema(src, &ag, arena, pkg, &mut *st_prog, slen)
+        let Ok(elen_schema) =
+            plan_agg_emit_schema(src, &ag, arena, pkg, &key_ty, &mut *st_prog, slen)
         else {
             return (
                 append(&mut *st_out, 0, b"error: emit schema too large\n"),
@@ -2462,13 +2590,13 @@ fn author_into(
         let Ok(eplen) = plan_agg_emit_params(src, &ag, pkg, &mut eparams) else {
             return (append(&mut *st_out, 0, b"error: params too large\n"), 1);
         };
-        let mut ecode = [0u8; 512];
         let (eclen, ecost) = match compile_one(
             &st_prog[..elen_schema],
             &eparams[..eplen],
             ag.emit.of(src),
+            declared(src, ag.output_type),
             &mut *st_code,
-            &mut ecode,
+            &mut pool[used..],
         ) {
             Ok(v) => v,
             Err(why) => {
@@ -2503,10 +2631,10 @@ fn author_into(
                 name: o.name.of(src),
                 kind: agg_kind_to_op(o.kind),
                 selector_source: o.selector.of(src),
-                selector_code: &scode[k][..slen_op[k]],
+                selector_code: in_pool(pool, scode[k]),
                 selector_cost: scost[k],
                 predicate_source: o.filter.of(src),
-                predicate_code: &fcode[k][..flen_op[k]],
+                predicate_code: in_pool(pool, fcode[k]),
                 predicate_cost: fcost[k],
                 parameter: o.param as u64,
             };
@@ -2537,10 +2665,10 @@ fn author_into(
                 state_type: &state_ty[..sp],
                 output_type: ag.output_type.of(src),
                 key_source: ag.key.of(src),
-                key_code: &kcode[..klen],
+                key_code: in_pool(pool, kcode),
                 key_cost: kcost,
                 time_source: ag.event_time.of(src),
-                time_code: &tcode[..tlen],
+                time_code: in_pool(pool, tcode),
                 time_cost: tcost,
                 // Non-negative: the parser refuses anything else.
                 window_size_ms: ag.window_size_ms as u64,
@@ -2549,13 +2677,14 @@ fn author_into(
                 } else {
                     0
                 },
+                window_events: ag.window_events,
                 trigger_kind: ag.trigger_kind,
                 trigger_count: ag.trigger_count,
                 // Non-negative: the parser refuses anything else.
                 lateness_ms: ag.lateness_ms as u64,
                 horizon_ms: ag.horizon_ms as u64,
                 emit_source: ag.emit.of(src),
-                emit_code: &ecode[..eclen],
+                emit_code: in_pool(pool, (used, eclen)),
                 emit_cost: ecost,
                 max_lanes: ag.max_lanes,
                 // The warn threshold is derived, not authored: three quarters of
@@ -2565,7 +2694,7 @@ fn author_into(
             },
             &ops[..ag.n_ops as usize],
         ) else {
-            return (append(&mut *st_out, 0, b"error: seal failed\n"), 1);
+            return seal_refused(&mut *st_out, header.symbol);
         };
         if nrefs >= MAX_ART {
             return (append(&mut *st_out, 0, b"error: too many artefacts\n"), 1);
@@ -2617,7 +2746,7 @@ fn author_into(
             res.kind as i32,
             &ops[..res.n_ops as usize],
         ) else {
-            return (append(&mut *st_out, 0, b"error: seal failed\n"), 1);
+            return seal_refused(&mut *st_out, header.symbol);
         };
         if nrefs >= MAX_ART {
             return (append(&mut *st_out, 0, b"error: too many artefacts\n"), 1);
@@ -2877,16 +3006,6 @@ pub fn graph_document(
                 }
             }
         };
-        if st.kind != STAGE_EFFECT && st.n_args > 1 {
-            return (
-                append(
-                    &mut *st_out,
-                    0,
-                    b"error: a call takes exactly one argument\n",
-                ),
-                1,
-            );
-        }
 
         // An EFFECT names a `resource`; the deployment says what serves it.
         // The document deliberately does not, so an unbound resource is a
@@ -2908,43 +3027,29 @@ pub fn graph_document(
                 );
                 return (p, 1);
             };
-            // The method each request asks: the contract's for the operation
-            // named, which a binding that states one must agree with, or the
-            // binding's alone where no contract declares the operation.
+            // The method each request asks is the contract's for the operation
+            // named; a binding that states one must agree. `effect_refused`
+            // has found the operation, and `contracts_refused` has held its
+            // method to one `binding_method` reads.
             let mut c = *connector;
-            let op_decl = resource_named(&*arena, &doc, src, target_name)
-                .and_then(|r| contract_op(&*arena, src, &r, st.operation.of(src)));
-            // `contracts_refused` has held every contract method to one
-            // `binding_method` reads.
-            let declared = op_decl.and_then(|o| binding_method(o.method.of(src)));
-            match declared {
-                Some((op, method)) if c.op == 0 => {
-                    c.op = op;
-                    c.method = method;
-                }
-                Some(want) if (c.op, c.method) != want => {
-                    let mut p = append(&mut *st_out, 0, b"error: the binding for '");
-                    p = append(&mut *st_out, p, target_name);
-                    p = append(
-                        &mut *st_out,
-                        p,
-                        b"' asks a different method from its contract's operation '",
-                    );
-                    p = append(&mut *st_out, p, st.operation.of(src));
-                    return (append(&mut *st_out, p, b"'\n"), 1);
-                }
-                None if c.op == 0 => {
-                    let mut p = append(&mut *st_out, 0, b"error: the binding for '");
-                    p = append(&mut *st_out, p, target_name);
-                    p = append(
-                        &mut *st_out,
-                        p,
-                        b"' states no method, and no contract operation gives one\n",
-                    );
-                    return (p, 1);
-                }
-                _ => {}
+            let declared = resource_named(&*arena, &doc, src, target_name)
+                .and_then(|r| contract_op(&*arena, src, &r, st.operation.of(src)))
+                .and_then(|o| binding_method(o.method.of(src)));
+            let Some(want) = declared else {
+                return (append(&mut *st_out, 0, b"error: effect has no method\n"), 1);
+            };
+            if c.op != 0 && (c.op, c.method) != want {
+                let mut p = append(&mut *st_out, 0, b"error: the binding for '");
+                p = append(&mut *st_out, p, target_name);
+                p = append(
+                    &mut *st_out,
+                    p,
+                    b"' asks a different method from its contract's operation '",
+                );
+                p = append(&mut *st_out, p, st.operation.of(src));
+                return (append(&mut *st_out, p, b"'\n"), 1);
             }
+            (c.op, c.method) = want;
             effects[n_stages] = Some(c);
             kinds[n_stages] = EFFECT;
             spans[n_stages] = (used, 0);
@@ -2979,11 +3084,12 @@ pub fn graph_document(
                     Err(e) => return e.refuse(&mut *st_out, &*arena, src, &f, g),
                 }
             }
-            let (irn, is_msg) = match compile_ir(
+            let (irn, ty) = match compile_ir(
                 schema,
                 f.body.of(src),
                 f.param_name.of(src),
                 f.param_type.of(src),
+                declared(src, f.result_type),
                 &mut st_cont[used..],
             ) {
                 Ok(v) => v,
@@ -2994,7 +3100,7 @@ pub fn graph_document(
                     );
                 }
             };
-            if !is_msg {
+            if !matches!(ty, CTy::Msg(..)) {
                 let mut p = append(&mut *st_out, 0, b"error: stage '");
                 p = append(&mut *st_out, p, target_name);
                 p = append(&mut *st_out, p, b"' must construct a message\n");
@@ -3073,6 +3179,7 @@ pub fn graph_document(
                 schema,
                 d.param_name.of(src),
                 d.input_type.of(src),
+                declared(src, d.output_type),
                 &rules[..nr],
                 d.default.of(src),
                 &mut st_cont[used..],
@@ -3132,7 +3239,7 @@ pub fn graph_document(
                 return (append(&mut *st_out, 0, b"error: schema too large\n"), 1);
             }
             st_scratch[..slen].copy_from_slice(schema);
-            if let Some(refusal) = agg_fit_refused(&mut *st_out, src, &ag, target) {
+            if let Some(refusal) = agg_fit_refused(&mut *st_out, src, &ag, arena, target) {
                 return refusal;
             }
             let n = match agg_ir_container(
@@ -3307,7 +3414,8 @@ pub fn agg_from_argv(
             1,
         );
     }
-    // The trigger: `close`, `continuous`, `count/<n>` or `events/<n>`.
+    // The trigger: `close`, `continuous`, `count/<n>`, `events/<n>`, or
+    // `rolling/<n>` for a rolling window keeping `n` events a key.
     let trigger = {
         let (a, b) = argv[6];
         let t = &arec[a..b];
@@ -3322,7 +3430,9 @@ pub fn agg_from_argv(
         let parsed = match t {
             b"close" => Some(AggTrigger::ON_CLOSE),
             b"continuous" => Some(AggTrigger { kind: 1, count: 0 }),
-            _ => counted(b"count/", 2).or_else(|| counted(b"events/", 3)),
+            _ => counted(b"count/", 2)
+                .or_else(|| counted(b"events/", 3))
+                .or_else(|| counted(b"rolling/", 4)),
         };
         match parsed {
             Some(t) => t,
@@ -3331,7 +3441,7 @@ pub fn agg_from_argv(
                     append(
                         &mut *st_out,
                         0,
-                        b"error: trigger must be close, continuous, count/<n> or events/<n> (n 1..4294967295)\n",
+                        b"error: trigger must be close, continuous, count/<n>, events/<n> or rolling/<n> (n 1..4294967295)\n",
                     ),
                     1,
                 )

@@ -45,12 +45,11 @@ else
 fi
 
 # EVERY declared artefact kind is sealed, not just expressions: the document
-# declares 2 expressions, a transformation, a decision and a pipeline.
-# The document declares exactly four: an expression, a transformation, a
-# decision and a pipeline — one of every kind it uses.
+# declares an expression, a transformation, a decision, a pipeline and a
+# resource contract, one of every kind it uses.
 names=$(cli author "$DOC" 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
 lines=$(cli author "$DOC" 2>/dev/null | grep -c .)
-if [ "$names" = "is_large normalize route process PLAN " ]; then
+if [ "$names" = "is_large normalize route process orders_store PLAN " ]; then
   ok "every kind is sealed, then the PLAN that contains them"
 else
   no author "got '$names'"
@@ -98,9 +97,14 @@ fi
 # Decision lost `explain`; a Plan now lists its artefacts' capabilities
 # (field 11); customer_totals.plan dropped `guard`. The expression pin equals
 # the `seal` digest above, which protoc reproduces independently (cli.sh).
+#
+# 2026-12-15: the route, pipeline and PLAN pins moved. process_order.plan's
+# pipeline became the straight line the graph wires (route reads the normalized
+# order, the effect stores the route and its answer is returned), and
+# orders_store gained the contract every effect needs.
 PINNED_IS_LARGE=65a2d063473e1ec3b963c738927f69f08d8a0bce3b1419bafc30e73e6f6ce03b
 PINNED_NORMALIZE=b5ab26eb03caccd32ff7d3a3dc46a0a9345a3afbdbfa9866df7dd00f4713c805
-PINNED_ROUTE=951a3db2e5b17c20a7eeab88073cb2b74cb777da509ad91b4535b8cb6bbf4d42
+PINNED_ROUTE=7033521d30857961d066d0288c2bd3333bba0f26cbb9298a603f93990bd08ebb
 
 dev_all=$(cli author "$DOC" 2>/dev/null)
 dev_is_large=$(echo "$dev_all" | awk '$1=="is_large"{print $2}')
@@ -123,7 +127,7 @@ fi
   || no author "decision: dev=$dev_route want=$PINNED_ROUTE"
 
 dev_process=$(echo "$dev_all" | awk '$1=="process"{print $2}')
-PINNED_PROCESS_D=46dd62f40bbced6cdafd120c2ade821005d2f0bf8ae91c4f1704f35f2ba2af45
+PINNED_PROCESS_D=f39ebb8214be0b4d2cf0e915bc0a3055cf8736079b014e04f145b4a1d06e546d
 [ "$dev_process" = "$PINNED_PROCESS_D" ] \
   && ok "the pipeline digest matches its pinned digest" \
   || no author "pipeline: dev=$dev_process want=$PINNED_PROCESS_D"
@@ -132,7 +136,7 @@ PINNED_PROCESS_D=46dd62f40bbced6cdafd120c2ade821005d2f0bf8ae91c4f1704f35f2ba2af4
 # resource bindings the deployment must satisfy, and the entry points. Pinning
 # it means one document always seals to one plan, so a registry reference to
 # that plan stays valid.
-PINNED_PLAN=70b4fa18ddb14703467e051559ad674f8d9d93474441bde95d1219053fa900f6
+PINNED_PLAN=937bc3ceadbc7c67136667e0dc0c0a9ab6b11c090e33672c468f7acc9277bc24
 dev_plan=$(echo "$dev_all" | awk '$1=="PLAN"{print $2}')
 [ "$dev_plan" = "$PINNED_PLAN" ] \
   && ok "the sealed PLAN digest matches its pinned digest" \
@@ -159,13 +163,14 @@ calls = "    call s0 = normalize(order);\n" + "".join(
     f"    call s{i} = surcharge(s{i - 1});\n" for i in range(1, n))
 if len(sys.argv) > 2:
     calls += f"    call big = is_big(s{n - 1});\n"
+last = "big" if len(sys.argv) > 2 else f"s{n - 1}"
 doc = f"""plan t.chain {{
   message t.Order {{ id: string = 1; total: int = 2; }}
   transformation normalize(order: t.Order) -> t.Order {{ t.Order {{ id: order.id, total: order.total }} }}
   transformation surcharge(o: t.Order) -> t.Order {{ t.Order {{ id: o.id, total: o.total + 1 }} }}
   expression is_big(o: t.Order) -> bool {{ o.total > 100 }}
   pipeline p(order: t.Order) -> t.Order {{
-{calls}    return s{n - 1};
+{calls}    return {last};
   }}
   entry p = p;
 }}"""

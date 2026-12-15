@@ -91,7 +91,7 @@ REC_BUF@modules/app/decision/mod.rs == REC_BUF@modules/app/pipeline/mod.rs | der
 REC_BUF@modules/app/expression/mod.rs == REC_BUF@modules/app/decision/mod.rs | derived
 REC_BUF@modules/app/chronicle_cli/mod.rs == REC_BUF@modules/app/decision/mod.rs | derived
 BIN_BUF >= MAX_CONTAINER_BIN_FULL | modules/common/author_core.rs
-MAX_SNAPSHOT >= SNAPSHOT_EXACT | modules/app/aggregation/mod.rs
+PROPOSAL_MAX <= MAX_SNAPSHOT | modules/app/aggregation/mod.rs
 MAX_SNAPSHOT <= u16::MAX as usize | modules/app/aggregation/mod.rs
 MAX_FRAME <= REC_BUF | modules/app/sensor_intake/mod.rs
 MAX_WIN_PER_EVENT <= MAX_PANES | modules/common/agg_core.rs
@@ -151,24 +151,26 @@ MAX_BUILD_FIELDS <= u8::MAX as usize | modules/common/vm_core.rs
 
 | Limit | Value | Dim | Scope | Kind | Failure (input consumed?) | Memory/work | Rationale | Change rule |
 |---|---|---|---|---|---|---|---|---|
-| `AGG_CAP_LANES` / `AGG_CAP_PANES` / `AGG_CAP_OPS` / `AGG_CAP_COLL` | `agg_*_for(CLASS)` in `pipeline_core.rs` — 16,8,8,16 full and small / 4,4,4,4 tiny; `chronicle author` and `graph` hold a definition to the same functions for the target they compile for | ln/pn/op/rec | per mount | capacity source | n/a — they are where the four below are CHOSEN | sizes every lane table, the emission queue and the snapshot | `agg_core` is `include!`d and cannot see the arena, so the mounting site supplies these: the engine chooses them from `TARGET_CLASS` (`TINY`). They dominate the engine's state because the emission queue, the snapshot buffer and its hex decode are all lane×pane products | target class; a new class is an edit at the mount |
-| `MAX_LANES` | `AGG_CAP_LANES` — 16 / 16 / 4 | ln | per module | capacity | a new key while every lane is held → counted in `lane_overflows`, and each of the event's open windows is answered with its state absent (consumed); a lane is released once its key's windows have all closed, and a lane the key takes later answers absent for any window that may hold the refused event (`REFUSED_BUCKETS`) | lane cells = lanes × panes × ops | distinct keys held concurrently; overflow is counted, never silent | larger variant / partition the keyspace |
+| `AGG_CAP_LANES` / `AGG_CAP_PANES` / `AGG_CAP_OPS` / `AGG_CAP_COLL` / `AGG_CAP_CKPT` / `AGG_CAP_FRAME` | `agg_*_for(CLASS)` in `pipeline_core.rs` — 128,8,8,16,61440,256 full / 16,8,8,16,40960,128 small / 4,4,4,4,4096,128 tiny; `chronicle author` and `graph` hold a definition to the same functions for the target they compile for | ln/pn/op/rec | per mount | capacity source | n/a — they are where the bounds below are CHOSEN | sizes every lane table, the emission queue and the snapshot | `agg_core` is `include!`d and cannot see the arena, so the mounting site supplies these: the engine chooses them from `TARGET_CLASS` (`TINY`). They dominate the engine's state because the emission queue, and the snapshot buffer are all lane×pane products | target class; a new class is an edit at the mount |
+| `MAX_LANES` | `AGG_CAP_LANES` — 128 / 16 / 4 | ln | per module | capacity | a new key while every lane is held → counted in `lane_overflows`, and each of the event's open windows is answered with its state absent (consumed); a lane is released once its key's windows have all closed, and a lane the key takes later answers absent for any window that may hold the refused event (`REFUSED_BUCKETS`) | lane cells = lanes × panes × ops | distinct keys held concurrently; overflow is counted, never silent | larger variant / partition the keyspace |
 | `MAX_PANES` | `AGG_CAP_PANES` — 8 / 8 / 4 | pn | per lane | capacity | a definition whose `ceil((size + lateness + horizon) / step)` exceeds it → refused (`AggError::PaneBudget` at ingest, a load FAULT in the module, an error in `chronicle author`/`graph` for the target); within that budget a lane cannot run out of panes | see lanes | sliding-window panes per key | larger variant |
 | `MAX_OPS` | `AGG_CAP_OPS` — 8 / 8 / 4 | op | per module | capacity | an operator past the ceiling → build_spec reject (consumed: no) | ops × lane cells | operators per aggregation | larger variant |
 | `MAX_WIN_PER_EVENT` | `AGG_CAP_PANES` — 8 / 8 / 4 | win | per event | capacity | n/a — the pane budget (`MAX_PANES`) refuses a definition whose event would fall in more windows | bounds per-event work | the windows one event falls in | larger variant |
 | `COLL_CAP` | `AGG_CAP_COLL` — 16 / 16 / 4 | rec | per collection cell | capacity | a member past the ceiling → `coll_overflows`, and a Distinct or Quantile cell with no exact answer is emitted absent, never as a lower bound; TopK evicts its smallest and stays exact while `k` ≤ the ceiling (consumed) | one `i64` per retained value, per lane-pane cell | bounded collection operators | larger variant |
-| `REFUSED_BUCKETS` | 8 | rec | per module | capacity | n/a — two keys sharing a bucket share its refusal mark, which only ever makes an answer absent, never wrong | 8 × i64 in the state and the checkpoint | the refusal record: per bucket, the latest event time of a key refused a lane, so a lane taken later knows which windows may hold an event it never folded | fix-forward |
+| `REFUSED_BUCKETS` | `AGG_REFUSED_BUCKETS` — 8 | rec | per module | capacity | n/a — two keys sharing a bucket share its refusal mark, which only ever makes an answer absent, never wrong | 8 × i64 in the state and the checkpoint | the refusal record: per bucket, the latest event time of a key refused a lane, so a lane taken later knows which windows may hold an event it never folded | fix-forward |
 | `REC_BUF` (aggregation) | `by_arena(512, 1024, 4096)` — 4096 / 1024 / 512 | B | per event | capacity | oversized event frame → refused and counted, never truncated | one input buffer | one typed event frame. Three-way rather than the two the other engines use, because this module's other buffers already span two orders of magnitude and RP2350 can afford the middle size | target class |
 | `CONT_BUF` (aggregation) | `agg_cont_buf_for(CLASS)` — 4096 / 2048 / 1024 | B | per module | capacity | container past the buffer, or cut short → FAULT; the instance names it and refuses input | one container plus a same-sized IR scratch | the compiled aggregation definition. Smaller than `decision`'s because an aggregation definition is a key program, a time program, an emit program and a handful of operators — not 32 rule arms | target class |
-| `KEY_CAP` | 48 | B | per key | capacity | key > 48 B → `AggError::KeyTooLong`, reject (consumed: no) | 48 B × lanes | a routing key, not a payload. NOT scaled with the class: a key is an identity, so truncating one would merge two distinct keys into a single lane and aggregate across them, and 48 bytes is what a routing key needs however many of them a die can hold | fix-forward |
-| `EMIT_FRAME_MAX` | `if SMALL { 128 } else { 512 }` — 512 / 128 / 128 | B | per emission | capacity | emission past the ceiling → `emit_overflow` → `outputs_failed` (consumed) | queue frame bound | one window-result frame | larger variant |
-| `EMIT_Q_CAP` | `EMIT_FRAMES_PER_EVENT * (2 + EMIT_FRAME_MAX)` — 131,584 / 33,280 / 4,160 | B | per event | capacity | queue full → `emit_overflow` → `outputs_failed` (consumed) | the queue, and the largest single buffer the engine holds on `HOST` | a whole fan-out event's emissions, drained one/step | derived — checked, not chosen: a literal here can be cut below the fan-out it bounds, turning the no-drop invariant into a live `emit_overflow` path |
-| `MAX_SNAPSHOT` | `SNAPSHOT_EXACT` +10%, `div_ceil` to 4 KiB — 40,960 / 40,960 / 4,096 | B | per checkpoint | capacity | state > the bound → `snapshot` None → checkpoint skipped, counted | snapshot staging buffer | the largest admitted aggregation state | derived — checked, not chosen; asserted `>= SNAPSHOT_EXACT` and `<= u16::MAX` (the `Pending` cursor width) |
-| `EMIT_FRAMES_PER_EVENT` | `MAX_LANES * MAX_PANES * 2` — 256 / 256 / 32 | rec | per event | derived | n/a — it is the fan-out, not a refusal point | sizes `EMIT_Q_CAP` | every live pane on an `OnProcessing` trigger, then again on finalisation | derived — moves with the lane/pane capacities, which is the point |
-| `SNAPSHOT_EXACT` | `SNAPSHOT_GLOBAL_BYTES + MAX_LANES * (SNAPSHOT_LANE_BYTES + MAX_PANES * SNAPSHOT_PANE_BYTES)`  — 35,648 full and small, 2,116 tiny | B | per checkpoint | derived | n/a — the bound `MAX_SNAPSHOT` is asserted against | none of its own | the exact bound on what `AggState::snapshot` can emit, from its own wire layout | derived — moves with every capacity it names |
-| `SNAPSHOT_GLOBAL_BYTES` | `3 + 8 + 7 * 4 + 8 * REFUSED_BUCKETS + 1 + 8` (112, every class) | B | per checkpoint | derived | n/a | none | the snapshot's fixed header: version, the `MAX_OPS` and `MAX_PANES` it was laid out with, max event time, seven counters, the refusal record, lane count, processing clock | tracks the `agg_core::snapshot` layout |
-| `SNAPSHOT_LANE_BYTES` | `1 + 1 + 2 + KEY_CAP + 8 + 1` (61, every class) | B | per lane | derived | n/a | none | one lane's header: slot, key discriminant, key length, key, refusal mark, pane count | tracks the `agg_core::snapshot` layout |
-| `SNAPSHOT_PANE_BYTES` | `1 + 8 + 16 * MAX_OPS + 4 + 1 + 8 * COLL_CAP` — 270 full and small, 110 tiny | B | per pane | derived | n/a | none | one pane: finalised flag, window start, every accumulator pair, emit counter, and the length-prefixed collection cell | tracks the `agg_core::snapshot` layout |
+| `KEY_CAP` | `AGG_KEY_CAP` — 48 | B | per key | capacity | key > 48 B → `AggError::KeyTooLong`, the event is refused and counted in `inputs_failed` (consumed) | 48 B × lanes | a routing key, not a payload. NOT scaled with the class: a key is an identity, so truncating one would merge two distinct keys into a single lane and aggregate across them, and 48 bytes is what a routing key needs however many of them a die can hold | fix-forward |
+| `EMIT_FRAME_CAP` | `AGG_CAP_FRAME` — 256 / 128 / 128 | B | per emission | capacity | an answer that encodes past it goes out with its `ctx.state` absent, counted in `emit_failures`; one whose key alone is past it is not delivered, counted in `outputs_failed` too. The event is folded either way (consumed) | stack, one frame | one answer's frame: the result `emit` constructs | larger variant |
+| `EVENT_SCRATCH` | `AGG_EVENT_SCRATCH` — 128 | B | per key, time, selector or filter program | capacity | building past it → `ScratchOverflow`, the event is refused and counted in `inputs_failed` (consumed) | one arena on the step's stack, reset per program | the strings one of these programs builds; past a key's 48 bytes there is little use for more | fix-forward |
+| `EMIT_SCRATCH` | `if cfg!(target_pointer_width = "64") { 2 * AGG_CAP_FRAME } else { AGG_CAP_FRAME }` — 512 / 128 / 128 | B | per emission | capacity | building past it faults the field being built, which is left absent and counted in `emit_failures` | one arena on the step's stack | the strings and nested messages an answer builds, twice the answer where the stack is not an RP core's | tracks `AGG_CAP_FRAME` |
+| `EMIT_FRAME_MAX` | `agg::EMIT_FRAME_CAP` — 256 / 128 / 128 | B | per emission | capacity | none of its own: the engine delivers nothing larger than `EMIT_FRAME_CAP` | queue frame bound | one answer in the emission queue | tracks `EMIT_FRAME_CAP` |
+| `EMIT_Q_CAP` | `EMIT_FRAMES_PER_EVENT * (2 + EMIT_FRAME_MAX)` — 528,384 / 33,280 / 4,160 | B | per event | capacity | queue full → `emit_overflow` → `outputs_failed` (consumed) | the queue, and the largest single buffer the engine holds on `HOST` | a whole fan-out event's emissions, drained one/step | derived — checked, not chosen: a literal here can be cut below the fan-out it bounds, turning the no-drop invariant into a live `emit_overflow` path |
+| `MAX_SNAPSHOT` | `AGG_CAP_CKPT` — 61,440 / 40,960 / 4,096 | B | per checkpoint | capacity | a definition whose lanes could checkpoint to more → refused (`AggError::CheckpointBudget` at ingest, a load FAULT in the module, an error in `chronicle author`/`graph` for the target), so no state an instance reaches is ever too large | snapshot staging buffer | one checkpoint, taken as one record and resumed from as one `state` param | the `state` param's `u16` length and the `Pending` cursor bound it at 65,535 |
+| `PROPOSAL_MAX` | `3 + 2048` (2,051, every class) | B | per proposal | capacity | a checkpoint larger than one log entry → not proposed, counted in `proposals_refused`; a load FAULT while the instance is staged | staged in the checkpoint buffer | one replicated checkpoint: a 3-byte envelope and clustor's `MAX_ENTRY_BODY` | clustor's entry size |
+| `EMIT_FRAMES_PER_EVENT` | `MAX_LANES * MAX_PANES * 2` — 2,048 / 256 / 32 | rec | per event | derived | n/a — it is the fan-out, not a refusal point | sizes `EMIT_Q_CAP` | every live pane on an `OnProcessing` trigger, then again on finalisation | derived — moves with the lane/pane capacities, which is the point |
+| `AGG_CKPT_GLOBAL_BYTES` | `3 + 8 + 8 + 7 * 4 + 8 * AGG_REFUSED_BUCKETS + 1 + 8 + 8` (128, every class) | B | per checkpoint | derived | n/a | none | the snapshot's fixed part: version, the `MAX_OPS` and `MAX_PANES` it was laid out with, the definition's fingerprint, max event time, seven counters, the refusal record, lane count, processing clock, checksum | tracks the `agg_core::snapshot` layout |
+| `AGG_CKPT_LANE_BYTES` | `1 + 1 + 2 + AGG_KEY_CAP + 8 + 1` (61, every class) | B | per lane | derived | n/a | none | one lane's header: slot, key discriminant, key length, key, refusal mark, pane count. A pane adds `agg_ckpt_pane_bytes`: 15, 16 per accumulator in use and 8 per collection value | tracks the `agg_core::snapshot` layout |
 
 ## External sort and grouping
 
@@ -191,9 +193,10 @@ memory is the consumer's budget, not a constant; these are the ceilings inside i
 |---|---|---|---|---|---|---|---|---|
 | `PLAN_BUF` | 65536 | B | per document | capacity | `.plan` source > 64 KiB → refused before author (does not hang) | source staging | one document carrying a whole protocol surface: discovery, authn, mTLS, authz, admission and CRUD on one request path | larger variant, in state |
 | `ARGV_BUF` | `2 * PLAN_BUF` (131072) | B | per invocation | capacity | argv record past the buffer → bounded retry then ERROR, applet gets no argv | argv staging | the hex of a max document as one argv record; DERIVED so the two cannot drift apart and leave a document that compiles but never reaches the applet | tracks `PLAN_BUF` (2x) |
-| `MAX_RULE` | 32 | rec | per decision (author) | capacity | 33rd rule arm → author reject | 2 × 16 KiB in module STATE (`RuleCode`), not the stack | a state machine's arm count follows its states: entry and exit conditions over a handful of states reach the twenties without padding | raise with the buffers in state, never on a PIC frame |
-| `RULE_CODE` | 512 | B | per rule program (author) | capacity | a `when` or result compiling past 512 B → author reject | `2 × MAX_RULE × RULE_CODE` = 32 KiB in state | one arm's predicate or constructed result; the result is the long one, since a pass-through arm sets every field of its record | larger variant, in state |
+| `MAX_RULE` | 32 | rec | per decision (author) | capacity | 33rd rule arm → author reject | a span per program in the module's `CodePool` (`CODE_POOL`), not the stack | a state machine's arm count follows its states: entry and exit conditions over a handful of states reach the twenties without padding | raise with the buffers in state, never on a PIC frame |
+| `CODE_POOL` | `2 * MAX_CONTAINER_BIN_FULL` — 32768 | B | per declaration (author) | capacity | the programs of one decision or aggregation compiling past it together → author reject | one buffer in module state | every `when` and result of a decision, end to end; twice the largest container an engine loads, so `author` takes whatever `graph` lowers | tracks `MAX_CONTAINER_BIN_FULL` |
 | `BIN_BUF` | 16384 | B | per artefact (author) | capacity | artefact past the buffer → author reports and refuses | 3 work buffers in module state | one sealed artefact: its container, its lowered code, and the digest-free encoding the two-pass seal needs | larger variant, in state |
+| `SEAL_BUF` | `3 * MAX_CONTAINER_BIN_FULL` — 49152 | B | per sealed artefact (author) | capacity | `error: '<name>' is too large to seal: an artefact holds at most 49152 bytes` | 2 work buffers in module state | a sealed decision holds each arm's source beside its bytecode, so it is larger than the container an engine loads | tracks `MAX_CONTAINER_BIN_FULL` |
 | `MAX_CONTAINER_BIN` | 6144 | B | per artefact (format) | capacity | the decision engine FAULTs on its load check (`CONT_BUF`); the authoring path refuses first | sizes the decision engine's container buffer on a 64 KiB-arena target | the largest compiled artefact container a `TINY` target can hold. A target whose whole state arena is 65,536 B cannot spend 16 KiB of it on one engine's container, so the floor buys its headroom back and accepts a table of roughly 22 arms | chosen; bounded above by `MAX_CONTAINER_BIN_FULL` |
 | `MAX_CONTAINER_BIN_FULL` | 16384 | B | per artefact (format) | capacity | as `MAX_CONTAINER_BIN`: the decision engine FAULTs, the authoring path refuses first | sizes the decision engine's container buffer off `TINY` | the largest compiled artefact container that can exist. It is the number the authoring path and the runtime engines must agree on, so it lives in the core both `include!` and neither owns, and `BIN_BUF` is asserted against it. 16384 admits the 32 arms `MAX_RULE` already permits at the ~272 B an arm a real lifecycle table costs | chosen; raise with `author_core::BIN_BUF`, which asserts it is at least this |
 | `OUT_BUF` | `2 * BIN_BUF + 4096` (36864) | B | per invocation | capacity | reply past the buffer → "too large to print", exit 1 | stdout staging in state | an artefact printed as HEX (2x) plus the YAML `graph` wraps it in; the `stdout` port takes one whole reply as a record | tracks `BIN_BUF` (2x) |
@@ -218,7 +221,7 @@ of the document that produced it.
 | `MAX_BINDINGS` | 8 | op | per deployment | capacity | binding 9 → parse refuses, the deployment does not compile | 8 × `BindingSpec` | deployment bindings one graph may resolve | fix-forward |
 | `MAX_BINDING_PARAMS` | 12 | fld | per binding | capacity | param 13 → parse refuses | 12 × param span per binding | a connector's parameter list | fix-forward |
 | `MAX_ARGV` | 24 | op | per CLI invocation | capacity | argument 25 → `error: too many arguments`; `split_argv` counts past the buffer so the refusal is on the true count | 24 spans | the applet's argument vector | fix-forward |
-| `MAX_SET` | 8 | op | per comma-separated argument | capacity | item 9 → `error: too many capabilities` / `too many bindings`, or a refused digest list; `split_csv` counts past the buffer | 8 slices | one list-valued CLI argument | fix-forward |
+| `MAX_SET` | `MAX_ART` — 24 | op | per comma-separated argument | capacity | item 25 → `error: too many capabilities` / `too many bindings`, or a refused digest list; `split_csv` counts past the buffer | 24 slices | one list-valued CLI argument; `activate` must be told of every artefact a Plan may name | tracks `MAX_ART` |
 | `MAX_REFS` | 6 | op | per `seal-plan` invocation | capacity | ref 7 → `error: too many refs` | 6 × (digest, kind) | the `[<kind> <pkg.sym> <digest>]` artefact refs `chronicle seal-plan` takes | fix-forward |
 | `MAX_TRUSTED` | 8 | op | per `verify` invocation | capacity | key 9 → `error: too many trusted keys` | 8 × 32 B | trusted signing keys one verification may be given | fix-forward |
 
@@ -262,12 +265,23 @@ MAX_PANES | modules/common/agg_core.rs | AGG_CAP_PANES
 MAX_OPS | modules/common/agg_core.rs | AGG_CAP_OPS
 MAX_WIN_PER_EVENT | modules/common/agg_core.rs | AGG_CAP_PANES
 COLL_CAP | modules/common/agg_core.rs | AGG_CAP_COLL
-REFUSED_BUCKETS | modules/common/agg_core.rs | 8
-KEY_CAP | modules/common/agg_core.rs | 48
+REFUSED_BUCKETS | modules/common/agg_core.rs | AGG_REFUSED_BUCKETS
+KEY_CAP | modules/common/agg_core.rs | AGG_KEY_CAP
+MAX_SNAPSHOT | modules/common/agg_core.rs | AGG_CAP_CKPT
+EMIT_FRAME_CAP | modules/common/agg_core.rs | AGG_CAP_FRAME
+EVENT_SCRATCH | modules/common/agg_core.rs | AGG_EVENT_SCRATCH
+EMIT_SCRATCH | modules/common/agg_core.rs | if cfg!(target_pointer_width = "64") { 2 * AGG_CAP_FRAME } else { AGG_CAP_FRAME }
+AGG_EVENT_SCRATCH | modules/common/pipeline_core.rs | 128
+AGG_KEY_CAP | modules/common/pipeline_core.rs | 48
+AGG_REFUSED_BUCKETS | modules/common/pipeline_core.rs | 8
+AGG_CKPT_GLOBAL_BYTES | modules/common/pipeline_core.rs | 3 + 8 + 8 + 7 * 4 + 8 * AGG_REFUSED_BUCKETS + 1 + 8 + 8
+AGG_CKPT_LANE_BYTES | modules/common/pipeline_core.rs | 1 + 1 + 2 + AGG_KEY_CAP + 8 + 1
 AGG_CAP_LANES | modules/app/aggregation/mod.rs | agg_lanes_for(CLASS)
 AGG_CAP_PANES | modules/app/aggregation/mod.rs | agg_panes_for(CLASS)
 AGG_CAP_OPS | modules/app/aggregation/mod.rs | agg_ops_for(CLASS)
 AGG_CAP_COLL | modules/app/aggregation/mod.rs | agg_coll_for(CLASS)
+AGG_CAP_CKPT | modules/app/aggregation/mod.rs | agg_ckpt_max_for(CLASS)
+AGG_CAP_FRAME | modules/app/aggregation/mod.rs | agg_frame_max_for(CLASS)
 MAX_INSTANCE_STAGES | modules/common/pipeline_core.rs | 8
 KEY_BUF | modules/app/pipeline/mod.rs | if TINY { 64 } else { KEY_MAX }
 XREC | modules/app/pipeline/mod.rs | if TINY { 1024 } else { RECORD_MAX }
@@ -281,7 +295,7 @@ MAX_PIPE_FIELDS | modules/common/pipeline_core.rs | MAX_BUILD_FIELDS
 MAX_REFS | modules/app/chronicle_cli/mod.rs | 6
 MAX_TRUSTED | modules/app/chronicle_cli/mod.rs | 8
 MAX_ARGV | modules/common/author_core.rs | 24
-MAX_SET | modules/common/author_core.rs | 8
+MAX_SET | modules/common/author_core.rs | MAX_ART
 MAX_ART | modules/common/author_core.rs | 24
 MAX_PIPELINE_STAGES | modules/common/author_core.rs | 16
 MAX_GUARDS | modules/common/author_core.rs | 4
@@ -307,7 +321,8 @@ CARRY_FIELD | modules/common/pipeline_core.rs | 254
 STACK_CAP | modules/common/vm_core.rs | 32
 STAGE_SCRATCH_CAP | modules/common/pipeline_core.rs | if cfg!(target_pointer_width = "64") { 12288 } else { 512 }
 MAX_RULE | modules/common/author_core.rs | 32
-RULE_CODE | modules/common/author_core.rs | 512
+CODE_POOL | modules/common/author_core.rs | 2 * MAX_CONTAINER_BIN_FULL
+SEAL_BUF | modules/common/author_core.rs | 3 * MAX_CONTAINER_BIN_FULL
 BIN_BUF | modules/common/author_core.rs | 16384
 EXT_REC_HDR | modules/common/extsort_core.rs | 16
 EXT_BLOCK_HDR | modules/common/extsort_core.rs | 8
@@ -317,7 +332,7 @@ EXT_KEY_MAX | modules/common/extsort_core.rs | 1024
 MONOID_VALUE_CAP | modules/common/monoid_core.rs | 64
 MAX_CONTAINER_BIN | modules/common/pipeline_core.rs | 6144
 MAX_CONTAINER_BIN_FULL | modules/common/pipeline_core.rs | 16384
-EMIT_FRAME_MAX | modules/app/aggregation/mod.rs | if SMALL { 128 } else { 512 }
+EMIT_FRAME_MAX | modules/app/aggregation/mod.rs | agg::EMIT_FRAME_CAP
 REC_BUF | modules/app/expression/mod.rs | if TINY { 512 } else { 4096 }
 REC_BUF | modules/app/pipeline/mod.rs | if TINY { 512 } else { 4096 }
 REC_BUF | modules/app/decision/mod.rs | if TINY { 512 } else { 4096 }
@@ -325,11 +340,7 @@ REC_BUF | modules/app/aggregation/mod.rs | by_arena(512, 1024, 4096)
 CONT_BUF | modules/app/aggregation/mod.rs | agg::agg_cont_buf_for(CLASS)
 EMIT_Q_CAP | modules/app/aggregation/mod.rs | EMIT_FRAMES_PER_EVENT * (2 + EMIT_FRAME_MAX)
 EMIT_FRAMES_PER_EVENT | modules/app/aggregation/mod.rs | MAX_LANES * MAX_PANES * 2
-MAX_SNAPSHOT | modules/app/aggregation/mod.rs | ((SNAPSHOT_EXACT * 110) / 100).div_ceil(4096) * 4096
-SNAPSHOT_EXACT | modules/app/aggregation/mod.rs | SNAPSHOT_GLOBAL_BYTES + MAX_LANES * (SNAPSHOT_LANE_BYTES + MAX_PANES * SNAPSHOT_PANE_BYTES)
-SNAPSHOT_GLOBAL_BYTES | modules/app/aggregation/mod.rs | 3 + 8 + 7 * 4 + 8 * REFUSED_BUCKETS + 1 + 8
-SNAPSHOT_LANE_BYTES | modules/app/aggregation/mod.rs | 1 + 1 + 2 + KEY_CAP + 8 + 1
-SNAPSHOT_PANE_BYTES | modules/app/aggregation/mod.rs | 1 + 8 + 16 * MAX_OPS + 4 + 1 + 8 * COLL_CAP
+PROPOSAL_MAX | modules/app/aggregation/mod.rs | 3 + 2048
 VBIN_BUF | modules/app/pipeline/mod.rs | if TINY { 3072 } else { 8192 }
 PROG_BUF | modules/app/pipeline/mod.rs | pipe::PIPE_PROG_BUF
 PIPE_PROG_BUF | modules/common/pipeline_core.rs | 2048

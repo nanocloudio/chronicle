@@ -269,7 +269,7 @@ pub fn eval_scratch_metered<'a>(
     max_cost: u64,
     spent: &mut u64,
 ) -> Result<Value<'a>, EvalError> {
-    match eval_in(code, params, None, scratch, max_cost, spent)? {
+    match eval_in(code, params, None, None, scratch, max_cost, spent)? {
         EvalResult::Scalar(v) => Ok(v),
         EvalResult::Constructed => Err(EvalError::BadResultArity),
     }
@@ -320,16 +320,47 @@ pub fn eval_full_scratch_metered<'a>(
     max_cost: u64,
     spent: &mut u64,
 ) -> Result<EvalResult<'a>, EvalError> {
-    eval_in(code, params, Some(builder), scratch, max_cost, spent)
+    eval_in(code, params, Some(builder), None, scratch, max_cost, spent)
+}
+
+/// Construct a message field by field, where a field whose value cannot be
+/// computed — arithmetic on an absent value, a division by zero, an overflow,
+/// more strings than `scratch` holds — is left absent and the others stand.
+/// Returns how many were left so.
+pub fn eval_fields<'a>(
+    code: &'a [u8],
+    params: &'a [Message<'a>],
+    builder: &mut Builder<'a>,
+    scratch: &mut Scratch<'_>,
+    max_cost: u64,
+) -> Result<u32, EvalError> {
+    let mut spent = 0u64;
+    let mut unset = 0u32;
+    let on = Some(&mut unset);
+    match eval_in(
+        code,
+        params,
+        Some(builder),
+        on,
+        scratch,
+        max_cost,
+        &mut spent,
+    )? {
+        EvalResult::Constructed => Ok(unset),
+        EvalResult::Scalar(_) => Err(EvalError::BadResultArity),
+    }
 }
 
 /// The evaluator. A scalar evaluation passes no builder, so it carries no
 /// field table on its stack; a program that constructs is then refused at its
 /// first `SET_FIELD` (`BadResultArity`), as it would be at `FINISH_MSG`.
+/// With `unset`, a fault in a field's value leaves that field out, counts it,
+/// and goes on with the next ([`eval_fields`]).
 fn eval_in<'a>(
     code: &'a [u8],
     params: &'a [Message<'a>],
     mut builder: Option<&mut Builder<'a>>,
+    mut unset: Option<&mut u32>,
     scratch: &mut Scratch<'_>,
     max_cost: u64,
     spent: &mut u64,
@@ -375,6 +406,30 @@ fn eval_in<'a>(
     let mut fault: [Option<EvalError>; STACK_CAP] = [None; STACK_CAP];
     let mut pending = false;
 
+    // Raise `$e`, met by the op at `$at`; or, where a field may go unset, go
+    // on past the `SET_FIELD` its value was for. The stack held that value
+    // alone, so it is empty there.
+    macro_rules! fail {
+        ($e:expr, $at:expr) => {{
+            let e = $e;
+            let next = match unset {
+                Some(_) if absorbable(e) || e == EvalError::ScratchOverflow => {
+                    past_set_field(code, $at)
+                }
+                _ => None,
+            };
+            let Some(next) = next else { return Err(e) };
+            if let Some(n) = unset.as_deref_mut() {
+                *n = n.saturating_add(1);
+            }
+            sp = 0;
+            pc = next;
+            pending = false;
+            fault = [None; STACK_CAP];
+            continue;
+        }};
+    }
+
     loop {
         if pc >= code.len() {
             return Err(EvalError::Truncated);
@@ -403,7 +458,7 @@ fn eval_in<'a>(
                             logic_over_fault = Some((base, e, unknown));
                         } else {
                             if sh.pushes != 1 {
-                                return Err(e);
+                                fail!(e, at);
                             }
                             // Propagate: the op's result is the fault.
                             for f in fault.iter_mut().take(sp0).skip(base) {
@@ -414,7 +469,7 @@ fn eval_in<'a>(
                             sp = base + 1;
                             pc = at + 1 + sh.operand;
                             if !reaches_logic(code, pc, base, sp) {
-                                return Err(e);
+                                fail!(e, pc);
                             }
                             continue;
                         }
@@ -620,7 +675,7 @@ fn eval_in<'a>(
                         if matches!(stack[lb], Value::Null) && !unknown {
                             fault[lb] = Some(e);
                             if !reaches_logic(code, pc, lb, sp) {
-                                return Err(e);
+                                fail!(e, pc);
                             }
                         }
                     }
@@ -635,12 +690,12 @@ fn eval_in<'a>(
                 // downstream may consume; otherwise raised as it stands.
                 let Some(sh) = shape else { return Err(e) };
                 if !absorbable(e) || sh.pushes != 1 || sp0 < sh.pops {
-                    return Err(e);
+                    fail!(e, at);
                 }
                 let base = sp0 - sh.pops;
                 let next = at + 1 + sh.operand;
                 if !reaches_logic(code, next, base, base + 1) {
-                    return Err(e);
+                    fail!(e, at);
                 }
                 for f in fault.iter_mut().take(sp0).skip(base) {
                     *f = None;
@@ -653,6 +708,19 @@ fn eval_in<'a>(
             }
         }
     }
+}
+
+/// Where the code goes on after the `SET_FIELD` at or after the op at `pc`.
+/// `None` when there is none, so the program constructs nothing more.
+fn past_set_field(code: &[u8], mut pc: usize) -> Option<usize> {
+    while let Some(&opcode) = code.get(pc) {
+        let next = pc + 1 + op_shape(opcode, code, pc + 1)?.operand;
+        if opcode == op::SET_FIELD {
+            return Some(next);
+        }
+        pc = next;
+    }
+    None
 }
 
 /// An op's encoded shape: its operand bytes and how many values it pops and
@@ -780,6 +848,10 @@ fn compare(a: Value<'_>, b: Value<'_>, scratch: &Scratch<'_>) -> Option<Ordering
     }
     match (a, b) {
         (Value::Bool(x), Value::Bool(y)) => Some(ord_i128(x as i128, y as i128)),
+        // A frame carries a bool as 0 or 1, so one computed here compares
+        // with one read from a record.
+        (Value::Bool(x), Value::Int(y)) => Some(ord_i128(x as i128, y as i128)),
+        (Value::Int(x), Value::Bool(y)) => Some(ord_i128(x as i128, y as i128)),
         _ => None,
     }
 }

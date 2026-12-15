@@ -88,5 +88,5 @@
   <text class="sub mono" x="840" y="300">result_out</text>
   <text class="sub mono" x="840" y="316">response_out</text>
   <path class="wire" d="M840 198 L840 262" marker-end="url(#a)"/>
-  <text class="note" x="460" y="396">Every refusal is counted, and a record that belongs to an exchange is always answered.</text>
+  <text class="note" x="460" y="396">Every refusal is counted, and an instance answers each exchange it still holds.</text>
 </svg>

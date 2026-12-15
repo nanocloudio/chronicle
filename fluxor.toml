@@ -31,7 +31,7 @@ clustor = "0.0.1"
 [ci]
 # Module targets `fluxor modules build --all` will produce artefacts for.
 # Every engine but `chronicle_cli` builds for all three: the CLI is a host
-# authoring tool whose state is ~390 KiB, which no MCU arena holds.
+# authoring tool whose state is ~470 KiB, which no MCU arena holds.
 #
 # The RP shelves are not optional. Chronicle ships modules for them, so CI has to
 # build them or the per-target figures in docs/architecture/resource_summary.md go

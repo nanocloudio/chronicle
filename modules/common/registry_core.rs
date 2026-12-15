@@ -117,30 +117,19 @@ fn put_bytes(out: &mut [u8], p: usize, s: &[u8]) -> Result<usize, RegError> {
 /// Type-check `source` against `schema` and write the shippable flat checked IR.
 ///
 /// All schema access happens here; lowering the result on the target needs none.
-/// Returns the IR length and whether the result constructs a message.
+/// Returns the IR length and the type `source` came to, which must be `want`.
 pub fn compile_ir(
     schema: &[u8],
     source: &[u8],
     param_name: &[u8],
     input_type: &[u8],
+    want: Want,
     out: &mut [u8],
-) -> Result<(usize, bool), RegError> {
+) -> Result<(usize, CTy), RegError> {
     let mut params = [0u8; 128];
     let pn = bind(param_name, input_type, &mut params)?;
-    let (n, ty) = celc_compile_ty(schema, &params[..pn], source, out)
-        .map_err(|fault| RegError::Compile { fault, item: 0 })?;
-    let is_msg = matches!(ty, CTy::Msg(..));
-    if is_msg {
-        return Ok((n, true));
-    }
-    // The host `compile`/`encode_ir` convention: a non-message result carries an
-    // explicit RET terminator. Omitting it would leave the lowerer reading past
-    // the program.
-    if n >= out.len() {
-        return Err(RegError::Capacity);
-    }
-    out[n] = ir::RET;
-    Ok((n + 1, false))
+    celc_compile_as(schema, &params[..pn], source, want, out)
+        .map_err(|fault| RegError::Compile { fault, item: 0 })
 }
 
 /// [`compile_ir`], hex-encoded for a module's `ir` param.
@@ -152,7 +141,7 @@ pub fn compile_ir_param(
     out: &mut [u8],
     scratch: &mut [u8],
 ) -> Result<usize, RegError> {
-    let (n, _) = compile_ir(schema, source, param_name, input_type, scratch)?;
+    let (n, _) = compile_ir(schema, source, param_name, input_type, Want::Any, scratch)?;
     hex_encode(scratch.get(..n).ok_or(RegError::Capacity)?, out).ok_or(RegError::Capacity)
 }
 
@@ -180,15 +169,16 @@ pub fn compile_pipeline_ir(
     let mut spans = [(0usize, 0usize); MAX_ITEMS];
     let mut used = 0usize;
     for (i, st) in stages.iter().enumerate() {
-        let (n, is_msg) = compile_ir(
+        let (n, ty) = compile_ir(
             schema,
             st.source,
             st.param_name,
             st.input_type,
+            Want::Any,
             scratch.get_mut(used..).ok_or(RegError::Capacity)?,
         )
         .map_err(|e| e.at_item(i))?;
-        if !is_msg {
+        if !matches!(ty, CTy::Msg(..)) {
             return Err(RegError::NotAMessage(i as u8));
         }
         spans[i] = (used, n);
@@ -214,7 +204,7 @@ pub fn compile_pipeline_ir_param(
     hex_encode(container.get(..n).ok_or(RegError::Capacity)?, out).ok_or(RegError::Capacity)
 }
 
-/// Compile one source to BYTECODE, returning `(offset, len, cost, is_message)`.
+/// Compile one source to BYTECODE, returning `(offset, len, cost, type)`.
 ///
 /// The decision module runs bytecode rather than lowering IR at load, so each
 /// sub-program is lowered here. The cost bound comes from the lowerer, not from
@@ -224,9 +214,10 @@ fn compile_bytecode(
     source: &[u8],
     param_name: &[u8],
     input_type: &[u8],
+    want: Want,
     scratch: &mut [u8],
     used: &mut usize,
-) -> Result<(usize, usize, u64, bool), RegError> {
+) -> Result<(usize, usize, u64, CTy), RegError> {
     // The IR is built at the far end of the free space and lowered back into the
     // near end, so only the bytecode is retained.
     //
@@ -245,7 +236,7 @@ fn compile_bytecode(
     }
     let (lo, hi) = scratch.split_at_mut(split);
 
-    let (irn, is_msg) = compile_ir(schema, source, param_name, input_type, hi)?;
+    let (irn, ty) = compile_ir(schema, source, param_name, input_type, want, hi)?;
     let ir = hi.get(..irn).ok_or(RegError::Capacity)?;
     let dst = lo.get_mut(*used..).ok_or(RegError::Capacity)?;
     let (bn, cost) = lower_flat(ir, dst).map_err(RegError::Lower)?;
@@ -255,19 +246,24 @@ fn compile_bytecode(
     }
     let off = *used;
     *used += bn;
-    Ok((off, bn, cost, is_msg))
+    Ok((off, bn, cost, ty))
 }
 
 /// Compile a Decision — ordered `(when, result)` sources plus a default — into
 /// the container the decision module runs.
 ///
-/// Each `when` must type-check to Bool and each result must construct a
-/// message. A non-Bool predicate would be truthy-tested by the VM against a
-/// value that has no truth, and a scalar result would emit no frame at all.
+/// Each `when` must type-check to Bool, and each result must construct a
+/// message, of the type `want` names when it names one. A non-Bool predicate
+/// has no truth to select by, and a scalar result would emit no frame at all.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "no allocator: the schema/binding/rules and the two buffers are all explicit"
+)]
 pub fn compile_decision(
     schema: &[u8],
     param_name: &[u8],
     input_type: &[u8],
+    want: Want,
     rules: &[RuleSource],
     default: &[u8],
     out: &mut [u8],
@@ -280,28 +276,28 @@ pub fn compile_decision(
     let mut wspans = [(0usize, 0usize, 0u64); MAX_ITEMS];
     let mut ospans = [(0usize, 0usize, 0u64); MAX_ITEMS];
 
+    let mut compile = |source: &[u8], want: Want, item: usize| {
+        compile_bytecode(
+            schema, source, param_name, input_type, want, scratch, &mut used,
+        )
+        .map_err(|e| e.at_item(item))
+    };
     for (i, r) in rules.iter().enumerate() {
-        let (woff, wlen, wcost, w_is_msg) =
-            compile_bytecode(schema, r.when, param_name, input_type, scratch, &mut used)
-                .map_err(|e| e.at_item(2 * i))?;
-        if w_is_msg {
+        let (woff, wlen, wcost, ty) = compile(r.when, Want::Any, 2 * i)?;
+        if ty != CTy::Bool {
             return Err(RegError::NotBool((2 * i) as u8));
         }
         wspans[i] = (woff, wlen, wcost);
 
-        let (ooff, olen, ocost, o_is_msg) =
-            compile_bytecode(schema, r.result, param_name, input_type, scratch, &mut used)
-                .map_err(|e| e.at_item(2 * i + 1))?;
-        if !o_is_msg {
+        let (ooff, olen, ocost, ty) = compile(r.result, want, 2 * i + 1)?;
+        if !matches!(ty, CTy::Msg(..)) {
             return Err(RegError::NotAMessage((2 * i + 1) as u8));
         }
         ospans[i] = (ooff, olen, ocost);
     }
     let def_item = 2 * rules.len();
-    let (doff, dlen, dcost, d_is_msg) =
-        compile_bytecode(schema, default, param_name, input_type, scratch, &mut used)
-            .map_err(|e| e.at_item(def_item))?;
-    if !d_is_msg {
+    let (doff, dlen, dcost, ty) = compile(default, want, def_item)?;
+    if !matches!(ty, CTy::Msg(..)) {
         return Err(RegError::NotAMessage(def_item as u8));
     }
 
@@ -343,7 +339,14 @@ pub fn compile_decision_param(
     scratch: &mut [u8],
 ) -> Result<usize, RegError> {
     let n = compile_decision(
-        schema, param_name, input_type, rules, default, container, scratch,
+        schema,
+        param_name,
+        input_type,
+        Want::Any,
+        rules,
+        default,
+        container,
+        scratch,
     )?;
     hex_encode(container.get(..n).ok_or(RegError::Capacity)?, out).ok_or(RegError::Capacity)
 }

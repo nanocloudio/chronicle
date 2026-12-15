@@ -40,6 +40,13 @@ that are not artefacts (see [Resources](#resources)). The Protobuf package is
 layer is typed `application/vnd.nanocloud.chronicle.plan.v1+pb` and whose
 artefact layers are typed `application/vnd.nanocloud.chronicle.artefact.v1+pb`.
 
+Sealing and running are separate paths. `chronicle author` seals a document and
+prints each artefact's digest; `chronicle graph` lowers the same document to a
+Fluxor graph, whose engines load the programs that came of it. `graph` does not
+read the sealed Plan and does not activate it: a deployment that wants the
+Plan's requirements checked runs `chronicle activate` on it first. No command
+signs a Plan. Activation verifies signatures made elsewhere.
+
 A Chronicle plan is not a Fluxor owner plan. Fluxor uses the word for the
 bounded binary plan its composer emits and its kernel applies (`FLXP` magic,
 staged with `--plan <file>`, kept by the node agent as `current.plan`), which
@@ -88,7 +95,10 @@ Decision, a map stage and an Aggregation's fold and emit are total functions of
 their inputs. No program can reach a clock, randomness, the environment or I/O,
 every program terminates (see [bytecode_policy.md](../bytecode_policy.md)), and
 every number is an integer, so the same input yields the same bits on every
-target.
+target whose capacities hold it. The capacities differ by target: record size,
+string scratch, lanes, panes, and answer size (see the
+[limit register](limit_register.md)). A record past one is refused or answered
+absent, and counted, so a smaller target may answer less, and never otherwise.
 
 A Pipeline adds effects, and the claim widens to match. A pipeline's output is
 a function of its inputs and the responses its effects return. Chronicle does not
@@ -99,11 +109,16 @@ explicit place, the effect.
 Delivery to an effect is at least once. A requester re-sends every exchange
 still open when its provider's link comes back
 ([connectors.md](connectors.md#the-pipeline-on-the-surface)), so an effect may
-run twice and must be idempotent or keyed. An Aggregation's output depends on
-arrival order only through lateness, and each such case is counted rather than
-hidden: data past the correction horizon is dropped (`late_drops`), and a late
-correction that a collection operator cannot retract is refused
-(`non_retractable_drops`).
+run twice and must be idempotent or keyed.
+
+An Aggregation is a function of its events in the order they arrive: the same
+stream replays to the same answers. Arrival order shows in three ways. An event
+whose window has closed corrects it within the correction horizon and is
+dropped past it (`late_drops`). A key that arrives while every lane is held is
+answered absent (`lane_overflows`). A rolling window answers each event over the
+events that have arrived by then, and does not revise an answer. Otherwise a
+window's final value does not depend on the order its events came in, except
+that a running total that leaves `int` on the way is emitted absent.
 
 ## Where retries belong
 
@@ -168,7 +183,8 @@ resource orders_store required {
 Authoring seals that as a `ResourceContract` artefact (its kind and its typed
 operations, each with the exchange method it asks), and the Plan references it
 in `resource_contracts`, so activation refuses the plan on a node that does not
-hold it. An effect on such a resource must name one of its operations. When
+hold it. Every effect names an operation of its resource's contract, which is
+what types it; an effect on a resource without one is refused. When
 lowering, a binding that leaves its method empty takes the operation's, and a
 binding that states a different method is refused.
 
@@ -184,7 +200,7 @@ first; the table names the members of the others.
 
 | Class | Fields |
 |---|---|
-| Sealed and run | compiled programs and their cost bounds; Transformation `requires` and `ensures` guards; Decision rules and default; Aggregation window and trigger, watermark lateness and correction horizon, operators with their filters, and the lane ceiling; `MapSpec`; Pipeline stages, their failure routes, inputs and outputs; Plan artefact refs, resource contracts, dependencies, binding requirements, capabilities, entry points and signatures |
+| Sealed and run | compiled programs and their cost bounds; Transformation `requires` and `ensures` guards; Decision rules and default; Aggregation window and trigger, watermark lateness and correction horizon, operators with their filters, and the lane ceiling; `MapSpec`; Pipeline stages, their failure routes, inputs and outputs; Plan artefact refs, resource contracts, dependencies, binding requirements, capabilities, entry points and signatures. A compiled program runs as the same source compiled again by `graph`, or as a param an operator passes; the Plan's own fields are read by `activate` and by the compatibility check |
 | Sealed, read by nothing | the source text beside each program; rule names; Plan `Provenance`; Aggregation `state` type and `warn_lanes`; `ResourceContract` kind and operations (activation checks that the node holds the contract; `graph` takes an effect's method from the document's own declaration of it) |
 | Run, not sealed | record-frame fields `253` to `255` |
 | Defined, unused | the Schema artefact and `TypeRef.schema`; `ArtefactHeader` `documentation` and `annotations`; `Rule.documentation`; `ResourceContract` protocol, security, delivery and capabilities; `Pipeline.sources` |

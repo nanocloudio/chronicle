@@ -31,8 +31,9 @@ result: a bytecode program per stage, carried as a module param.
   deterministic and a pipeline's output is a function of its inputs and its
   effects' responses.
 - Every artefact is identified by the sha256 of its canonical bytes, and a
-  pipeline version tag is bound to one digest of its program, so the same tag
-  runs the same bytecode on every instance of a fleet.
+  pipeline version tag is bound to one digest of its program, so every instance
+  that holds a tag runs the same bytecode for it
+  ([versioning.md](docs/architecture/versioning.md)).
 
 One engine binary per kind runs any program of that kind. Changing the logic
 means a new param, not a rebuild, and a pipeline can load a new version while it

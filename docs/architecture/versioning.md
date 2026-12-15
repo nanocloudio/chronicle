@@ -7,8 +7,9 @@ choose one per record: the default, or the version the record's selector names.
 A version is a tag bound to a content digest (an 8-byte sha256 prefix of its
 program), and a tag is bound once, so the
 same tag runs the same bytecode on every instance in a fleet. A fleet can run
-mixed versions during a rollout without a separate deployment per version, and
-never serves a record under a version it did not name.
+mixed versions during a rollout without a separate deployment per version. A
+record that names a version is never served under another. One that names none
+runs its instance's default, which can differ between instances mid-rollout.
 
 ## Version selection
 
@@ -38,13 +39,17 @@ instance. Two checks hold it:
 - On the device, an add that names a tag already held with a different digest
   is refused (`TagRebound`) and the table is left untouched. The same tag with
   the same digest changes nothing, the default included.
-- Before a release is committed, `ManifestRef::validate_successor` refuses a
-  manifest that rebinds a tag its predecessor bound, and the `Reconciler`
+- The platform that commits a release calls `ManifestRef::validate_successor`
+  first, which refuses a manifest that rebinds a tag its predecessor bound, and
+  the `Reconciler`
   refuses a manifest that rebinds a tag the instance holds, before it writes any
   control message.
 
 Changed code ships under a new tag. The table holds `MAX_VERSIONS` (8) entries,
-and the reconciler only adds, so drained versions are removed explicitly.
+and the reconciler only adds, so drained versions are removed explicitly. It is
+bounded in bytes too: 8192 for every version's programs together (3072 on
+rp2040), and 4096 for one control message. `validate()` checks neither; the
+device refuses what does not fit and keeps the table it has.
 
 The device does not recompute a version's digest: the digest is computed by the
 control plane and carried in the add message. A tag dropped from a release and
@@ -97,7 +102,7 @@ device's in-place reload.
 ## Fleet propagation
 
 A release is committed once to a replicated key/value store at a monotonically
-increasing revision, and every instance converges on it:
+increasing revision, and every instance that takes its messages converges on it:
 
 <p align="center">
   <img src="../diagrams/fleet.svg"
@@ -110,8 +115,13 @@ the store, and the loop that fetches a snapshot and hands it to the reconciler
 belong to the deploying platform; no graph in this repository runs them. Given a
 snapshot, the reconciler diffs it against the instance's version table and
 returns the control messages that converge it: the versions it lacks, then the
-default flip. It stages and commits an `ActivationBarrier` at the revision, so
-the flip is ordered by the replicated log's index rather than by arrival.
+default flip. A revision no newer than the last one applied changes nothing, so
+a late or repeated snapshot cannot undo a newer one.
+
+The reconciler counts a revision as applied once it has written the messages. It
+does not hear whether the pipeline took them: a pipeline that refuses one (a full
+table) counts it in its `rejected` instrument and stays behind until a newer
+revision. The platform watches that count.
 
 ## Consistency during a rollout
 
@@ -124,10 +134,11 @@ sets of loaded versions, but:
 - an instance behind the current revision fails closed for a version it has not
   yet loaded, answering `503`, so the requester can retry an instance that has
   caught up;
-- the default flips through the converging manifest, ordered by the barrier.
+- a default flips only after the versions it needs are added.
 
-The fleet is never inconsistent, only briefly incomplete, and a request is
-never served under a version it did not name.
+A request that names a version gets that version or a `503`. A request that names
+none may get the old default from one instance and the new one from another until
+the rollout ends; pin the version where that matters.
 
 ## Related documentation
 

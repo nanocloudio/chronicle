@@ -44,8 +44,9 @@ max_record   = { default = 4096, thumbv8m = 1024, thumbv6m = 512 }
 buffer_size  = { default = 4098, thumbv8m = 1026, thumbv6m = 514 }
 
 # Optional distributed activation barrier (in[1]): commit horizons from Clustor's
-# `consensus.committed_entries` (MSG_COMMITTED_ENTRY: [term:u64 LE][index:u64 LE]
-# [body…]; the bare-batch and 16-byte forms are also accepted).
+# `consensus.committed_entries` (MSG_COMMITTED_ENTRY:
+# [partition:u16 LE][term:u64 LE][index:u64 LE][body…]). The port goes on being
+# read after activation, because consensus waits for every reader of it.
 # When a `barrier` param names the (term, index) the restored `state` checkpoint
 # was committed at, the module STAGES that state — processes no events, emits
 # nothing — until a horizon here proves the log durable past that index at the
@@ -54,9 +55,9 @@ buffer_size  = { default = 4098, thumbv8m = 1026, thumbv6m = 514 }
 name         = "barrier_in"
 index        = 1
 direction    = "input"
+# Framed, not records: an entry carries a whole proposal, up to 2,069 bytes.
 content_type = "OctetStream"
-max_record   = 64
-buffer_size  = 256
+buffer_size  = 4096
 
 # Optional checkpoint stream (out[1]): the raw AggState::snapshot bytes, emitted
 # every `checkpoint_every` events when that param is set. A downstream sink
@@ -67,11 +68,11 @@ name         = "checkpoint_out"
 index        = 1
 direction    = "output"
 content_type = "OctetStream"
-# Sized to the proven maximum AggState snapshot so a full state is checkpointable
-# as one retained record, not silently dropped when it exceeds a small ring.
-max_record   = { default = 40960, thumbv6m = 4096 }
+# One whole snapshot is one record. A definition whose lanes could hold more is
+# refused at load, so no state is ever too large to checkpoint.
+max_record   = { default = 61440, thumbv8m = 40960, thumbv6m = 4096 }
 # The ring holds one whole record and its 2-byte length prefix.
-buffer_size  = { default = 40962, thumbv6m = 4098 }
+buffer_size  = { default = 61442, thumbv8m = 40962, thumbv6m = 4098 }
 
 # Producer half of the Clustor binding (raft-propose mode). Wiring proposal_out
 # (out[2]) enables it: the module submits its checkpoint snapshot to
@@ -87,9 +88,11 @@ name         = "proposal_out"
 index        = 2
 direction    = "output"
 content_type = "OctetStream"
-max_record   = 512
+# One log entry: a 3-byte envelope and clustor's 2,048-byte entry body. A
+# checkpoint past it is not proposed, and `proposals_refused` counts it.
+max_record   = 2051
 # The ring holds one whole record and its 2-byte length prefix.
-buffer_size  = 514
+buffer_size  = 2053
 
 [[ports]]
 name         = "assigned_in"
@@ -113,8 +116,11 @@ buffer_size  = 256
 # instruments: `module_mode`, then the saturation / late / correction, checkpoint
 # and term state an edge counter cannot express. `emit_overflow` and the overflow
 # counters refine `outputs_failed`; `arith_overflows` counts emissions that
-# withheld a value because its exact result overflowed i64; `proposals_refused`
-# counts checkpoint proposals consensus refused (MSG_PROPOSAL_REFUSED).
+# withheld a value because its exact result overflowed i64; `emit_failures`
+# counts answers sent with a field absent because `emit` could not compute it, or
+# not sent at all, which `outputs_failed` counts too; `proposals_refused`
+# counts checkpoint proposals consensus refused (MSG_PROPOSAL_REFUSED) and
+# checkpoints larger than one log entry, which are never proposed.
 metrics = [
     "bytes_in", "bytes_out",
     "inputs_observed", "inputs_admitted", "inputs_rejected",
@@ -123,7 +129,7 @@ metrics = [
     "pending_output_bytes",
     "module_mode",
     "emit_overflow", "lane_overflows", "late_drops", "corrections",
-    "pane_overflows", "coll_overflows", "non_retractable_drops",
+    "pane_overflows", "coll_overflows", "emit_failures",
     "events_since_ckpt", "current_term", "work_units", "arith_overflows",
     "proposals_refused",
 ]

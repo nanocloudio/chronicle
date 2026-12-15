@@ -163,6 +163,7 @@ use tc::{
     BlobError,
     Branch,
     Builder,
+    CTy,
     CkptError,
     CkptLoad,
     Connector,
@@ -188,6 +189,7 @@ use tc::{
     TransformationSpec,
     Value,
     VerifyError,
+    Want,
     BIN_BUF,
     KIND_EXPRESSION,
     KIND_PLAN,
@@ -202,6 +204,7 @@ use tc::{
     MEDIA_TYPE_PLAN,
     PROVENANCE_LOCAL_BUILD,
     ROUTE_NONE,
+    SEAL_BUF,
     STAGE_KIND_COMPUTE,
     STAGE_SCRATCH_CAP,
 };
@@ -335,10 +338,12 @@ struct Work {
     buf_a: [u8; REC_BUF],
     buf_b: [u8; REC_BUF],
     /// Container assembly + per-program lowering scratch (`decision`/`agg`).
-    cont: [u8; BIN_BUF],
+    /// `author` seals in `cont` and `scratch`, so they are the larger
+    /// `SEAL_BUF`; what a command prints is held to `BIN_BUF`.
+    cont: [u8; SEAL_BUF],
     code: [u8; BIN_BUF],
     /// Digest-free artefact encoding, for the two-pass seal.
-    scratch: [u8; BIN_BUF],
+    scratch: [u8; SEAL_BUF],
     frame: [u8; REC_BUF],
     out: [u8; OUT_BUF],
     // `.plan` declaration arena. In module state, not on the stack: the
@@ -358,9 +363,9 @@ struct Work {
     u_transformations: [tc::FnDecl; 24],
     u_decisions: [tc::DecisionDecl; 16],
     u_rules: [tc::RuleDecl; 48],
-    /// Per-rule compile buffers for `author`. In state, not on the stack —
-    /// see `author_core::RuleCode`.
-    u_rulecode: tc::RuleCode,
+    /// Where `author` compiles a declaration's programs. In state, not on the
+    /// stack — see `author_core::CodePool`.
+    u_codepool: tc::CodePool,
     u_resources: [tc::ResourceDecl; 8],
     u_pipelines: [tc::PipelineDecl; 16],
     u_stages: [tc::StageDecl; 48],
@@ -578,7 +583,7 @@ fn cmd_seal(
     };
     // Disjoint field borrows: `cont` receives the sealed artefact, `scratch`
     // holds the digest-free pass.
-    match seal_expression(&mut s.cont, &mut s.scratch, &header, &spec) {
+    match seal_expression(&mut s.cont[..BIN_BUF], &mut s.scratch, &header, &spec) {
         Ok((n, d)) => emit_sealed_buf(&s.cont, n, &d, &mut s.out),
         Err(_) => (append(&mut s.out, 0, b"error: artefact too large\n"), 1),
     }
@@ -620,7 +625,7 @@ fn cmd_seal_tf(
         requires: &[],
         ensures: &[],
     };
-    match seal_transformation(&mut s.cont, &mut s.scratch, &header, &spec) {
+    match seal_transformation(&mut s.cont[..BIN_BUF], &mut s.scratch, &header, &spec) {
         Ok((n, d)) => emit_sealed_buf(&s.cont, n, &d, &mut s.out),
         Err(_) => (append(&mut s.out, 0, b"error: artefact too large\n"), 1),
     }
@@ -701,7 +706,7 @@ fn cmd_seal_plan(s: &mut Work, arec: &[u8], argv: &[(usize, usize)], argc: usize
         dependencies: &[],
     };
     match seal_plan(
-        &mut s.cont,
+        &mut s.cont[..BIN_BUF],
         &mut s.scratch,
         &header,
         &refs[..nrefs],
@@ -751,7 +756,7 @@ fn cmd_author(s: &mut Work, hex: &[u8]) -> (usize, i32) {
         &mut s.code,
         &mut s.cont,
         &mut s.scratch,
-        &mut s.u_rulecode,
+        &mut s.u_codepool,
         &mut s.out,
     )
 }
@@ -1001,8 +1006,8 @@ fn cmd_compile_source(
     input_type: &[u8],
     source: &[u8],
 ) -> (usize, i32) {
-    match compile_ir(schema, source, param, input_type, &mut s.cont) {
-        Ok((n, is_msg)) => {
+    match compile_ir(schema, source, param, input_type, Want::Any, &mut s.cont) {
+        Ok((n, ty)) => {
             let Some(hn) = hex_encode(&s.cont[..n], &mut s.prog) else {
                 return (append(&mut s.out, 0, b"error: output too large\n"), 1);
             };
@@ -1013,7 +1018,7 @@ fn cmd_compile_source(
             p = append(
                 &mut s.out,
                 p,
-                if is_msg {
+                if matches!(ty, CTy::Msg(..)) {
                     b"\nmessage\n"
                 } else {
                     b"\nscalar\n"
@@ -1179,7 +1184,7 @@ fn cmd_graph(
         &mut arena,
         &mut s.prog,
         &mut s.code,
-        &mut s.cont,
+        &mut s.cont[..BIN_BUF],
         &mut s.scratch,
         &mut s.out,
         pipeline,
@@ -1669,7 +1674,7 @@ fn cmd_get(s: &mut Work, hex: &[u8]) -> (usize, i32) {
         );
     }
     // SAFETY: `s.syscalls` is the live table installed by module_new.
-    let r = unsafe { blob_get(&*s.syscalls, &mut s.hold, &digest, &mut s.cont) };
+    let r = unsafe { blob_get(&*s.syscalls, &mut s.hold, &digest, &mut s.cont[..BIN_BUF]) };
     match r {
         // "Not yet" is not "not found": hold the command and ask again.
         Err(BlobError::WouldBlock) => (0, WAIT),

@@ -86,7 +86,7 @@ pub const fn by_class(class: u8, tiny: usize, small: usize, host: usize) -> usiz
 
 /// Aggregation lanes (keys held at once) an instance holds.
 pub const fn agg_lanes_for(class: u8) -> usize {
-    by_class(class, 4, 16, 16)
+    by_class(class, 4, 16, 128)
 }
 /// Window panes one lane holds.
 pub const fn agg_panes_for(class: u8) -> usize {
@@ -128,6 +128,89 @@ pub fn agg_panes_needed(size: i64, step: i64, lateness: i64, horizon: i64) -> i6
         (Some(q), Some(r)) => q.saturating_add((r != 0) as i64),
         _ => i64::MAX,
     }
+}
+
+/// Words of state `panes` panes lend a rolling window, which keeps its key's
+/// latest events in them: two an accumulator, and one a collection value.
+pub const fn agg_rolling_words(panes: usize, ops: usize, coll: usize) -> usize {
+    panes * (2 * ops + coll)
+}
+/// Words one kept event takes: its time, which operators fold it, and a value
+/// for each operator that selects one (every kind but count).
+pub const fn agg_rolling_entry_words(value_ops: usize) -> usize {
+    2 + value_ops
+}
+/// The most events a rolling window keeps a key on `class`.
+pub const fn agg_rolling_events_for(class: u8, value_ops: usize) -> usize {
+    let words = agg_rolling_words(
+        agg_panes_for(class),
+        agg_ops_for(class),
+        agg_coll_for(class),
+    );
+    match words.checked_div(agg_rolling_entry_words(value_ops)) {
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+/// The largest answer an aggregation instance delivers, as a record frame.
+pub const fn agg_frame_max_for(class: u8) -> usize {
+    by_class(class, 128, 128, 256)
+}
+/// Maximum length of a byte-string partition key.
+pub const AGG_KEY_CAP: usize = 48;
+/// Bytes of strings an aggregation's key, event time, or an operator's selector
+/// or filter may build for one event.
+pub const AGG_EVENT_SCRATCH: usize = 128;
+/// Buckets of an aggregation's refusal record.
+pub const AGG_REFUSED_BUCKETS: usize = 8;
+/// The largest checkpoint an instance takes or resumes from. One record, and
+/// one `state` param, which carries at most 65,535 bytes.
+pub const fn agg_ckpt_max_for(class: u8) -> usize {
+    by_class(class, 4096, 40960, 61440)
+}
+/// A checkpoint's fixed part: version, operator and pane capacity, definition,
+/// latest event time, seven counters, the refusal record, the lane count, the
+/// processing clock and the checksum.
+pub const AGG_CKPT_GLOBAL_BYTES: usize = 3 + 8 + 8 + 7 * 4 + 8 * AGG_REFUSED_BUCKETS + 1 + 8 + 8;
+/// One lane's, without its panes: slot, key kind, key, refusal mark and pane
+/// count.
+pub const AGG_CKPT_LANE_BYTES: usize = 1 + 1 + 2 + AGG_KEY_CAP + 8 + 1;
+/// One pane's, with `accs` accumulators and `values` collection values in use:
+/// whether it is final, its start, the accumulator count, the events since it
+/// last emitted, and the value count.
+pub const fn agg_ckpt_pane_bytes(accs: usize, values: usize) -> usize {
+    1 + 8 + 1 + 4 + 1 + 16 * accs + 8 * values
+}
+
+/// The most bytes one lane of a tumbling or sliding window checkpoints: every
+/// pane it can need, each with every operator and, when one of them is a
+/// collection, a full cell of `coll` values.
+pub const fn agg_ckpt_window_lane(panes: usize, ops: usize, coll: usize) -> usize {
+    AGG_CKPT_LANE_BYTES + panes * agg_ckpt_pane_bytes(ops, coll)
+}
+
+/// The most bytes one rolling lane checkpoints: `words` of kept events over
+/// panes of `ops` accumulators and `coll` values.
+pub const fn agg_ckpt_rolling_lane(words: usize, ops: usize, coll: usize) -> usize {
+    let per = agg_rolling_words(1, ops, coll);
+    let (full, rest) = match (words.checked_div(per), words.checked_rem(per)) {
+        (Some(q), Some(r)) => (q, r),
+        _ => (0, 0),
+    };
+    let last = if rest == 0 {
+        0
+    } else if rest <= 2 * ops {
+        agg_ckpt_pane_bytes(rest.div_ceil(2), 0)
+    } else {
+        agg_ckpt_pane_bytes(ops, rest - 2 * ops)
+    };
+    AGG_CKPT_LANE_BYTES + full * agg_ckpt_pane_bytes(ops, coll) + last
+}
+
+/// The most bytes `lanes` lanes of `lane` bytes checkpoint.
+pub const fn agg_ckpt_bytes(lanes: usize, lane: usize) -> usize {
+    AGG_CKPT_GLOBAL_BYTES.saturating_add(lanes.saturating_mul(lane))
 }
 
 const TY_BYTES: u8 = 0;

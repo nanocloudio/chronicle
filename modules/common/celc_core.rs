@@ -17,10 +17,10 @@
 //            | IDENT '(' args ')'                  — `size`, `int`, `string`, `has`
 //            | DOTTED ('{' name ':' expr, … '}')?
 //            | DOTTED '(' args ')') ('.' IDENT '(' args ')')*
-// Comparisons accept any operand types except a message construction,
-// arithmetic requires int/uint except `+` on two strings (concatenation),
-// logical ops and `!` require bool, and field values are NOT type-checked
-// against their declaration. A construct used as a field value is packed as a
+// Comparisons require two operands of a kind — integers, bools, or strings and
+// bytes — arithmetic requires int/uint except `+` on two strings
+// (concatenation), logical ops and `!` require bool, and a field's value must
+// be of the type the field declares (`cty_fits`). A construct used as a field value is packed as a
 // nested message frame; a construct anywhere else but the root is refused.
 //
 // Deliberate bounds (all fail closed): identifiers are ASCII-only, expression
@@ -84,6 +84,21 @@ pub enum CelcErr {
     },
     NotBool,
     NotInteger,
+    /// A comparison of two kinds of value, or of messages.
+    NotComparable,
+    /// A field given a value of another type: the field's name (src span), and
+    /// the declared and given types' codes ([`cty_scalar_code`]).
+    FieldType {
+        field_s: u16,
+        field_e: u16,
+        want: u8,
+        got: u8,
+    },
+    /// The whole source came to another type than it was asked for.
+    ResultType {
+        want: u8,
+        got: u8,
+    },
     NestedConstruction,
     Depth,
     Capacity,
@@ -123,7 +138,7 @@ impl CelcFault {
             | CelcErr::UnknownParam(s, _)
             | CelcErr::UnknownFunction(s, _)
             | CelcErr::BadCallArgs(s, _) => s,
-            CelcErr::UnknownField { field_s, .. } => field_s,
+            CelcErr::UnknownField { field_s, .. } | CelcErr::FieldType { field_s, .. } => field_s,
             CelcErr::UnknownMessageType {
                 buf: BUF_SRC, s, ..
             } => s,
@@ -178,7 +193,39 @@ fn arith_ty(a: &CTy, b: &CTy) -> Result<CTy, CelcErr> {
     }
 }
 
-/// Discriminant for a scalar `CTy` (carried in `NotAMessage` for rendering).
+/// Whether a value of type `got` may stand where `want` is declared. `int` and
+/// `uint` are one kind (a frame carries either as the same integer), and every
+/// string is its bytes; bytes become a string only through `string()`. A
+/// message is its name, `wname` and `gname`.
+fn cty_fits(want: &CTy, wname: &[u8], got: &CTy, gname: &[u8]) -> bool {
+    match (want, got) {
+        (CTy::Msg(..), CTy::Msg(..)) => wname == gname,
+        (CTy::Bytes, CTy::Str) => true,
+        (a, b) => a == b || cty_is_int(a) && cty_is_int(b),
+    }
+}
+
+/// Whether `a` and `b` compare: two integers, two bools, or two strings or bytes.
+fn cty_compare(a: &CTy, b: &CTy) -> bool {
+    cty_is_int(a) && cty_is_int(b)
+        || cty_stringish(a) && cty_stringish(b)
+        || *a == CTy::Bool && *b == CTy::Bool
+}
+
+/// The code [`Want::Key`] carries in a [`CelcErr::ResultType`].
+pub const WANT_KEY: u8 = 6;
+
+/// What a source must come to.
+#[derive(Clone, Copy)]
+pub enum Want<'t> {
+    Any,
+    /// A value of the type so named in the schema or params text.
+    Type(&'t [u8]),
+    /// Something to group by: an integer, a string or bytes.
+    Key,
+}
+
+/// Discriminant for a scalar `CTy` (carried in the type errors for rendering).
 pub fn cty_scalar_code(t: &CTy) -> u8 {
     match t {
         CTy::Int => 0,
@@ -242,6 +289,7 @@ fn celc_compile_scoped(
         locals: [None; CELC_MAX_LOCALS],
         nlocals: 0,
         in_field: 0,
+        bare_path: false,
         receiver,
     };
     p.skip_ws();
@@ -289,6 +337,52 @@ pub fn celc_compile_auto(
     Ok(n)
 }
 
+/// [`celc_compile_auto`] for a source that must come to `want`, refused
+/// otherwise. Returns the length and the type it came to.
+pub fn celc_compile_as(
+    schema: &[u8],
+    params: &[u8],
+    src: &[u8],
+    want: Want,
+    out: &mut [u8],
+) -> Result<(usize, CTy), CelcFault> {
+    let (mut n, ty) = celc_compile_ty(schema, params, src, out)?;
+    let refused = match want {
+        Want::Any => None,
+        Want::Type(name) => {
+            let w = cty_named(name);
+            (!cty_fits(&w, name, &ty, cty_name(schema, params, &ty))).then(|| cty_scalar_code(&w))
+        }
+        Want::Key => (!cty_is_int(&ty) && !cty_stringish(&ty)).then_some(WANT_KEY),
+    };
+    if let Some(want) = refused {
+        let got = cty_scalar_code(&ty);
+        return Err(CelcFault::new(CelcErr::ResultType { want, got }, 0));
+    }
+    if !matches!(ty, CTy::Msg(..)) {
+        let end = CelcFault::new(CelcErr::Capacity, src.len());
+        *out.get_mut(n).ok_or(end)? = ir::RET;
+        n += 1;
+    }
+    Ok((n, ty))
+}
+
+/// The type the schema text calls `name`; a message's span is the name itself.
+fn cty_named(name: &[u8]) -> CTy {
+    resolve_schema_type(name, 0, name.len())
+}
+
+/// The message name `ty` refers to, or empty for a scalar.
+fn cty_name<'t>(schema: &'t [u8], params: &'t [u8], ty: &CTy) -> &'t [u8] {
+    match *ty {
+        CTy::Msg(in_params, s, e) => {
+            let buf = if in_params { params } else { schema };
+            buf.get(s as usize..e as usize).unwrap_or(&[])
+        }
+        _ => &[],
+    }
+}
+
 /// One dotted-name segment: a span into the source.
 #[derive(Clone, Copy)]
 struct Seg {
@@ -324,6 +418,9 @@ struct Celc<'a> {
     /// Non-zero while compiling a construction's FIELD VALUE: a construction
     /// met there is a nested message, packed into its frame, not built.
     in_field: usize,
+    /// Set while compiling `has()`'s argument, which asks whether the field is
+    /// there, so a bool field is left as the path to it.
+    bare_path: bool,
 }
 
 impl Celc<'_> {
@@ -494,11 +591,14 @@ impl Celc<'_> {
             return Ok((lt, root));
         };
         self.pos += len;
-        let (_rt, rroot) = self.add_level()?;
-        // Any operand types compare, but a construction is no operand: it
-        // ends the program with its message, so nothing after it would run.
+        let (rt, rroot) = self.add_level()?;
+        // A construction is no operand: it ends the program with its message,
+        // so nothing after it would run.
         if root || rroot {
             return Err(CelcErr::NestedConstruction);
+        }
+        if !cty_compare(&lt, &rt) {
+            return Err(CelcErr::NotComparable);
         }
         self.put1(tag)?;
         Ok((CTy::Bool, false))
@@ -670,7 +770,9 @@ impl Celc<'_> {
     fn has_macro(&mut self, name: Seg) -> Result<(CTy, bool), CelcErr> {
         let mark = self.w;
         self.depth += 1;
+        self.bare_path = true;
         let r = self.expr();
+        self.bare_path = false;
         self.depth -= 1;
         r?;
         let emitted = &self.out[mark..self.w];
@@ -916,6 +1018,13 @@ impl Celc<'_> {
         for n in &numbers[..tail.len()] {
             self.put(&n.to_le_bytes())?;
         }
+        // A frame carries a bool as an integer, 0 or 1; read, it is the bool it
+        // says. One that is absent stays absent.
+        if current == CTy::Bool && !self.bare_path {
+            self.put1(ir::INT)?;
+            self.put(&0i64.to_le_bytes())?;
+            self.put1(ir::CMP_NE)?;
+        }
         Ok((current, false))
     }
 
@@ -1046,8 +1155,8 @@ impl Celc<'_> {
                 self.in_field -= 1;
                 // A construction here is nested (packed, root flag clear),
                 // so the value is never a construction root.
-                r?;
-                let (number, _fty) = find_field(self.schema, body, self.seg_bytes(fname))?.ok_or(
+                let (vty, _) = r?;
+                let (number, fty) = find_field(self.schema, body, self.seg_bytes(fname))?.ok_or(
                     CelcErr::UnknownField {
                         buf: BUF_SCHEMA,
                         msg_s: name_span.0,
@@ -1056,7 +1165,16 @@ impl Celc<'_> {
                         field_e: fname.e,
                     },
                 )?;
-                // Field value types are NOT checked against the declaration.
+                let vname = cty_name(self.schema, self.params, &vty);
+                let fname_ty = cty_name(self.schema, self.params, &fty);
+                if !cty_fits(&fty, fname_ty, &vty, vname) {
+                    return Err(CelcErr::FieldType {
+                        field_s: fname.s,
+                        field_e: fname.e,
+                        want: cty_scalar_code(&fty),
+                        got: cty_scalar_code(&vty),
+                    });
+                }
                 if nested {
                     // A frame numbers its fields in one byte.
                     if number > u8::MAX as u32 || n >= nums.len() {

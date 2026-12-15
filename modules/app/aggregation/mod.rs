@@ -7,7 +7,7 @@
 //!   [key prog][time prog][emit prog]           (prog = [cost:u32][len:u16][code])
 //!   [nops:u8] then per op
 //!     [kind:u8][param:u16, TopK and Quantile only][selector prog][filter prog]
-//!   [trigger: none | 1 | 2 count:u32 | 3 count:u32]
+//!   [trigger: none | 0 | 1 | 2 count:u32 | 3 count:u32 | 4 count:u32]
 //! or the same definition as the `ir` param, its programs as flat checked IR,
 //! which this module lowers at load (`lower_core::lower_def`).
 //! So one aggregation binary runs ANY Aggregation: the compiler emits the
@@ -53,6 +53,8 @@ pub mod agg {
     const AGG_CAP_PANES: usize = agg_panes_for(CLASS);
     const AGG_CAP_OPS: usize = agg_ops_for(CLASS);
     const AGG_CAP_COLL: usize = agg_coll_for(CLASS);
+    const AGG_CAP_CKPT: usize = agg_ckpt_max_for(CLASS);
+    const AGG_CAP_FRAME: usize = agg_frame_max_for(CLASS);
 
     include!("../../common/vm_core.rs");
     include!("../../common/pipeline_core.rs");
@@ -72,8 +74,7 @@ pub mod agg {
 use agg::{
     admit_frame, agg_op_read, drain_all, frame_len, ingest, lower_def, read_prog, Accounting,
     Admit, AggSpec, AggState, BarrierGate, BlobIn, Durability, EmitTrigger, Mode, OpSpec, Pending,
-    Staged, SysChan, ACCT_IS_GAUGE, ACCT_METRIC_COUNT, COLL_CAP, KEY_CAP, MAX_LANES, MAX_OPS,
-    MAX_PANES, REFUSED_BUCKETS,
+    Staged, SysChan, ACCT_IS_GAUGE, ACCT_METRIC_COUNT, MAX_LANES, MAX_OPS, MAX_PANES, MAX_SNAPSHOT,
 };
 use agg::{proposal_reply_action, ReplyAction};
 
@@ -88,8 +89,7 @@ include!("../../common/telemetry_core.rs");
 ///
 /// Three classes rather than two, because this module's buffers span two orders of
 /// magnitude and the middle one carries its own answer: at the full capacities the
-/// engine asks 312,576 B, which exceeds RP2350's 245,760 B arena as well as
-/// RP2040's 65,536 B. A single MCU class would therefore have to be the smallest
+/// engine asks more than RP2350's 245,760 B arena as well as RP2040's 65,536 B. A single MCU class would therefore have to be the smallest
 /// one, and an RP2350 would hold a fraction of what its arena can afford.
 ///
 /// RP2040 class: the whole arena is 64 KiB.
@@ -125,20 +125,14 @@ const CONT_BUF: usize = agg::agg_cont_buf_for(CLASS);
 /// Input event buffer, sized to the port max_record so a whole typed event frame
 /// from an upstream pipeline/decision module is admitted — never a partial.
 const REC_BUF: usize = by_arena(512, 1024, 4096);
-/// Largest single emitted window frame retained for delivery. An aggregation
-/// result (a key plus a handful of operator values) is well under this.
+/// Largest answer the engine gives, so the largest the queue holds.
 ///
 /// It is the dominant term in the emission queue, which holds a whole event's
 /// fan-out, so every byte here costs `EMIT_FRAMES_PER_EVENT` bytes of state — 256
-/// of them wherever the lane and pane capacities are at full. That leverage is why
-/// the MCU classes take 128: at 512 the queue is 131,584 B, and at 128 it is 33,280
-/// B on RP2350 and 4,160 B on RP2040, which is the largest saving available in
-/// this module without narrowing a port.
-///
-/// Keyed on `SMALL` rather than by class, because an aggregation result is a key
-/// plus a handful of operator values either way; 128 bytes is generous for one and
-/// there is nothing a third size would buy.
-const EMIT_FRAME_MAX: usize = if SMALL { 128 } else { 512 };
+/// of them on RP2350 and 2,048 on a host. That leverage is why the MCU classes
+/// take 128 (`agg_frame_max_for`): an aggregation result is a key plus a handful
+/// of operator values.
+const EMIT_FRAME_MAX: usize = agg::EMIT_FRAME_CAP;
 /// Frames one event can emit: every live pane on an `OnProcessing` trigger, then
 /// again on finalization. DERIVED from the lane/pane capacities rather than
 /// written as a number — the queue's contract is that it holds a *whole event's*
@@ -152,43 +146,16 @@ const EMIT_FRAMES_PER_EVENT: usize = MAX_LANES * MAX_PANES * 2;
 /// one frame per step, and the next event is not admitted until the queue empties.
 const EMIT_Q_CAP: usize = EMIT_FRAMES_PER_EVENT * (2 + EMIT_FRAME_MAX);
 
-/// The exact bound on what `AggState::snapshot` can produce, from its own wire
-/// layout (`agg_core::snapshot`). Every term is a capacity this module already
-/// declares, so the three cannot drift apart:
-///
-/// - global: `[ver:u8][max_ops:u8][max_panes:u8][max_event_time:i64]` + seven
-///   `u32` counters + `[refused:i64 × REFUSED_BUCKETS]` + `[nlanes:u8]` +
-///   `[processing_clock:u64]`;
-/// - per lane: `[slot:u8][key_is_int:u8][key_len:u16][key…KEY_CAP][refused_at:i64][npanes:u8]`
-///   (an int key's 8 bytes are fewer than a full byte key's);
-/// - per pane: `[finalized:u8][window_start:i64]` + `[a:i64][b:i64]×MAX_OPS`
-///   + `[since_emit:u32][coll_len:u8]` + `[i64 × COLL_CAP]`.
-const SNAPSHOT_GLOBAL_BYTES: usize = 3 + 8 + 7 * 4 + 8 * REFUSED_BUCKETS + 1 + 8;
-const SNAPSHOT_LANE_BYTES: usize = 1 + 1 + 2 + KEY_CAP + 8 + 1;
-const SNAPSHOT_PANE_BYTES: usize = 1 + 8 + 16 * MAX_OPS + 4 + 1 + 8 * COLL_CAP;
-// One line, and pinned that way: the limit register extracts a constant's
-// right-hand side per line, so a rustfmt wrap would read as an empty value.
-#[rustfmt::skip]
-const SNAPSHOT_EXACT: usize = SNAPSHOT_GLOBAL_BYTES + MAX_LANES * (SNAPSHOT_LANE_BYTES + MAX_PANES * SNAPSHOT_PANE_BYTES);
-/// The largest snapshot the module will stage, so EVERY admitted state is
-/// checkpointable. `SNAPSHOT_EXACT` plus 10% headroom, rounded up to a 4 KiB
-/// boundary: 40,960 at the full capacities, 4,096 at `TINY`. The
-/// checkpoint buffer and the `checkpoint_out` record are both sized to this, so a
-/// full snapshot travels as one retained record — delivered atomically, retained
-/// on a full ring, with no chunk-reassembly protocol and no loss under RETRY.
-///
-/// The headroom is there because `SNAPSHOT_EXACT` is exact for the LAYOUT, and a
-/// rounded staging buffer costs nothing a 4 KiB granule was not going to spend
-/// anyway.
-const MAX_SNAPSHOT: usize = ((SNAPSHOT_EXACT * 110) / 100).div_ceil(4096) * 4096;
-/// The point of deriving it: a capacity change that outgrows the staging buffer
-/// fails the build instead of returning `None` from `snapshot` at runtime and
-/// skipping every checkpoint.
-const _: () = assert!(MAX_SNAPSHOT >= SNAPSHOT_EXACT);
-/// `Pending` addresses the retained checkpoint record with a `u16` cursor, so a
-/// capacity growth that pushed the snapshot past 64 KiB would wrap it. Asserted
-/// rather than commented, since the cursor width is not visible from here.
+/// `Pending` addresses the retained checkpoint record with a `u16` cursor, and
+/// the `state` param that resumes from it carries a `u16` length. Every
+/// definition is held to the bound at load (`AggSpec::check`), so every state an
+/// instance reaches is checkpointable.
 const _: () = assert!(MAX_SNAPSHOT <= u16::MAX as usize);
+
+/// The largest proposal consensus takes: its 3-byte envelope and an entry body
+/// of 2,048 bytes (clustor's `MAX_ENTRY_BODY`), the correlation included.
+const PROPOSAL_MAX: usize = 3 + 2048;
+const _: () = assert!(PROPOSAL_MAX <= MAX_SNAPSHOT);
 
 #[repr(C)]
 struct ModuleState {
@@ -235,12 +202,14 @@ struct ModuleState {
     ckpt_chan: i32,
     ckpt_every: u32,
     events_since_ckpt: u32,
+    /// The same interval for proposals, which go out beside `checkpoint_out`.
+    events_since_prop: u32,
     // Distributed activation barrier (Clustor state.distributed.raft.v1). When a
     // `barrier` param gives the (term, index) the restored `state` checkpoint was
     // committed at, the module STAGES that state — it processes no events and
     // emits nothing — until a commit horizon (barrier_in, in[1]) proves
     // the replicated log durable past that index AT THE MATCHING TERM (log-index,
-    // term-fenced; BarrierGate). No barrier param ⇒ active immediately (back-compat).
+    // term-fenced; BarrierGate). No barrier param ⇒ active immediately.
     barrier_in: BlobIn,
     barrier_chan: i32,
     barrier_buf: [u8; 64],
@@ -256,8 +225,8 @@ struct ModuleState {
     // GENERATIONS — after activation the module periodically re-proposes the
     // current state under a FRESH `corr` and re-proposes on a term change, so state
     // is replicated over time, not only fenced once at boot. Commit-acknowledged
-    // retry-until-durable and proposals larger than one record are clustor-
-    // coordinated and out of a single module's scope.
+    // retry-until-durable is clustor-coordinated and out of a single module's
+    // scope. A state larger than one log entry is not replicated, and says so.
     raft_mode: bool,
     proposal_chan: i32,
     assigned_chan: i32,
@@ -268,7 +237,8 @@ struct ModuleState {
     /// The correlation whose append the gate holds (0: none yet) — so a
     /// `Superseded` verdict re-proposes once, not on every horizon.
     awaiting: u64,
-    /// Proposals consensus refused (`MSG_PROPOSAL_REFUSED`), every status.
+    /// Proposals consensus refused (`MSG_PROPOSAL_REFUSED`), every status, and
+    /// checkpoints too large to propose.
     refused: u32,
     /// No proposal before this `dev_millis` — set by a refusal.
     retry_at_ms: u64,
@@ -377,6 +347,7 @@ pub extern "C" fn module_new(
         s.ckpt_chan = dev_channel_port(sys, 1, 1); // out[1]: checkpoint stream
         s.ckpt_every = 0;
         s.events_since_ckpt = 0;
+        s.events_since_prop = 0;
         s.barrier_in = BlobIn::new();
         s.barrier_chan = dev_channel_port(sys, 0, 1); // input[1]: commit horizon
         s.gate = BarrierGate::new();
@@ -430,6 +401,7 @@ pub extern "C" fn module_new(
         // (a window shape this target cannot fold, more operators than it
         // holds, a trigger it cannot read) is a terminal fault, named here,
         // not an instance that silently takes no events.
+        let mut definition = None;
         if !cut && (s.ir_in.given() || s.prog_in.given()) {
             let mut ops = [OpSpec {
                 kind: agg::AggOp::Count,
@@ -438,7 +410,9 @@ pub extern "C" fn module_new(
                 predicate: &[],
                 pred_cost: 0,
             }; MAX_OPS];
-            if build_spec(&s.cont[..s.cont_len as usize], &mut ops).is_none() {
+            definition =
+                build_spec(&s.cont[..s.cont_len as usize], &mut ops).map(|(d, _)| d.scan().is_ok());
+            if definition != Some(true) {
                 s.faulted = true;
                 let m: &'static [u8] =
                     b"[aggregation] FAULT: the definition does not load on this target";
@@ -475,6 +449,28 @@ pub extern "C" fn module_new(
                 }
             }
         }
+        // The checkpoints this instance writes name its definition, and it
+        // resumes only from one that does: accumulators read as another
+        // definition's would be wrong numbers, not an error.
+        if definition == Some(true) {
+            let mut ops = [OpSpec {
+                kind: agg::AggOp::Count,
+                selector: &[],
+                sel_cost: 0,
+                predicate: &[],
+                pred_cost: 0,
+            }; MAX_OPS];
+            let bound = match build_spec(&s.cont[..s.cont_len as usize], &mut ops) {
+                Some((spec, _)) => s.agg.bind(&spec),
+                None => false,
+            };
+            if !bound {
+                s.faulted = true;
+                let m: &'static [u8] =
+                    b"[aggregation] FAULT: supplied checkpoint is not one this definition resumes";
+                dev_log(sys, 1, m.as_ptr(), m.len());
+            }
+        }
         // Distributed activation barrier: if a `barrier` param gives the (term,
         // index) the restored checkpoint was committed at, STAGE the state — hold
         // it inactive until the commit horizon proves it durable past that
@@ -504,7 +500,8 @@ pub extern "C" fn module_new(
                         s.barrier_buf[15],
                     ]);
                     if index > 0 {
-                        s.gate.appended(term, index);
+                        // The param names no partition: it is the first one.
+                        let _ = s.gate.appended(0, term, index);
                         s.active = false; // staged until the barrier is crossed
                         dev_log(sys, 3, b"[aggregation] staged behind barrier".as_ptr(), 35);
                     }
@@ -536,34 +533,25 @@ pub extern "C" fn module_new(
     }
 }
 
-/// Drain leader_state (in[3]): track the current raft term from MSG_LEADER_HINT
-/// `[0x09][len][leader_id:u8][term:u64 LE]`, so a proposal can be stamped with the
-/// term it was appended at (the barrier's fence). Bounded / panic-free.
+/// Drain leader_state (in[3]): track the current raft term from MSG_LEADER_HINT,
+/// so that nothing is proposed before there is a leader to take it. Bounded /
+/// panic-free.
 unsafe fn drain_leader(s: &mut ModuleState, sys: &SyscallTable) {
     if s.leader_chan < 0 {
         return;
     }
-    let poll = (sys.channel_poll)(s.leader_chan, 0x01);
-    if poll <= 0 || (poll as u32 & 0x01) == 0 {
-        return;
-    }
-    let n = (sys.channel_read)(
+    let (msg, got, _) = net_read_frame_sized(
+        sys,
         s.leader_chan,
         s.barrier_buf.as_mut_ptr(),
         s.barrier_buf.len(),
     );
-    if n <= 0 {
+    if msg == 0 {
         return;
     }
-    let buf = &s.barrier_buf[..n as usize];
-    // [msg=0x09][len:u16][leader_id:u8][term:u64 LE] — 12 bytes framed.
-    if buf.len() >= 12 && buf[0] == 0x09 && buf[3] != 0xFF {
-        let term = u64::from_le_bytes([
-            buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
-        ]);
-        if term > s.current_term {
-            s.current_term = term;
-        }
+    let buf = &s.barrier_buf[..3 + got];
+    if let Some(term) = agg::decode_leader_term(buf) {
+        s.current_term = s.current_term.max(term);
     }
 }
 
@@ -577,18 +565,35 @@ unsafe fn try_propose(s: &mut ModuleState, sys: &SyscallTable) {
     if s.retry_at_ms != 0 && dev_millis(sys) < s.retry_at_ms {
         return;
     }
-    let mut snap = [0u8; 512];
-    let sn = match s.agg.snapshot(&mut snap) {
-        Some(n) if n <= 512 - 11 => n,
-        _ => return,
+    // Built where a checkpoint is staged, when none is waiting there to go out.
+    if !s.ckpt_pending.is_empty() {
+        return;
+    }
+    const HEAD: usize = 3 + 8; // the envelope, then the correlation
+    let pf = core::slice::from_raw_parts_mut(s.ckpt_stage.as_mut_ptr(), PROPOSAL_MAX);
+    let Some(sn) = s.agg.snapshot(&mut pf[HEAD..]) else {
+        // More state than consensus takes in one entry. The same state would
+        // not fit later either: staged, it can never be fenced; running, this
+        // generation is dropped, counted, and the next interval tries again.
+        s.refused = s.refused.wrapping_add(1);
+        if s.active {
+            s.events_since_prop = 0;
+            s.repropose = false;
+            let m: &'static [u8] =
+                b"[aggregation] checkpoint is larger than one log entry: not replicated";
+            dev_log(sys, 2, m.as_ptr(), m.len());
+        } else {
+            s.faulted = true;
+            let m: &'static [u8] = b"[aggregation] FAULT: checkpoint is larger than one log entry";
+            dev_log(sys, 1, m.as_ptr(), m.len());
+        }
+        return;
     };
     let plen = 8 + sn; // corr + body
-    let mut pf = [0u8; 512];
-    pf[0] = 0x10; // MSG_CLIENT_PROPOSAL
+    pf[0] = agg::MSG_CLIENT_PROPOSAL;
     pf[1] = (plen & 0xff) as u8;
     pf[2] = (plen >> 8) as u8;
-    pf[3..11].copy_from_slice(&s.corr.to_le_bytes());
-    pf[11..11 + sn].copy_from_slice(&snap[..sn]);
+    pf[3..HEAD].copy_from_slice(&s.corr.to_le_bytes());
     let total = 3 + plen;
     let poll = (sys.channel_poll)(s.proposal_chan, 0x02);
     if poll > 0 && (poll as u32 & 0x02) != 0 {
@@ -602,7 +607,7 @@ unsafe fn try_propose(s: &mut ModuleState, sys: &SyscallTable) {
                 sys,
                 3,
                 b"[aggregation] checkpoint proposed to raft".as_ptr(),
-                40,
+                41,
             );
         }
     }
@@ -611,7 +616,7 @@ unsafe fn try_propose(s: &mut ModuleState, sys: &SyscallTable) {
 /// Drain assigned_in (in[2]), one message a step, before and after activation.
 ///
 /// MSG_PROPOSAL_ASSIGNED for OUR correlation id, while staged: record the
-/// assigned (current_term, wal_index) in the barrier gate so the commit horizon
+/// assigned (partition, term, index) in the barrier gate so the commit horizon
 /// on barrier_in can rule it durable.
 ///
 /// MSG_PROPOSAL_REFUSED for OUR correlation id: consensus will never assign it,
@@ -626,32 +631,31 @@ unsafe fn drain_assigned(s: &mut ModuleState, sys: &SyscallTable) {
     if s.assigned_chan < 0 {
         return;
     }
-    let poll = (sys.channel_poll)(s.assigned_chan, 0x01);
-    if poll <= 0 || (poll as u32 & 0x01) == 0 {
-        return;
-    }
-    let n = (sys.channel_read)(
+    let (msg, got, _) = net_read_frame_sized(
+        sys,
         s.assigned_chan,
         s.barrier_buf.as_mut_ptr(),
         s.barrier_buf.len(),
     );
-    if n <= 0 {
+    if msg == 0 {
         return;
     }
-    let buf = &s.barrier_buf[..n as usize];
+    let buf = &s.barrier_buf[..3 + got];
     match proposal_reply_action(buf, s.corr, s.proposed, !s.active, dev_millis(sys)) {
-        ReplyAction::Append { index, term } => {
-            // The term the entry was appended in, when consensus says it:
-            // the gate's fence is that term, not whichever this module
-            // last heard.
-            s.gate.appended(term.unwrap_or(s.current_term), index);
+        ReplyAction::Append {
+            partition,
+            term,
+            index,
+        } => {
+            let verdict = s.gate.appended(partition, term, index);
             s.awaiting = s.corr;
             dev_log(
                 sys,
                 3,
                 b"[aggregation] checkpoint assigned a log index".as_ptr(),
-                45,
+                46,
             );
+            on_verdict(s, sys, verdict);
         }
         ReplyAction::Retry { retry_at_ms } => {
             s.refused = s.refused.wrapping_add(1);
@@ -683,59 +687,45 @@ unsafe fn drain_assigned(s: &mut ModuleState, sys: &SyscallTable) {
 
 /// Drain the commit-horizon channel (barrier_in / consensus.committed_entries)
 /// and feed each horizon to the barrier gate. When the pending checkpoint
-/// crosses the term-fenced log-index barrier, activate the module. Accepts the
-/// framed `MSG_COMMITTED_ENTRY` form `[0x24][len:u16][term:8][index:8][body…]`,
-/// the framed `MSG_COMMITTED_BATCH` form `[0x23][len:u16][term:8][index:8]`
-/// (19 B), or a bare `[term:8][index:8]` (16 B). Panic-free / bounded.
+/// crosses the term-fenced log-index barrier, activate the module.
+///
+/// The frame is `[0x24][len:u16]` and a payload that opens with the partition,
+/// term and index; the entry behind them, which may be a whole checkpoint, is
+/// dropped with the frame. Consensus holds back for a reader that does not read,
+/// so this goes on reading once the module is active. Panic-free / bounded.
 unsafe fn drain_barrier(s: &mut ModuleState, sys: &SyscallTable) {
-    if s.active || s.barrier_chan < 0 {
-        return;
+    let mut left = BARRIER_READS;
+    while left > 0 {
+        left -= 1;
+        let (msg, got, _) = net_read_frame_sized(
+            sys,
+            s.barrier_chan,
+            s.barrier_buf.as_mut_ptr(),
+            s.barrier_buf.len(),
+        );
+        if msg == 0 {
+            return;
+        }
+        if s.active || msg != agg::MSG_COMMITTED_ENTRY {
+            continue;
+        }
+        let payload = &s.barrier_buf[3..3 + got];
+        if let Some((partition, term, index)) = agg::decode_committed_entry(payload) {
+            let verdict = s.gate.horizon(partition, term, index);
+            on_verdict(s, sys, verdict);
+        }
     }
-    let poll = (sys.channel_poll)(s.barrier_chan, 0x01);
-    if poll <= 0 || (poll as u32 & 0x01) == 0 {
-        return;
-    }
-    let n = (sys.channel_read)(
-        s.barrier_chan,
-        s.barrier_buf.as_mut_ptr(),
-        s.barrier_buf.len(),
-    );
-    if n <= 0 {
-        return;
-    }
-    let buf = &s.barrier_buf[..n as usize];
-    // MSG_COMMITTED_ENTRY = 0x24 ([term][index][body…]) and
-    // MSG_COMMITTED_BATCH = 0x23; both carry [term:u64 LE][index:u64 LE] first.
-    let payload = if buf.len() >= 19 && (buf[0] == 0x23 || buf[0] == 0x24) {
-        &buf[3..19]
-    } else if buf.len() >= 16 {
-        &buf[..16]
-    } else {
-        return;
-    };
-    let term = u64::from_le_bytes([
-        payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
-        payload[7],
-    ]);
-    let index = u64::from_le_bytes([
-        payload[8],
-        payload[9],
-        payload[10],
-        payload[11],
-        payload[12],
-        payload[13],
-        payload[14],
-        payload[15],
-    ]);
-    match s.gate.horizon(term, index) {
+}
+
+/// Committed entries read in one step.
+const BARRIER_READS: usize = 8;
+
+unsafe fn on_verdict(s: &mut ModuleState, sys: &SyscallTable, verdict: Durability) {
+    match verdict {
         Durability::Durable { .. } => {
             s.active = true;
-            dev_log(
-                sys,
-                3,
-                b"[aggregation] barrier crossed: activated".as_ptr(),
-                40,
-            );
+            let m: &'static [u8] = b"[aggregation] barrier crossed: activated";
+            dev_log(sys, 3, m.as_ptr(), m.len());
         }
         // A newer term committed past our append: the entry may be gone. The
         // gate keeps it pending for a re-append, so propose the state again
@@ -770,22 +760,6 @@ fn build_spec<'a>(
     let correction_horizon = i64::from_le_bytes([
         cont[28], cont[29], cont[30], cont[31], cont[32], cont[33], cont[34], cont[35],
     ]);
-    // A sliding window's step is at most its size, and a key's windows fit
-    // the panes a lane holds on this target, so none is ever left unopened.
-    if window_size <= 0 || window_step < 0 || window_step > window_size {
-        return None;
-    }
-    let step = if window_step > 0 {
-        window_step
-    } else {
-        window_size
-    };
-    if lateness < 0
-        || correction_horizon < 0
-        || agg::agg_panes_needed(window_size, step, lateness, correction_horizon) > MAX_PANES as i64
-    {
-        return None;
-    }
     let (key_cost, key_code, o1) = read_prog(cont, 36)?;
     let (time_cost, time_code, o2) = read_prog(cont, o1)?;
     let (emit_cost, emit_code, o3) = read_prog(cont, o2)?;
@@ -814,36 +788,28 @@ fn build_spec<'a>(
         };
         i += 1;
     }
-    // One collection operator per definition: the pane holds a single
-    // collection cell. Refused here, at load, rather than on every event.
-    let collections = ops[..nops]
-        .iter()
-        .filter(|o| o.kind.is_collection())
-        .count();
-    if collections > 1 {
-        return None;
-    }
     // The trailing emit trigger (`EmitTrigger::decode`): none is OnClose, and
     // one that does not read is refused with the rest of the definition.
     let emit_trigger = EmitTrigger::decode(cont.get(off..).unwrap_or(&[]))?;
-    Some((
-        AggSpec {
-            window_size,
-            window_step,
-            lateness,
-            correction_horizon,
-            key_code,
-            key_cost,
-            time_code,
-            time_cost,
-            ops: &ops[..nops],
-            emit_code,
-            emit_cost,
-            max_lanes,
-            emit_trigger,
-        },
-        nops,
-    ))
+    let spec = AggSpec {
+        window_size,
+        window_step,
+        lateness,
+        correction_horizon,
+        key_code,
+        key_cost,
+        time_code,
+        time_cost,
+        ops: &ops[..nops],
+        emit_code,
+        emit_cost,
+        max_lanes,
+        emit_trigger,
+    };
+    // A window or operator set this target cannot fold is refused here, at
+    // load, rather than on every event.
+    spec.check().ok()?;
+    Some((spec, nops))
 }
 
 /// Emit a checkpoint on out[1] when the event interval has elapsed and the
@@ -921,8 +887,13 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             tlm_counter(sys, midx, t, b + 4, s.agg.corrections() as u64);
             tlm_counter(sys, midx, t, b + 5, s.agg.pane_overflows() as u64);
             tlm_counter(sys, midx, t, b + 6, s.agg.coll_overflows() as u64);
-            tlm_counter(sys, midx, t, b + 7, s.agg.non_retractable_drops() as u64);
-            tlm_gauge(sys, midx, t, b + 8, s.events_since_ckpt as u64);
+            tlm_counter(sys, midx, t, b + 7, s.agg.emit_failures() as u64);
+            let since = if s.ckpt_chan >= 0 {
+                s.events_since_ckpt
+            } else {
+                s.events_since_prop
+            };
+            tlm_gauge(sys, midx, t, b + 8, since as u64);
             tlm_gauge(sys, midx, t, b + 9, s.current_term);
             // work units — window emissions produced (fold/finalize work).
             tlm_counter(sys, midx, t, b + 10, s.acct.work_units);
@@ -953,6 +924,11 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             drain_barrier(s, sys);
             if !s.active {
                 return StepReturn::Continue;
+            }
+        } else {
+            drain_barrier(s, sys);
+            if s.raft_mode {
+                drain_leader(s, sys);
             }
         }
 
@@ -998,15 +974,14 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             // it is proposed again (`repropose`) rather than lost.
             drain_assigned(s, sys);
         }
-        if s.raft_mode && s.ckpt_every > 0 && (s.events_since_ckpt >= s.ckpt_every || s.repropose) {
-            drain_leader(s, sys);
+        if s.raft_mode && s.ckpt_every > 0 && (s.events_since_prop >= s.ckpt_every || s.repropose) {
             if s.proposed {
                 s.corr = s.corr.wrapping_add(1);
                 s.proposed = false;
             }
             try_propose(s, sys);
             if s.proposed {
-                s.events_since_ckpt = 0;
+                s.events_since_prop = 0;
                 s.repropose = false;
             }
         }
@@ -1061,7 +1036,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         let mut captured: u32 = 0;
         let mut captured_bytes: u32 = 0;
         let mut dropped: u32 = 0;
-        let _ = ingest(&mut s.agg, &spec, frame, |out_frame| {
+        let lost = s.agg.answers_lost();
+        let folded = ingest(&mut s.agg, &spec, frame, |out_frame| {
             let flen = out_frame.len();
             let t = *tail_ptr as usize;
             if flen > EMIT_FRAME_MAX || t + 2 + flen > EMIT_Q_CAP {
@@ -1088,15 +1064,24 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         if captured > 0 {
             s.acct.outputs_staged_bulk(captured, captured_bytes);
         }
+        // An answer the engine could not give at all failed too.
+        dropped += s.agg.answers_lost().saturating_sub(lost);
         if dropped > 0 {
             s.acct.outputs_failed_bulk(dropped);
         }
         if captured == 0 {
-            s.acct.input_succeeded();
+            if folded.is_ok() {
+                s.acct.input_succeeded();
+            } else {
+                // Refused: a key, time or value the engine cannot read. It
+                // moved no state.
+                s.acct.input_failed();
+            }
         }
         // work units: this event's window emissions are its fold/finalize work.
         s.acct.add_work(captured as u64);
         s.events_since_ckpt = s.events_since_ckpt.wrapping_add(1);
+        s.events_since_prop = s.events_since_prop.wrapping_add(1);
         StepReturn::Continue
     }
 }

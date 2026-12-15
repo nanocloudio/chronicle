@@ -29,8 +29,8 @@ plan t.split {
 
   pipeline process(a: t.Item) -> t.Item {
     call first = bump(a);
-    call sorted = classify(a);
-    call second = bump(a);
+    call sorted = classify(first);
+    call second = bump(sorted);
     return second;
   }
 

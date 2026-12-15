@@ -43,9 +43,12 @@ the graph's author.
 A `.plan` declares what a pipeline needs, never what serves it:
 
 ```text
-resource orders_store required;
+resource orders_store required {
+  kind database;
+  operation put POST commerce.Route -> commerce.Ack;
+}
 ...
-effect stored = @orders_store.put(normalized);
+effect stored = @orders_store.put(routed);
 ```
 
 An endpoint in the document would pin a deployment into the source, so the
@@ -69,12 +72,11 @@ unknown word, or a method that opens a session (`CONNECT`), refuses the
 binding. A value led by `#` is numeric and is emitted unquoted, because a
 provider's integer param rejects a quoted number. Bindings are joined by `|`,
 so `|`, `,`, `;` and `=` cannot appear inside a value. The operation after the
-resource name (`.put` above) is recorded in the sealed stage. Where the
-resource declares a contract (see
-[authoring.md](../guides/authoring.md#resource-contracts-and-imports)), the
-operation's method is the one asked: `<method>` may be left empty to take it,
-and a binding stating a different one is refused. Where it declares none,
-`<method>` alone chooses the method and must be given. No binding names a port:
+resource name (`.put` above) is recorded in the sealed stage. It is one the
+resource's contract declares (see
+[authoring.md](../guides/authoring.md#resource-contracts-and-imports)), and its
+method is the one asked: `<method>` may be left empty to take it, and a binding
+stating a different one is refused. No binding names a port:
 every provider takes requests on `request_in` and answers on `response_out`.
 
 The graph lowering ([`graph_lower_core.rs`](../../modules/common/graph_lower_core.rs))
@@ -97,13 +99,18 @@ from the OCI store into the node image a device pulls.
 An effect is a request that the pipeline instance before it asks. That instance becomes
 the requester (`method:` set, its `request_out` wired to the provider's
 `request_in`, and the provider's `response_out` back to its `response_in`), and
-each response continues the chain from its `result_out`. The provider hangs off
+each usable response continues the chain from its `result_out`. The provider hangs off
 its requester; it is not a link in the record chain. Where no compute instance is
 free to carry the effect (the pipeline starts with it, or it follows a decision
 or another effect), the lowering places a pipeline instance with no stages to carry
-it. Every provider answers every request once, so a stage may follow any effect:
-after a query it reads the rows, and after a publish it reads an empty response
-whose status is at field 253.
+it. A stage may follow any effect: after a query it reads the rows, and after a
+publish it reads an empty response whose status is at field 253.
+
+An exchange that ends without a usable response ends the chain there: one the
+provider aborted, one past a size limit, or a successful one whose body does not
+decode. It is counted in `answers_failed`, no record goes on, and a request
+waiting further up the chain is not answered by it. A provider that refuses or
+fails a request answers with a status, and that does go on.
 
 An unbound resource is refused as a deployment error. The document is not at
 fault for declining to name an endpoint.
@@ -136,17 +143,19 @@ requester can act on. `verb` and `detail` belong to a binding: under the HTTP
 binding (`contracts::exchange_http`), the verb is the request method and the
 detail the response status, whose class is the outcome.
 
-A provider declares the delivery terms it offers as a capability:
+A provider that offers delivery terms declares them as a capability:
 
 - `stream.ordered_ack.sink`: a destination that accepts records (an MQTT topic,
-  a Kafka partition, an INSERT). A 200 means what the provider's `ack` fact
+  a Kafka partition). A 200 means what the provider's `ack` fact
   says: `durable` for a provider that has made the record durable, or
   `transport` for one that has only handed it on, as a pipeline does.
 - `stream.ordered_ack.exchange`: a destination that answers with data (an HTTP
-  GET, a SELECT).
+  GET).
 
 A consumer that only needs its requests answered requires the parent,
-`stream.ordered_ack`, and accepts either. The ports are the same for both, so a
+`stream.ordered_ack`, and accepts either. A provider that declares neither, as
+the database clients do, answers all the same; a consumer that requires the
+capability does not bind to it. The ports are the same for both, so a
 pipeline publishing to Kafka and one calling an HTTP endpoint are the same
 wiring against a different pin.
 
@@ -167,6 +176,12 @@ Two rules matter to a consumer:
 | `RECORD_MAX` | 8192 | one exchange record, header included |
 | `PAYLOAD_MAX` | 8192 | a body collected whole |
 | `KEY_MAX` | 512 | an ordering key (a publish's target) |
+
+These are the contract's ceilings. A record a pipeline makes of a response holds
+at most 4096 bytes (512 on rp2040), and on rp2040 its exchange records hold 1024
+bytes and its bodies 512. An rp2040 pipeline carries no `response_decode` program
+(setting one is a load fault), so it takes responses whose body is already a
+record.
 
 A provider whose backend cannot accept the full ceiling declares the smaller
 number as its `max_payload` capability fact, and the build checks it against the

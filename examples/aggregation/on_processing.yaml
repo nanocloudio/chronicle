@@ -9,7 +9,7 @@
 # clock — one tick per record, so it replays identically), and every `period`
 # ticks the operator flushes EVERY live pane's running partial, across every
 # key. That bounds emit latency regardless of how events are distributed over
-# keys. The clock is checkpointed (snapshot ver 3), so the cadence stays aligned
+# keys. The clock is checkpointed (with the rest of the state), so the cadence stays aligned
 # across a restart.
 #
 #   # four events, two keys interleaved, all in window [0,100):

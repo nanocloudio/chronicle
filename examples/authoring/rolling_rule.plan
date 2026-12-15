@@ -1,0 +1,51 @@
+// A rule over a rolling window: more than three payments by one customer in
+// the 60 s up to and including each payment rejects it.
+//
+// The aggregation answers every payment once, with the payment's own id
+// (`ctx.event`), so the decision after it judges that payment. It keeps each
+// customer's last 16 payments. A count that cannot be exact is absent, and the
+// first rule rejects it: a check that could not run is not one that passed.
+// `tools/e2e/plan-aggregation.sh` runs the graph this lowers to.
+plan payments.rolling_rule {
+
+  message payments.Payment {
+    payment_id: string = 1;
+    customer_id: string = 2;
+    amount_minor: int = 3;
+    timestamp_ms: int = 4;
+  }
+  message payments.Recent {
+    payment_id: string = 1;
+    n: int = 2;
+  }
+  message payments.Verdict {
+    payment_id: string = 1;
+    n: int = 2;
+    verdict: string = 3;
+  }
+
+  aggregation recent(p: payments.Payment) -> payments.Recent {
+    key p.customer_id;
+    event_time p.timestamp_ms;
+    window rolling 60000 events 16;
+    lanes 128;
+    operator n = count;
+    emit payments.Recent { payment_id: ctx.event.payment_id, n: ctx.state.n };
+  }
+
+  decision judge(r: payments.Recent) -> payments.Verdict {
+    when !has(r.n) -> payments.Verdict { payment_id: r.payment_id, verdict: "reject" };
+    when r.n > 3 -> payments.Verdict { payment_id: r.payment_id, n: r.n, verdict: "reject" };
+    default -> payments.Verdict { payment_id: r.payment_id, n: r.n, verdict: "approve" };
+  }
+
+  pipeline screen(p: payments.Payment) -> payments.Verdict {
+    call r = recent(p);
+    call v = judge(r);
+    return v;
+  }
+
+  entry screen = screen;
+
+  provenance revision "example" toolchain "chronicle";
+}

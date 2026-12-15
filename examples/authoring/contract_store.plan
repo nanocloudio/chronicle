@@ -30,7 +30,7 @@ plan t.contract_store {
   pipeline process(o: t.Order) -> t.Order {
     call stamped = stamp(o);
     effect stored = @orders_store.put(stamped);
-    return stamped;
+    return stored;
   }
 
   entry process = process;

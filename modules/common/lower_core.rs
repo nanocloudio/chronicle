@@ -451,8 +451,8 @@ pub fn lower_def(agg_ir: &[u8], out: &mut [u8]) -> Result<usize, LowerError> {
         }
     }
     // Optional trailing emit-trigger bytes pass through verbatim: a kind byte and
-    // (for OnCount and OnProcessing) its u32 count. `build_spec` decodes them the same way from the
-    // lowered def. Absent = OnClose.
+    // (for OnCount, OnProcessing and Rolling) its u32 count. `build_spec` decodes them
+    // the same way from the lowered def. Absent = OnClose.
     let tail = agg_ir.get(ip..).unwrap_or(&[]);
     let wend = wp.checked_add(tail.len()).ok_or(LowerError::Overflow)?;
     if wend > out.len() {

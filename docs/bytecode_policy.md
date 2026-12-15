@@ -58,7 +58,8 @@ Out of scope, permanently:
   membership handshake). They live in compiled per-protocol modules owned by the
   project that owns the protocol.
 - Aggregation state. Windows, lanes and operators are native to the aggregation
-  engine; only its key, event-time, selector and emit programs are VM bytecode.
+  engine; only its key, event-time, selector, filter and emit programs are VM
+  bytecode.
 - I/O of any kind. The VM sees a record and produces a record.
 
 ## Why not compile each pipeline to a wasm module instead
@@ -110,8 +111,9 @@ proposal to remove the VM has to address those two.
 
 The ISA has no backward jump, no conditional jump, and no call into program
 code. Termination is therefore a property of the instruction set, not of a fuel
-counter, a verifier or a timeout. Cost is derived per stage at load and
-bounded before execution.
+counter, a verifier or a timeout. Cost is bounded before
+execution: an engine derives it from checked IR at load, and takes the bound that
+comes with a program given as bytecode.
 
 The extension surface (below) makes one clarification necessary: the `CALL`
 opcode is not a call in this sense. It transfers control to nothing a program
@@ -143,7 +145,8 @@ carry), and absence is never a value:
   never a type error.
 - `&&`, `||` and `!` are three-valued, as CEL specifies them over error
   operands: a decisive side wins in either order (`false && ?` is `false`,
-  `true || ?` is `true`); otherwise the result stays unknown.
+  `true || ?` is `true`), over a fault on the other side as over an absence;
+  otherwise the result stays unknown, or faults.
 - `has(<param>.<field>…)` (`IS_SET`, 0x33) asks about presence and is never
   unknown: the one way a predicate reasons about absence instead of being undone
   by it. Its argument must be a field selection.
@@ -265,7 +268,8 @@ the unsuffixed `.fmod`) carries all of them; a variant may compose a subset for 
 constrained target. An engine checks every `CALL` in a program when it loads it,
 so a program that calls a builtin its build lacks is refused at load
 (`BadBuiltin`), and an IR element outside the defined set is refused when it is
-lowered (`LowerError::BadTag`).
+lowered (`LowerError::BadTag`). Encode and decode programs have opcodes of their
+own and no `CALL`; a bad one fails the record it meets.
 
 | feature | upstream | adopted | result discipline |
 | --- | --- | --- | --- |
@@ -285,7 +289,7 @@ evaluates to the same bits on every target, the microcontrollers included, where
 a position-independent module has no soft-float runtime. A fractional literal (`1.5`) is
 a parse error.
 
-Undefined codes. A program that names an opcode or builtin id outside the
+Undefined codes. An expression program that names an opcode or builtin id outside the
 defined set is refused at load (`BadOpcode`, `BadBuiltin`), and a frame field
 whose type is outside the defined set is refused as the record is decoded
 (`BadFrame`). Neither is read as something else.
@@ -315,8 +319,9 @@ once; the bytes of the value it extended are left as they were. A decision
 rewinds the arena after each predicate. Overflow fails the evaluation closed
 (`ScratchOverflow`), and a program whose literals alone pass the arena
 (`scratch_floor`) is refused at load (`scan_stage_code`) and when authored. The
-aggregation engine passes no arena: its programs may use every builtin that does
-not write, and a writing builtin there fails closed with `ScratchOverflow`.
+aggregation engine gives each key, event-time, selector and filter program 128
+bytes, whose overflow refuses the event, and an answer an arena of its own, whose
+overflow leaves the field absent.
 
 Numbering: builtin ids are dense. A program names a builtin by id, so
 renumbering one changes every program that calls it, and with it that
@@ -329,7 +334,9 @@ The VM has one implementation and no second one to compare against, so its
 correctness rests on three things:
 
 - Type-checking at compile time. A program that compiled is well typed; the
-  device does not check types again, it derives the cost again.
+  device does not check types again. It derives the cost again from checked IR,
+  and takes the one that comes with bytecode. A value of the wrong type still
+  faults when it is met.
 - Total evaluation. Malformed bytecode, frames and containers return a
   `Result`, never a panic: a panic inside a module takes the module down.
 - Fixed meaning. A program's meaning is the output its bytecode produces, so a

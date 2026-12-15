@@ -659,8 +659,9 @@ pub struct OperatorSpec<'a> {
     pub parameter: u64,
 }
 
-/// An Aggregation's payload. `window_step_ms == 0` is a tumbling window of
-/// `window_size_ms`; non-zero is a sliding one with that step.
+/// An Aggregation's payload. `window_events != 0` is a rolling window of
+/// `window_size_ms`; otherwise `window_step_ms == 0` is a tumbling one, and
+/// non-zero a sliding one with that step.
 pub struct AggregationSpec<'a> {
     pub input_type: &'a [u8],
     pub state_type: &'a [u8],
@@ -673,6 +674,7 @@ pub struct AggregationSpec<'a> {
     pub time_cost: u64,
     pub window_size_ms: u64,
     pub window_step_ms: u64,
+    pub window_events: u32,
     /// Early firing, in the engine's terms (`agg_core::EmitTrigger`): 0 none
     /// (on close only), 1 continuous, 2 every `trigger_count` events folded
     /// into a pane, 3 every `trigger_count` events taken in.
@@ -690,7 +692,8 @@ pub struct AggregationSpec<'a> {
 /// `Aggregation { header = 1, input = 2, state = 3, output = 4, key = 5,
 /// event_time = 6, window = 7, watermark = 8, operators = 9, emit = 10,
 /// cardinality = 11 }`. `Window` is a oneof: `sliding = 1 { size_ms = 1,
-/// step_ms = 2 }` or `tumbling = 2 { size_ms = 1 }`.
+/// step_ms = 2 }`, `tumbling = 2 { size_ms = 1 }` or `rolling = 4 { size_ms = 1,
+/// max_events = 2 }`.
 pub fn encode_aggregation(
     out: &mut [u8],
     header: &HeaderSpec,
@@ -706,10 +709,15 @@ pub fn encode_aggregation(
     pb_compiled(&mut w, 5, spec.key_source, spec.key_code, spec.key_cost)?;
     pb_compiled(&mut w, 6, spec.time_source, spec.time_code, spec.time_cost)?;
 
-    // Window window = 7 { oneof kind { sliding = 1, tumbling = 2 },
+    // Window window = 7 { oneof kind { sliding = 1, tumbling = 2, rolling = 4 },
     //                     trigger = 3 }
     let win = w.open(7)?;
-    if spec.window_step_ms == 0 {
+    if spec.window_events != 0 {
+        let rol = w.open(4)?;
+        w.u64_field(1, spec.window_size_ms)?;
+        w.u64_field(2, u64::from(spec.window_events))?;
+        w.close(rol)?;
+    } else if spec.window_step_ms == 0 {
         let tum = w.open(2)?;
         w.u64_field(1, spec.window_size_ms)?;
         w.close(tum)?;

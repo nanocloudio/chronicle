@@ -24,16 +24,17 @@ message Aggregation {
   Window window = 7;
   Watermark watermark = 8;
 
-  // The operators composing the state. Each has initialise, add, merge, an
-  // optional remove and finish; associativity, commutativity, idempotence,
-  // retractability and merge-safety are properties of the operator kind.
+  // The operators composing the state. Each folds an event into its value, and
+  // its value does not depend on the order events are folded in. A total that
+  // leaves i64 on the way is emitted absent.
   repeated Operator operators = 9;
 
   // Final typed construction of the output from key + finished state + window.
   CompiledExpression emit = 10;
 
   // Bounded cardinality guard: the most distinct keys ("lanes") held at once.
-  // An event with a new key past the cap is dropped and counted.
+  // An event with a new key past the cap is counted and answered with its state
+  // absent.
   BoundedCardinality cardinality = 11;
 }
 
@@ -41,13 +42,21 @@ message Window {
   oneof kind {
     SlidingWindow sliding = 1;
     TumblingWindow tumbling = 2;
+    RollingWindow rolling = 4;
   }
-  // Early firing. Unset, a pane emits once: when the watermark closes it.
+  // Early firing. Unset, a pane emits when the watermark closes it, and again
+  // for each late event that corrects it. Never set for a rolling window, which
+  // answers each event once.
   Trigger trigger = 3;
 }
 
 message SlidingWindow { uint64 size_ms = 1; uint64 step_ms = 2; }
 message TumblingWindow { uint64 size_ms = 1; }
+
+// One answer per event, over its key's events in the `size_ms` up to and
+// including it. A key's latest `max_events` are kept to answer from; an answer
+// whose window may have held one that was not kept is emitted absent.
+message RollingWindow { uint64 size_ms = 1; uint32 max_events = 2; }
 
 // Early firing, on top of the final emission every pane makes when the
 // watermark closes it. Counts are of events, never of wall-clock time, so the
@@ -62,15 +71,16 @@ message Trigger {
 
 message Watermark {
   // The plan's `lateness`: how far the watermark trails the latest event time
-  // seen. 0 when omitted.
+  // seen. 0 when omitted. A rolling window closes nothing: there it is how far
+  // behind the latest event a key's event may be and still find its history.
   uint64 lateness_allowance_ms = 1;
   // The plan's `horizon`: how far behind the watermark a late event may still
-  // correct a closed pane. Older events are dropped and counted. 0 when omitted.
+  // correct a closed pane that already holds an event of its key. Any other
+  // late event is dropped and counted. 0 when omitted.
   uint64 correction_horizon_ms = 2;
 }
 
-// An aggregation operator over a keyed lane. Each is a monoid with declared
-// algebraic properties.
+// An aggregation operator over a keyed lane.
 message Operator {
   string name = 1;             // e.g. "gross_total"
   OperatorKind kind = 2;
@@ -87,13 +97,12 @@ message Operator {
 
 enum OperatorKind {
   OPERATOR_KIND_UNSPECIFIED = 0;
-  // Retractable / merge-safe:
   OPERATOR_KIND_SUM = 1;
   OPERATOR_KIND_COUNT = 2;
   OPERATOR_KIND_AVG = 3;
   OPERATOR_KIND_MIN = 4;
   OPERATOR_KIND_MAX = 5;
-  // Non-retractable (dropped and counted past finalisation):
+  // Over a bounded cell of values; an aggregation takes at most one of these.
   OPERATOR_KIND_QUANTILE = 6;  // `parameter` carries the permille
   OPERATOR_KIND_TOPK = 7;      // `parameter` carries k
   OPERATOR_KIND_DISTINCT = 8;

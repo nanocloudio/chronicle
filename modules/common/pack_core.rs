@@ -68,7 +68,8 @@ pub struct PackedIrOp<'a> {
 
 /// When an aggregation fires early (`agg_core::EmitTrigger`): `kind` 0 on close
 /// only, 1 continuous, 2 every `count` events folded into a pane, 3 every
-/// `count` events taken in. Written after the operators; on close only writes
+/// `count` events taken in, 4 a rolling window, answering each event over at
+/// most its key's `count` latest. Written after the operators; on close only writes
 /// nothing.
 #[derive(Clone, Copy)]
 pub struct AggTrigger {
@@ -85,7 +86,7 @@ pub fn pk_trigger(out: &mut [u8], p: usize, t: AggTrigger) -> Result<usize, Pack
     match t.kind {
         0 => Ok(p),
         1 => pk_u8(out, p, 1),
-        2 | 3 if t.count >= 1 => {
+        2..=4 if t.count >= 1 => {
             let p = pk_u8(out, p, t.kind)?;
             pk_u32(out, p, t.count)
         }
@@ -96,7 +97,7 @@ pub fn pk_trigger(out: &mut [u8], p: usize, t: AggTrigger) -> Result<usize, Pack
 /// The five scalar fields every aggregation definition container opens with.
 ///
 /// `window_step` of 0 (or equal to `window_size`) is tumbling; a
-/// `correction_horizon` of 0 disables retractable corrections, so late data is
+/// `correction_horizon` of 0 disables corrections, so late data is
 /// dropped rather than folded back in.
 #[derive(Clone, Copy)]
 pub struct AggHeader {
@@ -227,7 +228,7 @@ pub fn pack_decision(
 ///   [key prog][time prog][emit prog]
 ///   [nops:u8] then per op
 ///     [kind:u8][param:u16, TopK and Quantile only][selector prog][predicate prog]
-///   [trigger: none | 1 | 2 count:u32 | 3 count:u32]
+///   [trigger: none | 1 | 2 count:u32 | 3 count:u32 | 4 count:u32]
 /// ```
 #[allow(
     clippy::too_many_arguments,
