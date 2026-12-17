@@ -1171,9 +1171,35 @@ fn effect_refused(
     Some((p, 1))
 }
 
+/// The reserved fields a raw operation's types may declare beside the body:
+/// the carry never leaves the requester, and the status is the exchange's.
+const RAW_REQUEST: &[u32] = &[CARRY_FIELD];
+const RAW_RESPONSE: &[u32] = &[CARRY_FIELD, EXCHANGE_STATUS_FIELD];
+
+/// The number of the one field of message `ty` a raw body is, `beside` the
+/// reserved fields named: a string or bytes field, and the only other one.
+fn raw_body_field(
+    arena: &PlanArena,
+    doc: &Doc,
+    src: &[u8],
+    ty: &[u8],
+    beside: &[u32],
+) -> Option<u32> {
+    let m = (0..doc.n_messages)
+        .map(|i| arena.messages[i])
+        .find(|m| m.name.of(src) == ty)?;
+    let mut fields = arena.fields[m.first_field as usize..][..m.n_fields as usize]
+        .iter()
+        .filter(|f| !beside.contains(&f.number));
+    let f = fields.next()?;
+    let text = matches!(f.ty.of(src), b"string" | b"bytes");
+    (text && fields.next().is_none()).then_some(f.number)
+}
+
 /// The first contract of the document that cannot be sealed: more operations
 /// than [`MAX_RESOURCE_OPS`], an operation declared twice, a method that asks
-/// no exchange, or a type the document does not declare. `author` and `graph`
+/// no exchange, a type the document does not declare, or a raw body no one
+/// field of its type holds. `author` and `graph`
 /// both check it, so a document one refuses the other does too.
 fn contracts_refused(
     out: &mut [u8],
@@ -1203,7 +1229,7 @@ fn contracts_refused(
                 p = append(
                     out,
                     p,
-                    b"', which is neither PUBLISH nor an HTTP method asking a call\n",
+                    b"', which is none of PUBLISH, CALL and an HTTP method asking a call\n",
                 );
                 return Some((p, 1));
             }
@@ -1216,6 +1242,22 @@ fn contracts_refused(
                     p = append(out, p, b"' carries ");
                     p = append(out, p, ty.of(src));
                     p = append(out, p, b", which the document does not declare\n");
+                    return Some((p, 1));
+                }
+            }
+            for (ty, beside) in [(o.request, RAW_REQUEST), (o.response, RAW_RESPONSE)] {
+                if o.raw && raw_body_field(arena, doc, src, ty.of(src), beside).is_none() {
+                    let mut p = append(out, 0, b"error: resource '");
+                    p = append(out, p, res.name.of(src));
+                    p = append(out, p, b"' operation '");
+                    p = append(out, p, o.name.of(src));
+                    p = append(out, p, b"' is raw, and ");
+                    p = append(out, p, ty.of(src));
+                    p = append(
+                        out,
+                        p,
+                        b" does not declare exactly one string or bytes field as the body\n",
+                    );
                     return Some((p, 1));
                 }
             }
@@ -2718,6 +2760,7 @@ fn author_into(
             method: b"",
             request: b"",
             response: b"",
+            raw: false,
         }; MAX_RESOURCE_OPS];
         for (k, o) in arena
             .resource_ops
@@ -2731,6 +2774,7 @@ fn author_into(
                 method: o.method.of(src),
                 request: o.request.of(src),
                 response: o.response.of(src),
+                raw: o.raw,
             };
         }
         let header = HeaderSpec {
@@ -3032,9 +3076,9 @@ pub fn graph_document(
             // has found the operation, and `contracts_refused` has held its
             // method to one `binding_method` reads.
             let mut c = *connector;
-            let declared = resource_named(&*arena, &doc, src, target_name)
-                .and_then(|r| contract_op(&*arena, src, &r, st.operation.of(src)))
-                .and_then(|o| binding_method(o.method.of(src)));
+            let operation = resource_named(&*arena, &doc, src, target_name)
+                .and_then(|r| contract_op(&*arena, src, &r, st.operation.of(src)));
+            let declared = operation.and_then(|o| binding_method(o.method.of(src)));
             let Some(want) = declared else {
                 return (append(&mut *st_out, 0, b"error: effect has no method\n"), 1);
             };
@@ -3050,6 +3094,23 @@ pub fn graph_document(
                 return (append(&mut *st_out, p, b"'\n"), 1);
             }
             (c.op, c.method) = want;
+            if let Some(o) = operation.filter(|o| o.raw) {
+                // Its answer is read by a `response_decode`, which a tiny
+                // instance does not hold.
+                if target_class_of(target) == CLASS_TINY {
+                    let mut p = append(&mut *st_out, 0, b"error: operation '");
+                    p = append(&mut *st_out, p, st.operation.of(src));
+                    p = append(&mut *st_out, p, b"' of '");
+                    p = append(&mut *st_out, p, target_name);
+                    p = append(&mut *st_out, p, b"' is raw, which a pipeline on ");
+                    p = append(&mut *st_out, p, target);
+                    return (append(&mut *st_out, p, b" cannot read\n"), 1);
+                }
+                // `contracts_refused` has found both.
+                let request = raw_body_field(&*arena, &doc, src, o.request.of(src), RAW_REQUEST);
+                let response = raw_body_field(&*arena, &doc, src, o.response.of(src), RAW_RESPONSE);
+                c.raw = request.zip(response);
+            }
             effects[n_stages] = Some(c);
             kinds[n_stages] = EFFECT;
             spans[n_stages] = (used, 0);
@@ -3738,12 +3799,13 @@ pub fn release_from_argv(
 //   <resource>,<kind>,<provider>,<version>,<method>,<params>
 //
 // where `<method>` is the exchange method each request asks — an HTTP method
-// token, or `PUBLISH` for a durable destination — and `<params>` is `k=v`
+// token, `CALL` for a provider that takes no method, or `PUBLISH` for a
+// durable destination — and `<params>` is `k=v`
 // pairs joined by `;` (so neither `,` nor `;` nor `=` can appear inside a
 // value), a value led by `#` being NUMERIC: emitted unquoted, because a
 // provider's `u32` decoder rejects a quoted number.
 //
-//   orders_store,pg,pg_client,0.1.0,POST,authority=127.0.0.1:5432;user=app
+//   orders_store,pg,pg_client,0.1.0,CALL,authority=127.0.0.1:5432;user=app
 //   feed,kafka,kafka_sink,0.1.0,PUBLISH,authority=10.0.0.1:9092;topic=orders
 //
 // Every provider takes requests on `request_in` and answers on
@@ -3788,14 +3850,18 @@ fn split_on<'a>(src: &'a [u8], sep: u8, out: &mut [&'a [u8]]) -> usize {
 /// the bindings built pointing INTO them. One pass cannot borrow the buffer
 /// it is still writing to.
 /// The `(op, method)` a binding's method word names: `PUBLISH` is the
-/// exchange contract's PUBLISH with no method, an HTTP method token a CALL
-/// with the HTTP binding's verb for it. `None` for any other word, and for
+/// exchange contract's PUBLISH with no method, `CALL` its CALL with none (what
+/// a provider outside the HTTP binding takes, a database client say), an HTTP
+/// method token a CALL with the HTTP binding's verb for it. `None` for any other word, and for
 /// `CONNECT`, which opens a session rather than asking a call.
 fn binding_method(tok: &[u8]) -> Option<(u8, u8)> {
     use crate::abi::contracts::exchange::op;
     use crate::abi::contracts::exchange_http::{method, method_from_token};
     if tok == b"PUBLISH" {
         return Some((op::PUBLISH, 0));
+    }
+    if tok == b"CALL" {
+        return Some((op::CALL, 0));
     }
     let m = method_from_token(tok);
     (m != 0 && !method::opens(m)).then_some((op::CALL, m))
@@ -3871,6 +3937,7 @@ pub fn parse_bindings<'a>(
                 version: fields[b][3],
                 op: methods[b].0,
                 method: methods[b].1,
+                raw: None,
                 params: &params[b][..lens[b]],
             },
         };

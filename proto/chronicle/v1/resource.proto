@@ -46,11 +46,16 @@ message ResourceOperation {
   ResourceDirection direction = 2;
   TypeRef request = 3;   // for targets / effects
   TypeRef response = 4;  // for sources / effect results
-  // The exchange method an effect naming this operation asks: `PUBLISH`, or
-  // an HTTP method token that asks a call (`GET`, `POST`, `PUT`, …; not
+  // The exchange method an effect naming this operation asks: `PUBLISH`,
+  // `CALL` (a call naming no method, as a database client takes), or an HTTP
+  // method token that asks a call (`GET`, `POST`, `PUT`, …; not
   // `CONNECT`). A binding that states a method must state this one; one
   // that leaves it empty takes it.
   string method = 5;
+  // Each body is the one string or bytes field its type declares, as it
+  // stands, in place of a record frame: what a database client takes and
+  // answers.
+  bool raw = 6;
 }
 
 enum ResourceDirection {

@@ -71,11 +71,14 @@ pub struct Connector<'a> {
     pub version: &'a [u8],
     /// What each request asks the provider, as the exchange contract's `op`
     /// (a CALL, or a PUBLISH for a durable destination) and the HTTP
-    /// binding's method (`0` for a publish). Every provider takes requests on
+    /// binding's method (`0` for a publish, and for a call that names none). Every provider takes requests on
     /// `request_in` and answers on `response_out`, so these are the one thing
     /// about the call a binding chooses.
     pub op: u8,
     pub method: u8,
+    /// For a `raw` operation, the field its request's body is and the field
+    /// its response's body becomes. `None` leaves both bodies record frames.
+    pub raw: Option<(u32, u32)>,
     /// The instance's params, in the provider manifest's order: `(name, value,
     /// quoted)`. `quoted = false` emits the value bare, which a numeric param
     /// requires — a provider's `u32` decoder rejects `"167772161"`.
@@ -635,6 +638,13 @@ pub fn lower_pipeline_with(
                     p = gput(out, p, b"\n      method: ")?;
                     p = gput_u32(out, p, c.method as u32)?;
                     p = gput(out, p, b"\n")?;
+                    if let Some((request, response)) = c.raw {
+                        p = gput(out, p, b"      encode: {hex: \"")?;
+                        p = put_hex(out, p, &raw_encode(request))?;
+                        p = gput(out, p, b"\"}\n      response_decode: {hex: \"")?;
+                        p = put_hex(out, p, &raw_response_decode(response))?;
+                        p = gput(out, p, b"\"}\n")?;
+                    }
                 }
                 if run_kinded[k] {
                     p = gput(out, p, b"      stage_kinds: {hex: \"")?;
@@ -750,6 +760,22 @@ pub fn lower_pipeline_with(
         p = emit_wire(out, p, profile.transport, b"net_out", name, b"net_in")?;
     }
     Ok(p)
+}
+
+/// The `encode` program whose output is field `n` of the record as it stands:
+/// `LOAD_PARAM 0`, `GET_FIELD n`, `ser::VAL`, `ser::FINISH`. Spelled as bytes
+/// because the applet composes neither codec VM; the harness runs both
+/// programs on them.
+pub fn raw_encode(n: u32) -> [u8; 9] {
+    let [a, b, c, d] = n.to_le_bytes();
+    [0x01, 0, 0x02, a, b, c, d, 0x61, 0x68]
+}
+
+/// The `response_decode` program that makes the whole body field `n`:
+/// `rd::REST`, `SET_FIELD n`, `FINISH_MSG`.
+pub fn raw_response_decode(n: u32) -> [u8; 7] {
+    let [a, b, c, d] = n.to_le_bytes();
+    [0x78, 0x40, a, b, c, d, 0x41]
 }
 
 /// Append lowercase hex of `bytes` at `p`.

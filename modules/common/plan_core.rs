@@ -190,15 +190,18 @@ pub struct ResourceDecl {
     pub contract: bool,
 }
 
-/// `operation NAME METHOD REQUEST -> RESPONSE;` in a resource's contract: an
-/// effect `@resource.NAME(x)` asks METHOD (an HTTP method token, or
-/// `PUBLISH`) with a REQUEST and is answered a RESPONSE.
+/// `operation NAME METHOD REQUEST -> RESPONSE [raw];` in a resource's
+/// contract: an effect `@resource.NAME(x)` asks METHOD (an HTTP method token,
+/// `CALL` or `PUBLISH`) with a REQUEST and is answered a RESPONSE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ResourceOpDecl {
     pub name: Span,
     pub method: Span,
     pub request: Span,
     pub response: Span,
+    /// The bodies are the types' one string or bytes field as it stands, not
+    /// a record frame.
+    pub raw: bool,
 }
 
 /// `import QNAME @ sha256:HEX;`: a Plan this one depends on, pinned by
@@ -1166,6 +1169,7 @@ fn parse_resource(
             let request = p.ty()?;
             p.arrow()?;
             let response = p.ty()?;
+            let raw = p.keyword(b"raw");
             p.expect_byte(b';')?;
             push!(
                 p,
@@ -1176,6 +1180,7 @@ fn parse_resource(
                     method,
                     request,
                     response,
+                    raw,
                 }
             );
             d.n_ops += 1;

@@ -1,0 +1,67 @@
+# A Postgres-speaking store on one host: Lattice's modules, as its
+# `lattice_store` stack wires them, behind its Postgres front in place of the
+# in-graph one. tools/e2e/sql-store.sh lowers `process_order.plan` onto
+# Lattice's `pg_client` and stores through this.
+#
+# The front is open (no password) and listens on every interface, so this
+# graph is for a test host. The store directory is created beforehand.
+target: linux
+tick_us: 1000
+
+scheduler:
+  accept_cycles: true
+
+platform:
+  net: {}
+
+params:
+  pg_port:
+    type: integer
+    default: 15432
+    min: 1
+    max: 65535
+    description: The Postgres port the store listens on
+  store_dir:
+    type: string
+    default: kv
+    description: The store's directory
+
+modules:
+  - name: front
+    type: pg_edge_anchor
+    params:
+      listen_port: ${param:pg_port}
+  - name: sql
+    type: relational_executor
+  - name: backfill
+    type: index_backfill
+  - name: router
+    type: kv_request_router
+  - name: worker
+    type: kv_state_worker
+    params:
+      state_store: 1
+      command_log: 1
+      store_dir: ${param:store_dir}
+
+wiring:
+  - from: linux_net.net_out
+    to: front.net_in
+  - from: front.net_out
+    to: linux_net.net_in
+  - from: front.sql_out
+    to: sql.pg_in
+  - from: sql.pg_out
+    to: front.sql_in
+  - from: sql.kv_out
+    to: router.internal_sql_in
+  - from: router.compute_out
+    to: sql.kv_in
+  - from: backfill.kv_out
+    to: router.internal_job_in
+  - from: router.internal_job_out
+    to: backfill.kv_in
+  - from: router.kv_out
+    to: worker.commands
+  - from: worker.responses
+    to: router.kv_in

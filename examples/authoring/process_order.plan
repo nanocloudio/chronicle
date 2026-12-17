@@ -21,6 +21,18 @@ plan commerce.process_order {
     kind: int = 1;
     order_id: string = 2;
   }
+  // What the store is asked: one SQL statement, and beside it the route, which
+  // waits at the pipeline for the answer (field 254, the carry).
+  message commerce.PutRoute {
+    sql: string = 1;
+    route: commerce.Route = 254;
+  }
+  // What it answers: its text, its status (field 253) and the route again.
+  message commerce.Stored {
+    text: string = 1;
+    status: int = 253;
+    route: commerce.Route = 254;
+  }
   message commerce.Ack {
     order_id: string = 1;
     route: int = 2;
@@ -28,10 +40,15 @@ plan commerce.process_order {
 
   enum AUTOMATIC = 0;
   enum MANUAL_REVIEW = 1;
+  enum OK = 200;
 
   // ---- Logic artefacts ----
   expression is_large(order: commerce.Order) -> bool {
     order.total.units >= 1000
+  }
+
+  expression was_stored(answer: commerce.Stored) -> bool {
+    answer.status == OK
   }
 
   transformation normalize(order: commerce.Order) -> commerce.NormalizedOrder {
@@ -48,18 +65,42 @@ plan commerce.process_order {
       commerce.Route { kind: AUTOMATIC, order_id: order.id };
   }
 
+  // An order's id is the customer's text: a `'` in it is doubled, so it stays
+  // inside the SQL string it is written into. A request whose answer was lost
+  // is sent again, so the statement is one that may run twice.
+  transformation put_route(route: commerce.Route) -> commerce.PutRoute {
+    commerce.PutRoute {
+      sql: "INSERT OR REPLACE INTO routes (order_id, kind) VALUES ('"
+        + route.order_id.replace("'", "''") + "', " + string(route.kind) + ")",
+      route: commerce.Route { kind: route.kind, order_id: route.order_id }
+    }
+  }
+
+  // An order the store refused is never acknowledged: the guard fails it.
+  transformation acknowledge(answer: commerce.Stored) -> commerce.Ack
+    requires was_stored
+  {
+    commerce.Ack {
+      order_id: answer.route.order_id,
+      route: answer.route.kind
+    }
+  }
+
   // ---- Resource: its contract here, its binding at deploy time ----
+  // `raw`: the statement goes as it stands, and the answer's text comes back.
   resource orders_store required {
     kind database;
-    operation put POST commerce.Route -> commerce.Ack;
+    operation put CALL commerce.PutRoute -> commerce.Stored raw;
   }
 
   // ---- Orchestration: a straight line, each stage reading the one before ----
   pipeline process(order: commerce.Order) -> commerce.Ack {
     call normalized = normalize(order);
     call routed = route(normalized);
-    effect stored = @orders_store.put(routed);
-    return stored;
+    call statement = put_route(routed);
+    effect stored = @orders_store.put(statement);
+    call ack = acknowledge(stored);
+    return ack;
   }
 
   entry process = process;

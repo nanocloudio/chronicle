@@ -23,12 +23,12 @@ printf '%s\n' "$out" | grep -Eq '^PLAN [0-9a-f]{64}$' \
   || no resource-contract "author printed no PLAN digest: $(printf '%s' "$out" | tail -1)"
 
 # PUT is the HTTP binding's method 4; the empty method field is the contract's.
-out=$(cli graph "$DOC" process bcm2712 'orders_store,pg,pg_client,0.1.0,,authority=127.0.0.1:5432' 2>/dev/null)
-printf '%s' "$out" | grep -q 'type: pg_client' && printf '%s' "$out" | grep -q 'method: 4' \
+out=$(cli graph "$DOC" process bcm2712 'orders_store,api,http,0.1.0,,mode=#1;authority=127.0.0.1:8080' 2>/dev/null)
+printf '%s' "$out" | grep -q 'type: http' && printf '%s' "$out" | grep -q 'method: 4' \
   && ok "an empty binding method takes the contract operation's" \
   || no resource-contract "expected method 4 from the contract: $(printf '%s' "$out" | grep -m1 -E 'method|error')"
 
-out=$(cli graph "$DOC" process bcm2712 'orders_store,pg,pg_client,0.1.0,POST,authority=127.0.0.1:5432' 2>/dev/null)
+out=$(cli graph "$DOC" process bcm2712 'orders_store,api,http,0.1.0,POST,mode=#1;authority=127.0.0.1:8080' 2>/dev/null)
 case "$out" in
   *"asks a different method from its contract's operation 'put'"*)
     ok "a binding asking another method than the contract is refused" ;;

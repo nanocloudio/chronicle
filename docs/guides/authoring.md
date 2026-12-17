@@ -20,13 +20,19 @@ plan commerce.process_order {
   message commerce.Order { id: string = 1; customer_id: string = 2; total: commerce.Money = 3; }
   message commerce.NormalizedOrder { id: string = 1; total: int = 2; }
   message commerce.Route { kind: int = 1; order_id: string = 2; }
+  message commerce.PutRoute { sql: string = 1; route: commerce.Route = 254; }
+  message commerce.Stored { text: string = 1; status: int = 253; route: commerce.Route = 254; }
   message commerce.Ack { order_id: string = 1; route: int = 2; }
 
   enum AUTOMATIC = 0;
   enum MANUAL_REVIEW = 1;
+  enum OK = 200;
 
   expression is_large(order: commerce.Order) -> bool {
     order.total.units >= 1000
+  }
+  expression was_stored(answer: commerce.Stored) -> bool {
+    answer.status == OK
   }
   transformation normalize(order: commerce.Order) -> commerce.NormalizedOrder {
     commerce.NormalizedOrder { id: order.id, total: order.total.units }
@@ -35,17 +41,31 @@ plan commerce.process_order {
     when order.total >= 1000 -> commerce.Route { kind: MANUAL_REVIEW, order_id: order.id };
     default -> commerce.Route { kind: AUTOMATIC, order_id: order.id };
   }
+  transformation put_route(route: commerce.Route) -> commerce.PutRoute {
+    commerce.PutRoute {
+      sql: "INSERT OR REPLACE INTO routes (order_id, kind) VALUES ('"
+        + route.order_id.replace("'", "''") + "', " + string(route.kind) + ")",
+      route: commerce.Route { kind: route.kind, order_id: route.order_id }
+    }
+  }
+  transformation acknowledge(answer: commerce.Stored) -> commerce.Ack
+    requires was_stored
+  {
+    commerce.Ack { order_id: answer.route.order_id, route: answer.route.kind }
+  }
 
   resource orders_store required {
     kind database;
-    operation put POST commerce.Route -> commerce.Ack;
+    operation put CALL commerce.PutRoute -> commerce.Stored raw;
   }
 
   pipeline process(order: commerce.Order) -> commerce.Ack {
     call normalized = normalize(order);
     call routed = route(normalized);
-    effect stored = @orders_store.put(routed);
-    return stored;
+    call statement = put_route(routed);
+    effect stored = @orders_store.put(statement);
+    call ack = acknowledge(stored);
+    return ack;
   }
   entry process = process;
 }
@@ -77,7 +97,7 @@ decision      := 'decision' IDENT '(' IDENT ':' type ')' '->' type '{' rule* '}'
 rule          := 'when' EXPR '->' EXPR ';' | 'default' '->' EXPR ';'
 resource      := 'resource' QNAME ['required'] (';' | '{' rclause* '}')
 rclause       := 'kind' IDENT ';'
-               | 'operation' IDENT IDENT type '->' type ';'
+               | 'operation' IDENT IDENT type '->' type ['raw'] ';'
 import        := 'import' QNAME '@' 'sha256:' HEX64 ';'
 pipeline      := 'pipeline' IDENT '(' IDENT ':' type ')' '->' type '{' stage* '}'
 stage         := 'call' IDENT '=' QNAME '(' [IDENT (',' IDENT)*] ')' ['else' IDENT] ';'
@@ -149,9 +169,10 @@ asks a name without dots. A dotted one can only be declared.
 A resource `kind` is one of `listener`, `subscription`, `stream`, `upstream`,
 `publisher`, `database`, `state_backend`, `discovery`, `identity`, `secret` or
 `telemetry` (`unknown resource kind` otherwise). An operation's second word is
-the exchange method it asks: `PUBLISH`, or an HTTP method that asks a call
+the exchange method it asks: `PUBLISH`, an HTTP method that asks a call
 (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`; `CONNECT` opens
-a session and is refused). An import's digest
+a session and is refused), or `CALL`, a call that names no method, which is
+what a database client takes. An import's digest
 is 64 lowercase hex digits (`expected `sha256:` and 64 lowercase hex digits`
 otherwise).
 
@@ -351,8 +372,8 @@ pipeline process(o: t.Order) -> t.Order {
 
 `author` seals the contract as a `ResourceContract` artefact, prints its
 digest beside the others, and the Plan references it. It refuses an effect that
-names no operation of the contract, an operation whose method is neither
-`PUBLISH` nor an HTTP method asking a call, and an operation declared twice;
+names no operation of the contract, an operation whose method is none of
+`PUBLISH`, `CALL` and an HTTP method asking a call, and an operation declared twice;
 `graph` refuses the same. An effect needs a contract: on a resource declared
 without a body it is refused (`effect 's' asks resource 'store', which has no
 contract; declare its kind and operations`).
@@ -365,6 +386,41 @@ An operation's request and response types are messages the document declares
 (`resource 'store' operation 'put' carries t.Nope, which the document does not
 declare` otherwise), and an effect hands its operation the request type (see
 the pipeline checks above).
+
+### Raw operations
+
+An operation ending in `raw` sends and reads a body that is not a record. A
+database client takes the text of a statement and answers text:
+
+```
+message commerce.PutRoute { sql: string = 1; route: commerce.Route = 254; }
+message commerce.Stored { text: string = 1; status: int = 253; route: commerce.Route = 254; }
+
+operation put CALL commerce.PutRoute -> commerce.Stored raw;
+```
+
+The request's body is the request type's one `string` or `bytes` field, and the
+whole answer becomes the response type's. Beside it a request type may declare
+only the carry (254), and a response type the carry and the status (253). Any
+other shape is refused (`resource 'orders_store' operation 'put' is raw, and
+commerce.Route does not declare exactly one string or bytes field as the body`).
+`graph` also refuses a raw operation for an rp2040, whose pipeline holds no
+program to read the answer with.
+
+A plan that builds SQL takes care of three things:
+
+- **Quoting.** A value joined into a statement is part of the statement. Double
+  the quotes in a string, `s.replace("'", "''")`, or a `'` in the data breaks
+  the statement and lets whoever wrote the data add to it. An `int` through
+  `string(n)` needs nothing.
+- **The status.** A refusal's text arrives in the same field as an answer's.
+  Check field 253 before reading it, as `acknowledge` does with its guard.
+- **Running twice.** Delivery is at least once, so a statement should leave the
+  same rows when it runs again. `INSERT OR REPLACE` is Lattice's form.
+
+`pg_client` answers the first column of each row, one row a line, so a query for
+several columns joins them in the SQL. tools/e2e/sql-store.sh runs
+examples/authoring/process_order.plan against Lattice's store.
 
 An `import` pins another plan by digest. The Plan records it in
 `dependencies`, and activation refuses the plan on a node that does not hold
@@ -538,7 +594,10 @@ map, so no program frames an exchange record.
 There is no `connector { … }` block in the language; writing one is a parse
 error.
 Wire edges are pipeline params rather than sealed canonical artefacts, which is
-also why they never appear in a Plan's artefact refs.
+also why they never appear in a Plan's artefact refs. `chronicle graph` writes
+none: an effect it lowers sends its record as one record frame, and a provider
+that takes other bytes needs the programs added to the requester in the graph
+(see [what a request's body is](../architecture/connectors.md#what-a-requests-body-is)).
 
 Protocol I/O itself is not a Chronicle concern at all: a connector is a
 provider module that another project owns, composed as a module instance and

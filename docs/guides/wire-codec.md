@@ -23,7 +23,9 @@ module instances.
 
 ## Authoring a program
 
-There is no template language. An `encode` or `decode` program is assembled
+A resource operation a plan declares `raw` needs no program written: `chronicle
+graph` writes both ([authoring.md](authoring.md#raw-operations)). Otherwise
+there is no template language. An `encode` or `decode` program is assembled
 from the opcode constants below and written into its param as hex
 (`{hex: "…"}`); the packer hands the module the bytes. A requester that sends a
 record's body field as the body of an exchange request has an `encode` program,

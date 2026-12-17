@@ -45,10 +45,10 @@ A `.plan` declares what a pipeline needs, never what serves it:
 ```text
 resource orders_store required {
   kind database;
-  operation put POST commerce.Route -> commerce.Ack;
+  operation put CALL commerce.PutRoute -> commerce.Stored raw;
 }
 ...
-effect stored = @orders_store.put(routed);
+effect stored = @orders_store.put(statement);
 ```
 
 An endpoint in the document would pin a deployment into the source, so the
@@ -60,15 +60,16 @@ deployment answers separately, one binding per resource, and
 ```
 
 ```text
-orders_store,pg,pg_client,0.1.0,POST,authority=127.0.0.1:5432;user=app;database=orders
+orders_store,pg,pg_client,0.1.0,CALL,authority=127.0.0.1:5432;user=app;database=orders
 feed,mqtt,mqtt_sink,0.1.0,PUBLISH,authority=10.0.0.1:1883;keepalive_s=#60;topic=orders
 ```
 
 The module name, the version tag it publishes under and the param names are the
 provider's; Chronicle carries them and checks their shape. `<method>` is the
-method each request asks: `PUBLISH` for a durable destination, or otherwise an
-HTTP method token, read through the exchange contract's HTTP binding. An
-unknown word, or a method that opens a session (`CONNECT`), refuses the
+method each request asks: `PUBLISH` for a durable destination, an HTTP method
+token, read through the exchange contract's HTTP binding, or `CALL` for a call
+that names no method. Lattice's database clients take only `CALL` and refuse a
+request that carries an HTTP method. An unknown word, or a method that opens a session (`CONNECT`), refuses the
 binding. A value led by `#` is numeric and is emitted unquoted, because a
 provider's integer param rejects a quoted number. Bindings are joined by `|`,
 so `|`, `,`, `;` and `=` cannot appear inside a value. The operation after the
@@ -114,6 +115,37 @@ fails a request answers with a status, and that does go on.
 
 An unbound resource is refused as a deployment error. The document is not at
 fault for declining to name an endpoint.
+
+### What a request's body is
+
+A lowered requester sends its record as one
+[record frame](dataplane.md#the-typed-record-frame), and reads the response's
+body as one. Another pipeline takes that as it is, and a broker sink carries it
+as opaque bytes. A provider that gives the body a meaning does not: `pg_client`
+takes the text of one SQL statement and refuses a body holding a NUL byte, and
+answers rows as text.
+
+An operation such a provider serves is declared `raw`:
+
+```text
+message commerce.PutRoute { sql: string = 1; route: commerce.Route = 254; }
+message commerce.Stored { text: string = 1; status: int = 253; route: commerce.Route = 254; }
+...
+operation put CALL commerce.PutRoute -> commerce.Stored raw;
+```
+
+The request's body is then the request type's one string or bytes field as it
+stands, and the whole answer becomes the response type's. The plan builds the
+body with the operators it has, and `chronicle graph` writes the requester's
+`encode` and `response_decode` programs
+([wire-codec.md](../guides/wire-codec.md)) itself. The word is sealed in the
+resource's contract. [authoring.md](../guides/authoring.md#raw-operations) has the
+rules, and what a plan building SQL must take care of.
+
+A body with more structure than one field (a length before it, several fields,
+part of an answer) still needs a program the graph's author writes into the
+requester instance: the plan language has no word for that, and a binding
+carries only the provider's params.
 
 ## The exchange contract
 

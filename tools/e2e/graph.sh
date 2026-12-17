@@ -75,14 +75,17 @@ esac
 # param names are the PROVIDER's and the method the exchange contract's, so
 # binding a different destination is this string changing, not chronicle
 # changing.
-BIND='orders_store,pg,pg_client,0.1.0,POST,authority=127.0.0.1:5432;user=app;database=orders'
+BIND='orders_store,pg,pg_client,0.1.0,CALL,authority=127.0.0.1:5432;user=app;database=orders'
 out=$(cli graph "$eff" process bcm2712 "$BIND" 2>/dev/null)
 case "$out" in
   *"type: pg_client"*)
     if printf '%s' "$out" | grep -q 'authority: "127.0.0.1:5432"' &&
        printf '%s' "$out" | grep -q 'to: pg.request_in' &&
-       printf '%s' "$out" | grep -q 'method: 3'; then
-      ok "a bound resource lowers to its provider, its exchange and its params"
+       printf '%s' "$out" | grep -q 'op: 1$' &&
+       printf '%s' "$out" | grep -q 'method: 0$' &&
+       printf '%s' "$out" | grep -q 'encode: {hex: "010002010000006168"}' &&
+       printf '%s' "$out" | grep -q 'response_decode: {hex: "78400100000041"}'; then
+      ok "a bound resource lowers to its provider, its exchange, its raw bodies and its params"
     else
       no graph "bound effect lowered without the provider's params/exchange: $(printf '%s' "$out" | head -3)"
     fi ;;

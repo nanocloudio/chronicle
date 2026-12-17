@@ -417,7 +417,7 @@ pub fn plan_field_for_kind(kind: i32) -> Option<u32> {
 }
 
 /// One typed operation of a resource contract: `ResourceOperation { name = 1,
-/// direction = 2, request = 3, response = 4, method = 5 }`. Every operation an
+/// direction = 2, request = 3, response = 4, method = 5, raw = 6 }`. Every operation an
 /// effect can name is a target.
 #[derive(Clone, Copy)]
 pub struct ResourceOpSpec<'a> {
@@ -425,6 +425,7 @@ pub struct ResourceOpSpec<'a> {
     pub method: &'a [u8],
     pub request: &'a [u8],
     pub response: &'a [u8],
+    pub raw: bool,
 }
 
 /// `RESOURCE_DIRECTION_TARGET`: used by a Pipeline effect.
@@ -450,6 +451,7 @@ pub fn encode_resource_contract(
         pb_type_ref(&mut w, 3, op.request)?;
         pb_type_ref(&mut w, 4, op.response)?;
         w.bytes_field(5, op.method)?;
+        w.bool_field(6, op.raw)?;
         w.close(m)?;
     }
     Ok(w.len())

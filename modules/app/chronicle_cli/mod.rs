@@ -1172,6 +1172,7 @@ fn cmd_graph(
             version: b"",
             op: 0,
             method: 0,
+            raw: None,
             params: &[],
         },
     }; MAX_BINDINGS];

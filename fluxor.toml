@@ -27,6 +27,10 @@ quantum = "0.0.1"
 # clustor is the consensus/WAL substrate. `examples/aggregation/` checkpoints
 # window state through its `consensus` and `durability` modules.
 clustor = "0.0.1"
+# Databases are Lattice's domain. `examples/sql_store/` runs its Postgres-speaking
+# store, and tools/e2e/sql-store.sh lowers `process_order.plan` onto its
+# `pg_client` and stores through it.
+lattice = "0.0.1"
 
 [ci]
 # Module targets `fluxor modules build --all` will produce artefacts for.

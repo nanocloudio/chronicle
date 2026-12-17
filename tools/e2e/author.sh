@@ -45,11 +45,11 @@ else
 fi
 
 # EVERY declared artefact kind is sealed, not just expressions: the document
-# declares an expression, a transformation, a decision, a pipeline and a
+# declares expressions, transformations, a decision, a pipeline and a
 # resource contract, one of every kind it uses.
 names=$(cli author "$DOC" 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
 lines=$(cli author "$DOC" 2>/dev/null | grep -c .)
-if [ "$names" = "is_large normalize route process orders_store PLAN " ]; then
+if [ "$names" = "is_large was_stored normalize put_route acknowledge route process orders_store PLAN " ]; then
   ok "every kind is sealed, then the PLAN that contains them"
 else
   no author "got '$names'"
@@ -102,6 +102,11 @@ fi
 # pipeline became the straight line the graph wires (route reads the normalized
 # order, the effect stores the route and its answer is returned), and
 # orders_store gained the contract every effect needs.
+#
+# 2026-12-17: the PLAN pin moved alone. orders_store's `put` asks CALL, the
+# method a database client takes, where it asked POST. Later that day the
+# pipeline pin moved with it: `put` became `raw`, so the plan builds the SQL the
+# store is asked (`put_route`) and reads its answer (`acknowledge`).
 PINNED_IS_LARGE=65a2d063473e1ec3b963c738927f69f08d8a0bce3b1419bafc30e73e6f6ce03b
 PINNED_NORMALIZE=b5ab26eb03caccd32ff7d3a3dc46a0a9345a3afbdbfa9866df7dd00f4713c805
 PINNED_ROUTE=7033521d30857961d066d0288c2bd3333bba0f26cbb9298a603f93990bd08ebb
@@ -127,7 +132,7 @@ fi
   || no author "decision: dev=$dev_route want=$PINNED_ROUTE"
 
 dev_process=$(echo "$dev_all" | awk '$1=="process"{print $2}')
-PINNED_PROCESS_D=f39ebb8214be0b4d2cf0e915bc0a3055cf8736079b014e04f145b4a1d06e546d
+PINNED_PROCESS_D=e07e789be9606131f3381e376e936404215265b691f2ff6f2357c32ff35b6470
 [ "$dev_process" = "$PINNED_PROCESS_D" ] \
   && ok "the pipeline digest matches its pinned digest" \
   || no author "pipeline: dev=$dev_process want=$PINNED_PROCESS_D"
@@ -136,7 +141,7 @@ PINNED_PROCESS_D=f39ebb8214be0b4d2cf0e915bc0a3055cf8736079b014e04f145b4a1d06e546
 # resource bindings the deployment must satisfy, and the entry points. Pinning
 # it means one document always seals to one plan, so a registry reference to
 # that plan stays valid.
-PINNED_PLAN=937bc3ceadbc7c67136667e0dc0c0a9ab6b11c090e33672c468f7acc9277bc24
+PINNED_PLAN=67431ff705704cb8e989c7870d9b88f592217f40e76a1579c7a2ef0e84d370df
 dev_plan=$(echo "$dev_all" | awk '$1=="PLAN"{print $2}')
 [ "$dev_plan" = "$PINNED_PLAN" ] \
   && ok "the sealed PLAN digest matches its pinned digest" \
