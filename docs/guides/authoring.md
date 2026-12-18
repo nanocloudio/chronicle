@@ -642,6 +642,55 @@ than a document. A node holds a schema and type-checks source it has
 never seen, emitting the same shippable checked IR the modules lower at load. The
 target then proves it can run the result by lowering it.
 
+## Programs built from a plan
+
+A graph written by hand, or by another project, gives an engine its program
+by building it from the plan when the graph is built, rather than pasting
+hex that `graph` printed:
+
+```yaml
+modules:
+  - name: decision
+    params:
+      program:
+        build: "@plan_compiler"
+        from: ../plans/node_lease.plan
+        params: { pipeline: renew, stage: decide }
+```
+
+This is Fluxor's build step on a blob param (Fluxor's
+`docs/architecture/stacks.md`, "Bytes in a blob param"). `@plan_compiler` is
+a name the project binds to Chronicle's `chronicle_compile` stack:
+
+```toml
+[uses.stacks]
+plan_compiler = "chronicle_compile"
+```
+
+The step reads the plan, compiles the pipeline with every check `graph`
+applies, and gives one program, the bytes `graph` writes into that param. Its
+params:
+
+| param | meaning |
+| --- | --- |
+| `pipeline` | the pipeline, by name |
+| `stage` | the stage, by its name in the pipeline (`call decide = …`). Left out, it is the one stage that carries `param`; when several do, the build is refused, naming them |
+| `param` | which program: `program` (a decision), `ir` (an aggregation, or a compute run), `stage_kinds` (a compute run), `encode` or `response_decode` (an effect on a [raw operation](#raw-operations)). Left out, it is the stage's own program |
+| `target` | the target the program is checked against, as `graph` checks it: linux, bcm2712, rp2350 or rp2040; left out, the graph's own runtime |
+
+A transformation, a map and a guard share their compute run's `pipeline`
+instance, so each of their stages names the run's `ir` and `stage_kinds`.
+Give both from the same plan and pipeline. A run of transformations alone has
+an all-compute `stage_kinds`, which `graph` leaves out, and the step gives as
+zeros; the engine reads the two alike. An effect needs no binding here, since
+none changes a program: the deployment still binds the provider in its graph.
+
+A plan that does not compile fails the build, naming the plan and the reason.
+Fluxor keeps each built program by the plan's bytes and the step's params, so
+an unchanged plan is not compiled again, and `fluxor ci` runs every step again
+and refuses one whose bytes differ. `examples/map_stage/linux.yaml` gives its
+pipeline both programs this way.
+
 ## Scope
 
 The language covers the artefact kinds with a builder (Expression, Transformation,

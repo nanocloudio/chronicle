@@ -354,6 +354,88 @@ fn stage_calls_expression(out: &mut [u8], target: &[u8]) -> (usize, i32) {
 /// lowers.
 pub const CODE_POOL: usize = 2 * MAX_CONTAINER_BIN_FULL;
 
+/// The declaration tables a `.plan` parses into: one definition, so every
+/// module that reads a plan (the `chronicle_cli` applet, the
+/// `chronicle_compile` build step) accepts the same documents. Held in module
+/// state; [`PlanTables::arena`] lends them to the parser.
+///
+/// Sized for a document that routes a whole protocol surface: the reference
+/// identity provider declares 80 message fields across 13 messages and 33
+/// decision rules across 8 junctions.
+pub struct PlanTables {
+    pub messages: [MessageDecl; 32],
+    pub fields: [FieldDecl; 256],
+    /// A `decision` matches on a TYPED DISCRIMINANT another module produced,
+    /// so a document that routes a protocol names every value of every
+    /// discriminant it routes on: kagi's `verify_err` alone is twelve.
+    pub enums: [EnumDecl; 48],
+    pub expressions: [FnDecl; 16],
+    pub transformations: [FnDecl; 24],
+    pub decisions: [DecisionDecl; 16],
+    pub rules: [RuleDecl; 48],
+    pub resources: [ResourceDecl; 8],
+    pub pipelines: [PipelineDecl; 16],
+    pub stages: [StageDecl; 48],
+    pub args: [Span; 32],
+    pub aggregations: [AggregationDecl; 8],
+    pub operators: [OperatorDecl; 16],
+    pub entries: [EntryDecl; 8],
+    pub resource_ops: [ResourceOpDecl; 16],
+    pub imports: [ImportDecl; 8],
+    pub maps: [MapDecl; 8],
+}
+
+/// Empty tables. A module's are its state, set as the parser fills them;
+/// this is for a host that builds them on its own.
+impl Default for PlanTables {
+    fn default() -> Self {
+        PlanTables {
+            messages: [Default::default(); 32],
+            fields: [Default::default(); 256],
+            enums: [Default::default(); 48],
+            expressions: [Default::default(); 16],
+            transformations: [Default::default(); 24],
+            decisions: [Default::default(); 16],
+            rules: [Default::default(); 48],
+            resources: [Default::default(); 8],
+            pipelines: [Default::default(); 16],
+            stages: [Default::default(); 48],
+            args: [Default::default(); 32],
+            aggregations: [Default::default(); 8],
+            operators: [Default::default(); 16],
+            entries: [Default::default(); 8],
+            resource_ops: [Default::default(); 16],
+            imports: [Default::default(); 8],
+            maps: [Default::default(); 8],
+        }
+    }
+}
+
+impl PlanTables {
+    /// The tables as the parser's arena.
+    pub fn arena(&mut self) -> PlanArena<'_> {
+        PlanArena {
+            messages: &mut self.messages,
+            fields: &mut self.fields,
+            enums: &mut self.enums,
+            expressions: &mut self.expressions,
+            transformations: &mut self.transformations,
+            decisions: &mut self.decisions,
+            rules: &mut self.rules,
+            resources: &mut self.resources,
+            pipelines: &mut self.pipelines,
+            stages: &mut self.stages,
+            args: &mut self.args,
+            aggregations: &mut self.aggregations,
+            operators: &mut self.operators,
+            entries: &mut self.entries,
+            resource_ops: &mut self.resource_ops,
+            imports: &mut self.imports,
+            maps: &mut self.maps,
+        }
+    }
+}
+
 /// Where one declaration's programs are compiled, end to end. In module state,
 /// not on the stack, so the bound costs state and not a PIC frame.
 pub struct CodePool {
@@ -2936,25 +3018,58 @@ fn author_into(
     (out_p, 0)
 }
 
-/// Build a deployment GRAPH from a `.plan`: parse it, resolve the named pipeline
-/// to its graph stages, and emit the graph. Flat over caller buffers so the host
-/// harness drives it directly.
+/// A pipeline of a `.plan` compiled to its graph stages: what both
+/// [`graph_document`] and [`compile_program`] lower.
+pub struct Lowered<'a> {
+    pub stages: [GraphStage<'a>; MAX_LOWERED_STAGES],
+    /// Parallel to `stages`: the graph stage each continues from when it
+    /// fails, or `ROUTE_NONE`.
+    pub routes: [u8; MAX_LOWERED_STAGES],
+    pub n: usize,
+    /// Where each declared stage's graph stages begin: a transformation with
+    /// guards lowers to more than one.
+    pub begins: [usize; MAX_PIPELINE_STAGES],
+    /// The pipeline, as declared.
+    pub pipe: PipelineDecl,
+}
+
+impl Lowered<'_> {
+    pub fn blank() -> Self {
+        Lowered {
+            stages: [GraphStage::Compute { stage_ir: b"" }; MAX_LOWERED_STAGES],
+            routes: [ROUTE_NONE; MAX_LOWERED_STAGES],
+            n: 0,
+            begins: [0; MAX_PIPELINE_STAGES],
+            pipe: PipelineDecl::default(),
+        }
+    }
+}
+
+/// Compile pipeline `pipeline` of the `.plan` `src` into `low`, every check
+/// `author` applies held, its programs sized for `target`'s class. A refusal
+/// is the message written to `st_out` and exit status 1.
+///
+/// `bindings` says what serves each `resource` an effect stage names, and an
+/// unbound one is refused. `None` binds none: the effect stands for its
+/// resource alone, as a build step that gives one program needs, since no
+/// binding changes a program's bytes.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the CLI State buffers, passed explicitly so the core stays a flat function (`graph_document`)"
+    reason = "the CLI State buffers, passed explicitly so the core stays a flat function (`plan_graph_stages`)"
 )]
-pub fn graph_document(
-    src: &[u8],
+pub fn plan_graph_stages<'a>(
+    src: &'a [u8],
     arena: &mut PlanArena,
     st_prog: &mut [u8],
     st_code: &mut [u8],
-    st_cont: &mut [u8],
+    st_cont: &'a mut [u8],
     st_scratch: &mut [u8],
     st_out: &mut [u8],
     pipeline: &[u8],
     target: &[u8],
-    bindings: &[ResourceBinding],
-) -> (usize, i32) {
+    bindings: Option<&'a [ResourceBinding<'a>]>,
+    low: &mut Lowered<'a>,
+) -> Result<(), (usize, i32)> {
     let doc = match plan_parse(src, &mut *arena) {
         Ok(d) => d,
         Err(e) => {
@@ -2966,12 +3081,12 @@ pub fn graph_document(
             p = append(&mut *st_out, p, b" column ");
             p = append_u32(&mut *st_out, p, col as u32);
             p = append(&mut *st_out, p, b"\n");
-            return (p, 1);
+            return Err((p, 1));
         }
     };
 
     let Ok(slen) = plan_schema_text(src, &doc, arena, &mut *st_prog) else {
-        return (append(&mut *st_out, 0, b"error: schema too large\n"), 1);
+        return Err((append(&mut *st_out, 0, b"error: schema too large\n"), 1));
     };
     let schema = &st_prog[..slen];
 
@@ -2987,11 +3102,11 @@ pub fn graph_document(
         let mut p = append(&mut *st_out, 0, b"error: no pipeline named '");
         p = append(&mut *st_out, p, pipeline);
         p = append(&mut *st_out, p, b"'\n");
-        return (p, 1);
+        return Err((p, 1));
     };
 
     if let Some(refusal) = contracts_refused(&mut *st_out, &*arena, &doc, src) {
-        return refusal;
+        return Err(refusal);
     }
 
     // Compile every stage into its graph stage. Stage IR accumulates end to end in
@@ -3015,17 +3130,17 @@ pub fn graph_document(
     let (pkg, _) = split_qname(doc.name.of(src));
 
     if pipe.n_stages as usize > MAX_PIPELINE_STAGES {
-        return too_many_stages(&mut *st_out);
+        return Err(too_many_stages(&mut *st_out));
     }
     if let Some(refusal) = flow_refused(&mut *st_out, &*arena, &doc, src, pkg, &pipe) {
-        return refusal;
+        return Err(refusal);
     }
     for k in 0..pipe.n_stages as usize {
         let st = arena.stages[pipe.first_stage as usize + k];
         // Every branch below adds at least one graph stage; a transformation
         // checks its guards' share again where it expands them.
         if n_stages >= MAX_LOWERED_STAGES {
-            return too_many_lowered(&mut *st_out);
+            return Err(too_many_lowered(&mut *st_out));
         }
         begins[k] = n_stages;
         for o in owner.iter_mut().skip(n_stages) {
@@ -3033,7 +3148,7 @@ pub fn graph_document(
         }
         route_to[k] = match route_target(&*arena, &doc, src, pkg, &pipe, k) {
             Ok(t) => t,
-            Err(why) => return route_refused(&mut *st_out, src, &st, why),
+            Err(why) => return Err(route_refused(&mut *st_out, src, &st, why)),
         };
         let target_name = if st.kind == STAGE_EFFECT {
             st.target.of(src)
@@ -3046,7 +3161,7 @@ pub fn graph_document(
                     let mut p = append(&mut *st_out, 0, b"error: unknown artefact '");
                     p = append(&mut *st_out, p, st.target.of(src));
                     p = append(&mut *st_out, p, b"'\n");
-                    return (p, 1);
+                    return Err((p, 1));
                 }
             }
         };
@@ -3058,9 +3173,24 @@ pub fn graph_document(
             // What the document says of the resource first, as `author` checks
             // it; then what the deployment binds it to.
             if let Some(refusal) = effect_refused(&mut *st_out, &*arena, &doc, src, &st) {
-                return refusal;
+                return Err(refusal);
             }
-            let Some(connector) = resolve_binding(bindings, target_name) else {
+            let unbound = Connector {
+                kind: target_name,
+                provider: b"",
+                version: b"",
+                op: 0,
+                method: 0,
+                raw: None,
+                params: &[],
+            };
+            let connector = match bindings {
+                // A build step gives one program, which no binding changes:
+                // the effect stands for its resource alone.
+                None => Some(&unbound),
+                Some(b) => resolve_binding(b, target_name),
+            };
+            let Some(connector) = connector else {
                 let mut p = append(&mut *st_out, 0, b"error: resource '");
                 p = append(&mut *st_out, p, target_name);
                 p = append(
@@ -3069,7 +3199,7 @@ pub fn graph_document(
                     b"' has no binding; supply one for each `resource` the \
                       pipeline uses\n",
                 );
-                return (p, 1);
+                return Err((p, 1));
             };
             // The method each request asks is the contract's for the operation
             // named; a binding that states one must agree. `effect_refused`
@@ -3080,7 +3210,7 @@ pub fn graph_document(
                 .and_then(|r| contract_op(&*arena, src, &r, st.operation.of(src)));
             let declared = operation.and_then(|o| binding_method(o.method.of(src)));
             let Some(want) = declared else {
-                return (append(&mut *st_out, 0, b"error: effect has no method\n"), 1);
+                return Err((append(&mut *st_out, 0, b"error: effect has no method\n"), 1));
             };
             if c.op != 0 && (c.op, c.method) != want {
                 let mut p = append(&mut *st_out, 0, b"error: the binding for '");
@@ -3091,7 +3221,7 @@ pub fn graph_document(
                     b"' asks a different method from its contract's operation '",
                 );
                 p = append(&mut *st_out, p, st.operation.of(src));
-                return (append(&mut *st_out, p, b"'\n"), 1);
+                return Err((append(&mut *st_out, p, b"'\n"), 1));
             }
             (c.op, c.method) = want;
             if let Some(o) = operation.filter(|o| o.raw) {
@@ -3104,7 +3234,7 @@ pub fn graph_document(
                     p = append(&mut *st_out, p, target_name);
                     p = append(&mut *st_out, p, b"' is raw, which a pipeline on ");
                     p = append(&mut *st_out, p, target);
-                    return (append(&mut *st_out, p, b" cannot read\n"), 1);
+                    return Err((append(&mut *st_out, p, b" cannot read\n"), 1));
                 }
                 // `contracts_refused` has found both.
                 let request = raw_body_field(&*arena, &doc, src, o.request.of(src), RAW_REQUEST);
@@ -3128,10 +3258,10 @@ pub fn graph_document(
                 continue;
             }
             if n_guards(&f) > MAX_GUARDS {
-                return too_many_guards(&mut *st_out);
+                return Err(too_many_guards(&mut *st_out));
             }
             if n_stages + 1 + n_guards(&f) > MAX_LOWERED_STAGES {
-                return too_many_lowered(&mut *st_out);
+                return Err(too_many_lowered(&mut *st_out));
             }
             // The `requires` guards run on the input, before the stage.
             for g in 0..f.n_requires as usize {
@@ -3142,7 +3272,7 @@ pub fn graph_document(
                         used += n;
                         n_stages += 1;
                     }
-                    Err(e) => return e.refuse(&mut *st_out, &*arena, src, &f, g),
+                    Err(e) => return Err(e.refuse(&mut *st_out, &*arena, src, &f, g)),
                 }
             }
             let (irn, ty) = match compile_ir(
@@ -3155,17 +3285,17 @@ pub fn graph_document(
             ) {
                 Ok(v) => v,
                 Err(e) => {
-                    return (
+                    return Err((
                         reg_refused(&mut *st_out, b"stage '", target_name, e, src, 1, f.body),
                         1,
-                    );
+                    ));
                 }
             };
             if !matches!(ty, CTy::Msg(..)) {
                 let mut p = append(&mut *st_out, 0, b"error: stage '");
                 p = append(&mut *st_out, p, target_name);
                 p = append(&mut *st_out, p, b"' must construct a message\n");
-                return (p, 1);
+                return Err((p, 1));
             }
             spans[n_stages] = (used, irn);
             kinds[n_stages] = STAGE_KIND_COMPUTE;
@@ -3180,7 +3310,7 @@ pub fn graph_document(
                         used += n;
                         n_stages += 1;
                     }
-                    Err(e) => return e.refuse(&mut *st_out, &*arena, src, &f, g),
+                    Err(e) => return Err(e.refuse(&mut *st_out, &*arena, src, &f, g)),
                 }
             }
             done = true;
@@ -3206,7 +3336,7 @@ pub fn graph_document(
                     p = append(&mut *st_out, p, target_name);
                     p = append(&mut *st_out, p, b"' did not compile: ");
                     p = append_compile_why(&mut *st_out, p, why, src, m.when.start as usize);
-                    return (append(&mut *st_out, p, b"\n"), 1);
+                    return Err((append(&mut *st_out, p, b"\n"), 1));
                 }
             }
         }
@@ -3222,7 +3352,7 @@ pub fn graph_document(
             }; MAX_ITEMS];
             let nr = d.n_rules as usize;
             if nr > MAX_ITEMS {
-                return (append(&mut *st_out, 0, b"error: too many rules\n"), 1);
+                return Err((append(&mut *st_out, 0, b"error: too many rules\n"), 1));
             }
             for (r, rd) in arena
                 .rules
@@ -3248,10 +3378,10 @@ pub fn graph_document(
             ) {
                 Ok(v) => v,
                 Err(RegError::Scratch(f)) => {
-                    return (
+                    return Err((
                         scratch_refused(&mut *st_out, target_name, b"a branch", f),
                         1,
-                    );
+                    ));
                 }
                 Err(e) => {
                     // The item a refusal names is rule k's `when` (2k), its
@@ -3263,18 +3393,18 @@ pub fn graph_document(
                         _ => d.default,
                     };
                     let n = 2 * nr + 1;
-                    return (
+                    return Err((
                         reg_refused(&mut *st_out, b"decision '", target_name, e, src, n, body),
                         1,
-                    );
+                    ));
                 }
             };
             let room = decision_cont_buf_for(target_class_of(target));
             if dn > room {
-                return (
+                return Err((
                     too_large_for(&mut *st_out, b"decision '", target_name, dn, room, target),
                     1,
-                );
+                ));
             }
             spans[n_stages] = (used, dn);
             kinds[n_stages] = STAGE_KIND_DECISION;
@@ -3297,11 +3427,11 @@ pub fn graph_document(
                 continue;
             }
             if st_scratch.len() < slen {
-                return (append(&mut *st_out, 0, b"error: schema too large\n"), 1);
+                return Err((append(&mut *st_out, 0, b"error: schema too large\n"), 1));
             }
             st_scratch[..slen].copy_from_slice(schema);
             if let Some(refusal) = agg_fit_refused(&mut *st_out, src, &ag, arena, target) {
-                return refusal;
+                return Err(refusal);
             }
             let n = match agg_ir_container(
                 src,
@@ -3321,13 +3451,13 @@ pub fn graph_document(
                     p = append(&mut *st_out, p, &part[..plen]);
                     p = append(&mut *st_out, p, b" did not compile: ");
                     p = append_compile_why(&mut *st_out, p, why, src, body.start as usize);
-                    return (append(&mut *st_out, p, b"\n"), 1);
+                    return Err((append(&mut *st_out, p, b"\n"), 1));
                 }
                 Err(AggIrError::TooLarge) => {
                     let mut p = append(&mut *st_out, 0, b"error: aggregation '");
                     p = append(&mut *st_out, p, target_name);
                     p = append(&mut *st_out, p, b"' is too large\n");
-                    return (p, 1);
+                    return Err((p, 1));
                 }
             };
             // The `ir` param arrives in, and lowers into, buffers of the
@@ -3335,7 +3465,7 @@ pub fn graph_document(
             let room = agg_cont_buf_for(target_class_of(target));
             let lowered = lower_def(&st_cont[used..used + n], &mut *st_code).unwrap_or(usize::MAX);
             if n > room || lowered > room {
-                return (
+                return Err((
                     too_large_for(
                         &mut *st_out,
                         b"aggregation '",
@@ -3345,7 +3475,7 @@ pub fn graph_document(
                         target,
                     ),
                     1,
-                );
+                ));
             }
             spans[n_stages] = (used, n);
             kinds[n_stages] = AGGREGATION;
@@ -3356,29 +3486,28 @@ pub fn graph_document(
         }
         if !done {
             if declared_kind(&*arena, &doc, src, target_name) == Some(KIND_EXPRESSION) {
-                return stage_calls_expression(&mut *st_out, target_name);
+                return Err(stage_calls_expression(&mut *st_out, target_name));
             }
             let mut p = append(&mut *st_out, 0, b"error: unknown artefact '");
             p = append(&mut *st_out, p, target_name);
             p = append(&mut *st_out, p, b"'\n");
-            return (p, 1);
+            return Err((p, 1));
         }
     }
 
     // Every graph stage of a declared stage takes its route, to the first
     // graph stage of the stage routed to: a guard that does not hold fails
     // the call it guards.
-    let mut routes = [ROUTE_NONE; MAX_LOWERED_STAGES];
-    for (g, r) in routes.iter_mut().enumerate().take(n_stages) {
+    for (g, r) in low.routes.iter_mut().enumerate().take(n_stages) {
         if let Some(t) = route_to[owner[g]] {
             *r = begins[t] as u8;
         }
     }
-    let mut graph_stages = [GraphStage::Compute { stage_ir: b"" }; MAX_LOWERED_STAGES];
+    let cont: &'a [u8] = st_cont;
     for i in 0..n_stages {
         let (off, len) = spans[i];
-        let bytes = &st_cont[off..off + len];
-        graph_stages[i] = match kinds[i] {
+        let bytes = &cont[off..off + len];
+        low.stages[i] = match kinds[i] {
             STAGE_KIND_COMPUTE => GraphStage::Compute { stage_ir: bytes },
             STAGE_KIND_DECISION => GraphStage::Decision { container: bytes },
             STAGE_KIND_MAP => GraphStage::Map { container: bytes },
@@ -3390,38 +3519,85 @@ pub fn graph_document(
             _ => match effects[i] {
                 Some(c) => GraphStage::Effect(c),
                 None => {
-                    return (
+                    return Err((
                         append(
                             &mut *st_out,
                             0,
                             b"error: effect stage has no resolved binding\n",
                         ),
                         1,
-                    )
+                    ))
                 }
             },
         };
     }
+    low.n = n_stages;
+    low.begins = begins;
+    low.pipe = pipe;
+    Ok(())
+}
 
+/// Build a deployment GRAPH from a `.plan`: parse it, resolve the named pipeline
+/// to its graph stages, and emit the graph. Flat over caller buffers so the host
+/// harness drives it directly.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the CLI State buffers, passed explicitly so the core stays a flat function (`graph_document`)"
+)]
+pub fn graph_document(
+    src: &[u8],
+    arena: &mut PlanArena,
+    st_prog: &mut [u8],
+    st_code: &mut [u8],
+    st_cont: &mut [u8],
+    st_scratch: &mut [u8],
+    st_out: &mut [u8],
+    pipeline: &[u8],
+    target: &[u8],
+    bindings: &[ResourceBinding],
+) -> (usize, i32) {
+    let mut low = Lowered::blank();
+    if let Err(refusal) = plan_graph_stages(
+        src,
+        arena,
+        st_prog,
+        st_code,
+        st_cont,
+        &mut *st_scratch,
+        &mut *st_out,
+        pipeline,
+        target,
+        Some(bindings),
+        &mut low,
+    ) {
+        return refusal;
+    }
     let profile = if target == b"linux" {
         TargetProfile::host()
     } else {
         TargetProfile::embedded(target)
     };
     match lower_pipeline_with(
-        &graph_stages[..n_stages],
-        &routes[..n_stages],
+        &low.stages[..low.n],
+        &low.routes[..low.n],
         &profile,
         1000,
         &mut *st_out,
         &mut *st_scratch,
     ) {
         Ok(p) => (p, 0),
+        Err(e) => graph_refused(&mut *st_out, e),
+    }
+}
+
+/// The refusal for a pipeline its graph stages do not lower.
+fn graph_refused(st_out: &mut [u8], e: GraphError) -> (usize, i32) {
+    match e {
         // Appends inside each arm: a match yielding `&'static [u8]` compiles
         // to a pointer table, which does not relocate in a PIC module.
-        Err(GraphError::RunTooLong) => run_too_long(&mut *st_out),
-        Err(GraphError::TooLarge) => (append(&mut *st_out, 0, b"error: graph too large\n"), 1),
-        Err(GraphError::RouteOutsideRun) => (
+        GraphError::RunTooLong => run_too_long(&mut *st_out),
+        GraphError::TooLarge => (append(&mut *st_out, 0, b"error: graph too large\n"), 1),
+        GraphError::RouteOutsideRun => (
             append(
                 &mut *st_out,
                 0,
@@ -3429,11 +3605,11 @@ pub fn graph_document(
             ),
             1,
         ),
-        Err(GraphError::EffectUnbound) => (
+        GraphError::EffectUnbound => (
             append(&mut *st_out, 0, b"error: an effect stage has no binding\n"),
             1,
         ),
-        Err(GraphError::RunIrTooLarge) => {
+        GraphError::RunIrTooLarge => {
             let mut p = append(
                 &mut *st_out,
                 0,
@@ -3446,6 +3622,270 @@ pub fn graph_document(
             )
         }
     }
+}
+
+/// Whether `param` names a blob param a lowered pipeline carries: `program`,
+/// `ir`, `stage_kinds`, `encode` or `response_decode`. Compared one by one
+/// rather than through a table of names, which would not relocate in a PIC
+/// module.
+fn is_program_param(param: &[u8]) -> bool {
+    param == b"program"
+        || param == b"ir"
+        || param == b"stage_kinds"
+        || param == b"encode"
+        || param == b"response_decode"
+}
+
+/// Whether instance `inst` of `c` carries blob `param`, `""` naming the
+/// instance's own program.
+fn has_param(c: &Chain, inst: usize, param: &[u8]) -> bool {
+    match c.kinds[inst] {
+        INSTANCE_DECISION => param.is_empty() || param == b"program",
+        INSTANCE_AGGREGATION => param.is_empty() || param == b"ir",
+        INSTANCE_PIPELINE => {
+            c.run_lens[inst] > 0 && (param.is_empty() || param == b"ir" || param == b"stage_kinds")
+        }
+        _ => {
+            c.effects[inst].is_some_and(|e| e.raw.is_some())
+                && (param == b"encode" || param == b"response_decode")
+        }
+    }
+}
+
+/// Write blob `param` of instance `inst` of `c` into `out`; `None` when the
+/// instance carries no such param ([`has_param`]) or `out` cannot hold it.
+///
+/// A pipeline instance's `stage_kinds` is written for every run, an
+/// all-compute one too. The graph leaves it out there, and the module reads
+/// an all-compute table as it reads none; a build step must write something,
+/// or the build fails.
+fn chain_param(
+    c: &Chain,
+    scratch: &[u8],
+    inst: usize,
+    param: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    if !has_param(c, inst, param) {
+        return None;
+    }
+    let mut raw = [0u8; 9];
+    let bytes: &[u8] = match c.kinds[inst] {
+        INSTANCE_DECISION | INSTANCE_AGGREGATION => c.containers[inst],
+        INSTANCE_PIPELINE if param == b"stage_kinds" => &c.run_kinds[inst][..c.run_lens[inst]],
+        INSTANCE_PIPELINE => {
+            let (off, len) = c.ir_spans[inst];
+            &scratch[off..off + len]
+        }
+        _ => {
+            let (request, response) = c.effects[inst]?.raw?;
+            if param == b"encode" {
+                raw = raw_encode(request);
+                &raw[..]
+            } else {
+                raw[..7].copy_from_slice(&raw_response_decode(response));
+                &raw[..7]
+            }
+        }
+    };
+    let dst = out.get_mut(..bytes.len())?;
+    dst.copy_from_slice(bytes);
+    Some(bytes.len())
+}
+
+/// Append the declared stages of `low`'s pipeline that `pick` keeps,
+/// `, `-separated.
+fn append_stage_names(
+    out: &mut [u8],
+    mut p: usize,
+    arena: &PlanArena,
+    src: &[u8],
+    low: &Lowered,
+    pick: impl Fn(usize) -> bool,
+) -> usize {
+    let mut first = true;
+    for k in 0..low.pipe.n_stages as usize {
+        if !pick(k) {
+            continue;
+        }
+        if !first {
+            p = append(out, p, b", ");
+        }
+        first = false;
+        p = append(
+            out,
+            p,
+            arena.stages[low.pipe.first_stage as usize + k].name.of(src),
+        );
+    }
+    p
+}
+
+/// `` `param` `` for a param named, or `a program` for the stage's own.
+fn append_param_named(out: &mut [u8], p: usize, param: &[u8]) -> usize {
+    if param.is_empty() {
+        return append(out, p, b"a program");
+    }
+    let p = append(out, p, b"`");
+    let p = append(out, p, param);
+    append(out, p, b"`")
+}
+
+/// One program of a `.plan`, as a build step gives it: blob `param` of the
+/// instance stage `stage` of pipeline `pipeline` lowers into. These are the
+/// bytes [`graph_document`] writes into that instance's param, from the same
+/// lowering.
+///
+/// `stage` is the stage's own name in the pipeline (`call rated = ...`).
+/// Empty, it is the one stage whose instance carries `param`, refused when
+/// several do. `param` is `program`, `ir`, `stage_kinds`, `encode` or
+/// `response_decode`; empty, it is the instance's own program: a decision's
+/// `program`, an aggregation's or a compute run's `ir`. An effect stage
+/// carries its requester's `encode` and `response_decode`, a `raw`
+/// operation's only. A transformation, a map and a guard share their compute
+/// run's instance, so each names the run's `ir` and `stage_kinds`.
+///
+/// Writes the program's bytes to `st_out` and returns their length and exit
+/// status 0, or the refusal and 1. `target` sizes the checks, as `graph`'s
+/// does. No binding is needed: none changes a program.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the CLI State buffers, passed explicitly so the core stays a flat function (`compile_program`)"
+)]
+pub fn compile_program(
+    src: &[u8],
+    arena: &mut PlanArena,
+    st_prog: &mut [u8],
+    st_code: &mut [u8],
+    st_cont: &mut [u8],
+    st_scratch: &mut [u8],
+    st_out: &mut [u8],
+    pipeline: &[u8],
+    stage: &[u8],
+    param: &[u8],
+    target: &[u8],
+) -> (usize, i32) {
+    if !param.is_empty() && !is_program_param(param) {
+        let mut p = append(
+            &mut *st_out,
+            0,
+            b"error: `param` is program, ir, stage_kinds, encode or response_decode, \
+              or empty for the stage's own program; not '",
+        );
+        p = append(&mut *st_out, p, param);
+        return (append(&mut *st_out, p, b"'\n"), 1);
+    }
+    let mut low = Lowered::blank();
+    if let Err(refusal) = plan_graph_stages(
+        src,
+        arena,
+        st_prog,
+        st_code,
+        st_cont,
+        &mut *st_scratch,
+        &mut *st_out,
+        pipeline,
+        target,
+        None,
+        &mut low,
+    ) {
+        return refusal;
+    }
+    let mut c = Chain::blank();
+    if let Err(e) = lower_chain(
+        &low.stages[..low.n],
+        &low.routes[..low.n],
+        &mut *st_scratch,
+        &mut c,
+    ) {
+        return graph_refused(&mut *st_out, e);
+    }
+    let scratch = &*st_scratch;
+    let n_declared = low.pipe.n_stages as usize;
+    let name_of = |k: usize| arena.stages[low.pipe.first_stage as usize + k].name.of(src);
+    let inst_of = |k: usize| c.instance_of[low.begins[k]] as usize;
+    // Each instance is offered once, by the first stage lowered into it.
+    let offers =
+        |k: usize| (0..k).all(|j| inst_of(j) != inst_of(k)) && has_param(&c, inst_of(k), param);
+
+    let k = if stage.is_empty() {
+        match (0..n_declared).filter(|&k| offers(k)).count() {
+            1 => match (0..n_declared).find(|&k| offers(k)) {
+                Some(k) => k,
+                None => return (0, 1),
+            },
+            0 => {
+                let mut p = append(&mut *st_out, 0, b"error: no stage of pipeline '");
+                p = append(&mut *st_out, p, pipeline);
+                p = append(&mut *st_out, p, b"' carries ");
+                p = append_param_named(&mut *st_out, p, param);
+                return (append(&mut *st_out, p, b"\n"), 1);
+            }
+            _ => {
+                let mut p = append(&mut *st_out, 0, b"error: more than one stage of pipeline '");
+                p = append(&mut *st_out, p, pipeline);
+                p = append(&mut *st_out, p, b"' carries ");
+                p = append_param_named(&mut *st_out, p, param);
+                p = append(&mut *st_out, p, b"; name one with `stage`: ");
+                p = append_stage_names(&mut *st_out, p, arena, src, &low, offers);
+                return (append(&mut *st_out, p, b"\n"), 1);
+            }
+        }
+    } else {
+        match (0..n_declared).find(|&k| name_of(k) == stage) {
+            Some(k) => k,
+            None => {
+                let mut p = append(&mut *st_out, 0, b"error: pipeline '");
+                p = append(&mut *st_out, p, pipeline);
+                p = append(&mut *st_out, p, b"' has no stage named '");
+                p = append(&mut *st_out, p, stage);
+                p = append(&mut *st_out, p, b"'; its stages: ");
+                p = append_stage_names(&mut *st_out, p, arena, src, &low, |_| true);
+                return (append(&mut *st_out, p, b"\n"), 1);
+            }
+        }
+    };
+    let inst = inst_of(k);
+    if let Some(n) = chain_param(&c, scratch, inst, param, &mut *st_out) {
+        return (n, 0);
+    }
+    let mut p = append(&mut *st_out, 0, b"error: stage '");
+    p = append(&mut *st_out, p, name_of(k));
+    p = append(&mut *st_out, p, b"' carries no ");
+    p = append_param_named(&mut *st_out, p, param);
+    if has_param(&c, inst, param) {
+        // It carries it, and the output buffer cannot hold it.
+        return (append(&mut *st_out, p, b": it is too large\n"), 1);
+    }
+    p = append(&mut *st_out, p, b"; it carries: ");
+    let mut any = false;
+    for (has, name) in [
+        (has_param(&c, inst, b"program"), &b"program"[..]),
+        (has_param(&c, inst, b"ir"), &b"ir"[..]),
+        (has_param(&c, inst, b"stage_kinds"), &b"stage_kinds"[..]),
+        (has_param(&c, inst, b"encode"), &b"encode"[..]),
+        (
+            has_param(&c, inst, b"response_decode"),
+            &b"response_decode"[..],
+        ),
+    ] {
+        if !has {
+            continue;
+        }
+        if any {
+            p = append(&mut *st_out, p, b", ");
+        }
+        any = true;
+        p = append(&mut *st_out, p, name);
+    }
+    if !any {
+        p = append(
+            &mut *st_out,
+            p,
+            b"nothing, being an effect on an operation that is not raw",
+        );
+    }
+    (append(&mut *st_out, p, b"\n"), 1)
 }
 
 /// Assemble the aggregation IR container from CLI argv: the window

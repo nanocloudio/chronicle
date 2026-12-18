@@ -3,9 +3,11 @@
 #
 # `examples/map_stage/selector.plan` declares a `map` (a predicate applied to
 # every element of a repeated field, bounded by a declared max, its verdicts
-# counted) and a transformation reading the counts. The device lowers it with
-# `chronicle graph` to ONE pipeline instance — the map is a stage of the compute run
-# (`stage_kinds`), not a node — and the graph is run on real records:
+# counted) and a transformation reading the counts. Pipeline `select` lowers to
+# ONE pipeline instance — the map is a stage of the compute run (`stage_kinds`),
+# not a node — and `examples/map_stage/linux.yaml` gives that instance its `ir`
+# and `stage_kinds` by building them from the plan (`@plan_compiler`). The graph
+# is run on real records:
 # The verdict is `misses` — requirements that did not hold; 0 means selected:
 #   * every requirement holds                      -> misses = 0
 #   * NotIn / DoesNotExist on an ABSENT key hold   -> upstream semantics
@@ -15,14 +17,10 @@
 #     (`over_bound`), nothing emitted
 . "$(dirname "$0")/../lib.sh"
 modules_ready || { no map "fluxor modules build failed"; finish; exit; }
-build_graph packaging/applet/chronicle/linux.yaml >/dev/null || { no map "cli graph build"; finish; exit; }
 
-SRC=$(python3 -c 'import sys;print(open(sys.argv[1],"rb").read().hex())' examples/map_stage/selector.plan)
-yaml="$E2E_GEN/map-stage-$E2E_RUN.yaml"
-cli graph "$SRC" select linux >"$yaml" 2>/dev/null
-grep -q 'stage_kinds: {hex: "0200"}' "$yaml" \
-  && ok "the map lowers into the compute run's node (stage_kinds 02,00)" \
-  || no map "no map stage kind in the lowered graph"
+# The graph is built from a copy in the run's own directory, where its plan,
+# named relative to the example, is not: name it by its absolute path.
+PLAN="s|from: selector.plan|from: $PWD/examples/map_stage/selector.plan|"
 
 # frame(...) records: requirements at 60, each a nested message paired with
 # the pod's value for its key (4, absent when the pod lacks the label)
@@ -83,7 +81,7 @@ run_counted() {
     | xxd -p | tr -d '\n'
 }
 
-if build_graph "$yaml" "$OBSERVE" >/dev/null; then
+if build_graph examples/map_stage/linux.yaml "$PLAN" "$OBSERVE" >/dev/null; then
   [ "$(run_hex "$ALL" 5)" = "$want0" ] && ok "every requirement holds -> 0 misses" || no map "all-hold case"
   [ "$(run_hex "$ABSENT" 5)" = "$want0" ] && ok "NotIn/DoesNotExist hold for a pod lacking the key" || no map "absent-key case"
   [ "$(run_hex "$MISS" 5)" = "$want1" ] && ok "In outside the value set is one miss" || no map "miss case"

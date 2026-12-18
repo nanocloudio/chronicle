@@ -32,6 +32,13 @@ clustor = "0.0.1"
 # `pg_client` and stores through it.
 lattice = "0.0.1"
 
+# The stack behind each bound name a graph's build steps name. A graph gives a
+# module's program by building it from a plan (`build: "@plan_compiler"`)
+# through Chronicle's own stack, packaging/stack/chronicle_compile.yaml, so the
+# binding is not pinned. A sibling binds the same name to it.
+[uses.stacks]
+plan_compiler = "chronicle_compile"
+
 [ci]
 # Module targets `fluxor modules build --all` will produce artefacts for.
 # Every engine but `chronicle_cli` builds for all three: the CLI is a host

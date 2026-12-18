@@ -1,0 +1,65 @@
+# Chronicle's plan compiler as a build-time stack: a `.plan` in, one compiled
+# program out, the bytes `chronicle graph` writes into that program's param.
+#
+# Fits the `plan_compiler` name a blob param builds through
+# (`build: "@plan_compiler"`), which follows fluxor's build-step interface:
+# `input` is the absolute path of the step's `from`, the plan; `output` carries
+# the program, `diagnostics` one line per error (`<plan>: error: …`), and
+# `exit` the exit code, 0 for a program. A project binds the name under
+# `[uses.stacks]`:
+#
+#   plan_compiler = "chronicle_compile"
+#
+# and a graph gives a module its program:
+#
+#   - name: decision
+#     program:
+#       build: "@plan_compiler"
+#       from: ../plans/node_lease.plan
+#       params: { pipeline: renew, stage: decide }
+#
+# `stage` is the stage's name in the pipeline (`call decide = …`); left out,
+# it is the one stage that carries `param`, refused when several do. `param`
+# chooses among the programs one stage carries: `program` (a decision), `ir`
+# (an aggregation, or a compute run), `stage_kinds` (a compute run, given with
+# its `ir`), `encode` and `response_decode` (an effect on a `raw` operation);
+# left out, it is the stage's own program. A transformation, a map and a
+# guard share their compute run's instance, and with it its `ir` and
+# `stage_kinds`. `target` is the target class the program is checked against,
+# as `chronicle graph` checks it; left out, it is the graph's own runtime.
+stack: chronicle_compile
+version: 0.1.0
+
+params:
+  input:
+    type: string
+    required: true
+    example: /srv/plans/node_lease.plan
+  pipeline:
+    type: string
+    required: true
+    example: renew
+  stage:
+    type: string
+    default: ""
+  param:
+    type: string
+    default: ""
+  target:
+    type: string
+    default: "${build:runtime}"
+    values: [linux, bcm2712, rp2350, rp2040]
+    example: linux
+
+exports:
+  output: chronicle_compile.output
+  diagnostics: chronicle_compile.diagnostics
+  exit: chronicle_compile.exit
+
+modules:
+  - name: chronicle_compile
+    input: ${param:input}
+    pipeline: ${param:pipeline}
+    stage: ${param:stage}
+    param: ${param:param}
+    target: ${param:target}

@@ -1,0 +1,32 @@
+# MAP STAGE: a label selector's requirements against a pod's labels
+# (tools/e2e/map-stage.sh drives it).
+#
+# The pipeline's programs are built from selector.plan when the graph is built,
+# through `@plan_compiler` (Chronicle's chronicle_compile stack): no hex is
+# pasted here. Pipeline `select` lowers to ONE pipeline instance, since the map
+# is a stage of the compute run rather than a node of its own, so the instance
+# takes the run's `ir` and its `stage_kinds`. The two are always built
+# together, from the same plan and pipeline.
+target: linux
+tick_us: 1000
+
+platform:
+  cli: {}
+
+modules:
+  - name: pipeline
+    params:
+      ir:
+        build: "@plan_compiler"
+        from: selector.plan
+        params: { pipeline: select, stage: m, param: ir }
+      stage_kinds:
+        build: "@plan_compiler"
+        from: selector.plan
+        params: { pipeline: select, stage: m, param: stage_kinds }
+
+wiring:
+  - from: cli_in.stdin_out
+    to: pipeline.record_in
+  - from: pipeline.result_out
+    to: cli_out.bytes_in

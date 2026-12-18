@@ -175,7 +175,6 @@ use tc::{
     NodeState,
     OciError,
     OciFetch,
-    PlanArena,
     PlanEntry,
     PlanSpec,
     PushBufs,
@@ -346,36 +345,12 @@ struct Work {
     scratch: [u8; SEAL_BUF],
     frame: [u8; REC_BUF],
     out: [u8; OUT_BUF],
-    // `.plan` declaration arena. In module state, not on the stack: the
-    // arrays total several KiB and a PIC frame cannot hold them alongside the
-    // compile buffers each artefact kind needs.
-    //
-    // The tables are sized for a document that routes a whole protocol
-    // surface — the reference identity provider declares 80 message fields
-    // across 13 messages and 33 decision rules across 8 junctions.
-    u_messages: [tc::MessageDecl; 32],
-    u_fields: [tc::FieldDecl; 256],
-    // A `decision` matches on a TYPED DISCRIMINANT another module produced,
-    // so a document that routes a protocol names every value of every
-    // discriminant it routes on — kagi's `verify_err` alone is twelve.
-    u_enums: [tc::EnumDecl; 48],
-    u_expressions: [tc::FnDecl; 16],
-    u_transformations: [tc::FnDecl; 24],
-    u_decisions: [tc::DecisionDecl; 16],
-    u_rules: [tc::RuleDecl; 48],
+    /// The `.plan` declaration tables, in module state: they total several
+    /// KiB, which a PIC frame cannot hold beside the compile buffers.
+    tables: tc::PlanTables,
     /// Where `author` compiles a declaration's programs. In state, not on the
     /// stack — see `author_core::CodePool`.
     u_codepool: tc::CodePool,
-    u_resources: [tc::ResourceDecl; 8],
-    u_pipelines: [tc::PipelineDecl; 16],
-    u_stages: [tc::StageDecl; 48],
-    u_args: [tc::Span; 32],
-    u_aggregations: [tc::AggregationDecl; 8],
-    u_operators: [tc::OperatorDecl; 16],
-    u_entries: [tc::EntryDecl; 8],
-    u_resource_ops: [tc::ResourceOpDecl; 16],
-    u_imports: [tc::ImportDecl; 8],
-    u_maps: [tc::MapDecl; 8],
 }
 
 fn cmd_help(out: &mut [u8]) -> usize {
@@ -730,25 +705,7 @@ fn cmd_author(s: &mut Work, hex: &[u8]) -> (usize, i32) {
     let Some(n) = hex_decode(hex, &mut s.ir) else {
         return (append(&mut s.out, 0, b"error: not valid hex\n"), 1);
     };
-    let mut arena = PlanArena {
-        messages: &mut s.u_messages,
-        fields: &mut s.u_fields,
-        enums: &mut s.u_enums,
-        expressions: &mut s.u_expressions,
-        transformations: &mut s.u_transformations,
-        decisions: &mut s.u_decisions,
-        rules: &mut s.u_rules,
-        resources: &mut s.u_resources,
-        pipelines: &mut s.u_pipelines,
-        stages: &mut s.u_stages,
-        args: &mut s.u_args,
-        aggregations: &mut s.u_aggregations,
-        operators: &mut s.u_operators,
-        entries: &mut s.u_entries,
-        resource_ops: &mut s.u_resource_ops,
-        imports: &mut s.u_imports,
-        maps: &mut s.u_maps,
-    };
+    let mut arena = s.tables.arena();
     author_document(
         &s.ir[..n],
         &mut arena,
@@ -1141,25 +1098,7 @@ fn cmd_graph(
     let Some(n) = hex_decode(hex, &mut s.ir) else {
         return (append(&mut s.out, 0, b"error: not valid hex\n"), 1);
     };
-    let mut arena = PlanArena {
-        messages: &mut s.u_messages,
-        fields: &mut s.u_fields,
-        enums: &mut s.u_enums,
-        expressions: &mut s.u_expressions,
-        transformations: &mut s.u_transformations,
-        decisions: &mut s.u_decisions,
-        rules: &mut s.u_rules,
-        resources: &mut s.u_resources,
-        pipelines: &mut s.u_pipelines,
-        stages: &mut s.u_stages,
-        args: &mut s.u_args,
-        aggregations: &mut s.u_aggregations,
-        operators: &mut s.u_operators,
-        entries: &mut s.u_entries,
-        resource_ops: &mut s.u_resource_ops,
-        imports: &mut s.u_imports,
-        maps: &mut s.u_maps,
-    };
+    let mut arena = s.tables.arena();
     // The deployment's half of the document: which provider serves each
     // `resource` the pipeline declares.
     let mut param_store: BindingParamStore =
@@ -1205,25 +1144,7 @@ fn cmd_parse(s: &mut Work, hex: &[u8]) -> (usize, i32) {
     // Declaration arrays live in module state, not on the PIC stack — the
     // same arena `author`/`graph` use, so `parse` validates exactly the
     // documents they accept rather than a smaller subset.
-    let mut arena = PlanArena {
-        messages: &mut s.u_messages,
-        fields: &mut s.u_fields,
-        enums: &mut s.u_enums,
-        expressions: &mut s.u_expressions,
-        transformations: &mut s.u_transformations,
-        decisions: &mut s.u_decisions,
-        rules: &mut s.u_rules,
-        resources: &mut s.u_resources,
-        pipelines: &mut s.u_pipelines,
-        stages: &mut s.u_stages,
-        args: &mut s.u_args,
-        aggregations: &mut s.u_aggregations,
-        operators: &mut s.u_operators,
-        entries: &mut s.u_entries,
-        resource_ops: &mut s.u_resource_ops,
-        imports: &mut s.u_imports,
-        maps: &mut s.u_maps,
-    };
+    let mut arena = s.tables.arena();
     match plan_parse(&s.ir[..n], &mut arena) {
         Ok(doc) => {
             let mut p = append(&mut s.out, 0, b"plan ");

@@ -32,6 +32,7 @@ themselves inside a node too.
 | `examples/grpc_h2/linux.yaml` | 1 | 3 | 0 |
 | `examples/http_exchange/linux.yaml` | 2 | 6 | 0 |
 | `examples/inline_decision/linux.yaml` | 1 | 2 | 0 |
+| `examples/map_stage/linux.yaml` | 1 | 2 | 0 |
 | `examples/multi_version/linux.yaml` | 1 | 3 | 0 |
 | `examples/pipeline/linux.yaml` | 1 | 2 | 0 |
 | `examples/pipeline_chain/linux.yaml` | 2 | 4 | 2 |

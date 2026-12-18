@@ -1,0 +1,54 @@
+version          = "0.1.0"
+type             = "Transformer"
+entry            = "mod.rs"
+# A build step runs where the build runs: on a process host, never on a node.
+hardware_targets = ["process"]
+
+timer_class      = "agnostic"
+
+# The build step behind `@plan_compiler` (packaging/stack/chronicle_compile.yaml):
+# it reads the `.plan` named by `input` and writes ONE compiled program to
+# `output`, the bytes `chronicle graph` writes into that program's param.
+#
+#   pipeline   the pipeline, by name
+#   stage      the stage, by its name in the pipeline; empty for the one stage
+#              that carries `param`
+#   param      program | ir | stage_kinds | encode | response_decode; empty for
+#              the stage's own program
+#   target     the target the program is checked against (default linux)
+#
+# It runs the same include!'d cores as the applet (modules/common/), so there is
+# one compiler.
+
+# The feature set the applet compiles with: a build step refuses exactly the
+# programs `chronicle graph` refuses.
+[[variant]]
+name     = "full"
+features = ["strings", "math", "encoders", "bindings"]
+default  = true
+
+[[resources]]
+requires_contract = "fs"
+access            = "read"
+
+[[ports]]
+name         = "output"
+direction    = "output"
+content_type = "OctetStream"
+
+[[ports]]
+name         = "diagnostics"
+index        = 1
+direction    = "output"
+content_type = "OctetStream"
+required     = false
+
+[[ports]]
+name         = "exit"
+index        = 2
+direction    = "output"
+content_type = "OctetStream"
+required     = false
+
+[observability]
+exempt = "build-time tool: compiles one program and finishes"

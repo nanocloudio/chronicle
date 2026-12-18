@@ -369,10 +369,91 @@ pub fn lower_pipeline_with(
     out: &mut [u8],
     scratch: &mut [u8],
 ) -> Result<usize, GraphError> {
-    let mut chain = [ChainNode::blank(); MAX_CHAIN];
-    let mut n_chain = 0usize;
-    let mut needs_net = false;
+    let mut c = Chain::blank();
+    lower_chain(stages, routes, scratch, &mut c)?;
+    write_chain(&c, scratch, profile, tick_us, out)
+}
 
+/// What an instance of a [`Chain`] is (`Chain::kinds`).
+pub const INSTANCE_PIPELINE: u8 = 0;
+pub const INSTANCE_DECISION: u8 = 1;
+/// A provider: a side instance that answers its requester, not a link in the
+/// record chain.
+pub const INSTANCE_PROVIDER: u8 = 2;
+pub const INSTANCE_AGGREGATION: u8 = 3;
+
+/// A stage list lowered to its instances, before any of it is written: what
+/// each instance is, the blobs it carries, and the instance each graph stage
+/// lowers into.
+///
+/// The graph writer ([`lower_pipeline_with`]) and the build step that gives
+/// one program (`author_core::compile_program`) both read it, so a program a
+/// build step gives is the one the graph would carry, from the same walk.
+pub struct Chain<'a> {
+    /// Instances in chain order.
+    pub n: usize,
+    /// Whether any effect appears: the graph then asks for `net`.
+    pub needs_net: bool,
+    nodes: [ChainNode; MAX_CHAIN],
+    /// `INSTANCE_*`, per instance.
+    pub kinds: [u8; MAX_CHAIN],
+    /// A provider's connector.
+    pub effects: [Option<Connector<'a>>; MAX_CHAIN],
+    /// A pipeline instance's provider, when it carries an effect.
+    pub requester_of: [Option<usize>; MAX_CHAIN],
+    /// A pipeline instance's packed `ir`: a span of the scratch
+    /// [`lower_chain`] packed it into. Empty for an instance with no stages.
+    pub ir_spans: [(usize, usize); MAX_CHAIN],
+    /// A decision's `program` or an aggregation's `ir`.
+    pub containers: [&'a [u8]; MAX_CHAIN],
+    /// A pipeline instance's stage kinds (`STAGE_KIND_*`), one per stage of
+    /// its run.
+    pub run_kinds: [[u8; MAX_INSTANCE_STAGES]; MAX_CHAIN],
+    pub run_lens: [usize; MAX_CHAIN],
+    /// Whether the run holds a map or a guard: the graph then writes its
+    /// `stage_kinds`, which an all-compute run leaves out.
+    pub run_kinded: [bool; MAX_CHAIN],
+    /// The instance each graph stage lowers into; an effect's is its
+    /// provider.
+    pub instance_of: [u8; MAX_CHAIN],
+}
+
+impl<'a> Chain<'a> {
+    pub fn blank() -> Self {
+        Chain {
+            n: 0,
+            needs_net: false,
+            nodes: [ChainNode::blank(); MAX_CHAIN],
+            kinds: [INSTANCE_PIPELINE; MAX_CHAIN],
+            effects: [None; MAX_CHAIN],
+            requester_of: [None; MAX_CHAIN],
+            ir_spans: [(0, 0); MAX_CHAIN],
+            containers: [&[]; MAX_CHAIN],
+            run_kinds: [[STAGE_KIND_COMPUTE; MAX_INSTANCE_STAGES]; MAX_CHAIN],
+            run_lens: [0; MAX_CHAIN],
+            run_kinded: [false; MAX_CHAIN],
+            instance_of: [0; MAX_CHAIN],
+        }
+    }
+
+    /// The pipeline instance that asks provider `e`.
+    pub fn requester(&self, e: usize) -> Option<usize> {
+        (0..self.n).find(|&k| self.requester_of[k] == Some(e))
+    }
+}
+
+/// Pass 1 of lowering: walk `stages` into `c`, packing each compute run's
+/// stage table into `scratch`. See [`lower_pipeline_with`] for `routes`.
+pub fn lower_chain<'a>(
+    stages: &[GraphStage<'a>],
+    routes: &[u8],
+    scratch: &mut [u8],
+    c: &mut Chain<'a>,
+) -> Result<(), GraphError> {
+    if stages.len() > MAX_CHAIN {
+        return Err(GraphError::TooLarge);
+    }
+    let mut n_chain = 0usize;
     // Per-kind instance counts, so repeated instances get stable unique names.
     let (mut pipe_n, mut decision_n, mut agg_n) = (0usize, 0usize, 0usize);
     // Per-KIND instance counters, keyed by the document's own word for the
@@ -384,41 +465,12 @@ pub fn lower_pipeline_with(
     let mut kind_counts = [0usize; MAX_CHAIN];
     let mut kinds_seen = 0usize;
 
-    // Modules are emitted as the stages are walked; wiring needs the whole chain, so
-    // it is emitted afterwards from `chain`.
-    let mut p = gput(out, 0, b"target: ")?;
-    p = gput(out, p, profile.target)?;
-    p = gput(out, p, b"\ntick_us: ")?;
-    p = gput_u32(out, p, tick_us)?;
-    p = gput(out, p, b"\n")?;
-    // `accept_cycles` depends on whether any effect appears, which is not known
-    // until the walk finishes — so the walk runs first and the rest of the
-    // document is assembled after it, from here.
-    let header_end = p;
-
     // ---- pass 1: walk the stages, recording the chain ----
     //
     // Two passes, because `scheduler.accept_cycles` and the `net` platform
     // capability both depend on whether ANY effect appears, and both are emitted
     // before the modules. Rather than buffer the module text somewhere and move
     // it, the walk records what each instance is and pass 2 renders it.
-    let mut effects = [None::<Connector>; MAX_CHAIN];
-    // Per pipeline instance: the provider instance it asks, when it carries an effect.
-    let mut requester_of = [None::<usize>; MAX_CHAIN];
-    let mut ir_spans = [(0usize, 0usize); MAX_CHAIN];
-    // Per chain instance (not per stage): 0 pipeline, 1 decision, 2 effect,
-    // 3 aggregation.
-    let mut kinds = [0u8; MAX_CHAIN];
-    // A decision's or an aggregation's container, by chain position.
-    let mut decisions = [&[] as &[u8]; MAX_CHAIN];
-    // Per pipeline instance: its stages' kinds (`STAGE_KIND_COMPUTE`,
-    // `STAGE_KIND_MAP` or `STAGE_KIND_GUARD`).
-    let mut run_kinds = [[0u8; MAX_INSTANCE_STAGES]; MAX_CHAIN];
-    let mut run_lens = [0usize; MAX_CHAIN];
-    // Whether any stage of the run is not compute, so the instance needs
-    // `stage_kinds` to tell them apart.
-    let mut run_kinded = [false; MAX_CHAIN];
-
     // The packed stage IR containers for each compute run live end to end in
     // `scratch`; `ir_spans` records where each one is.
     let mut scratch_used = 0usize;
@@ -447,13 +499,14 @@ pub fn lower_pipeline_with(
                     if n_run >= MAX_INSTANCE_STAGES {
                         return Err(GraphError::RunTooLong);
                     }
+                    c.instance_of[i] = n_chain as u8;
                     run[n_run] = bytes;
-                    run_kinds[n_chain][n_run] = kind;
-                    run_kinded[n_chain] |= kind != STAGE_KIND_COMPUTE;
+                    c.run_kinds[n_chain][n_run] = kind;
+                    c.run_kinded[n_chain] |= kind != STAGE_KIND_COMPUTE;
                     n_run += 1;
                     i += 1;
                 }
-                run_lens[n_chain] = n_run;
+                c.run_lens[n_chain] = n_run;
                 // Each route, as an index into this run's stage table.
                 let mut local = [ROUTE_NONE; MAX_INSTANCE_STAGES];
                 for (k, slot) in local.iter_mut().enumerate().take(n_run) {
@@ -473,55 +526,58 @@ pub fn lower_pipeline_with(
                 if packed > PIPE_PROG_BUF {
                     return Err(GraphError::RunIrTooLarge);
                 }
-                ir_spans[n_chain] = (scratch_used, packed);
+                c.ir_spans[n_chain] = (scratch_used, packed);
                 scratch_used += packed;
 
                 let mut name = [0u8; NAME_CAP];
                 let nl = instance_name(b"pipeline", pipe_n, &mut name)?;
                 pipe_n += 1;
-                kinds[n_chain] = 0;
-                let c = &mut chain[n_chain];
-                set(&mut c.name, &mut c.name_len, &name[..nl])?;
-                set(&mut c.in_port, &mut c.in_len, b"record_in")?;
-                set(&mut c.out_port, &mut c.out_len, b"result_out")?;
+                c.kinds[n_chain] = INSTANCE_PIPELINE;
+                let node = &mut c.nodes[n_chain];
+                set(&mut node.name, &mut node.name_len, &name[..nl])?;
+                set(&mut node.in_port, &mut node.in_len, b"record_in")?;
+                set(&mut node.out_port, &mut node.out_len, b"result_out")?;
                 n_chain += 1;
             }
             GraphStage::Decision { container } => {
+                c.instance_of[i] = n_chain as u8;
                 let mut name = [0u8; NAME_CAP];
                 let nl = instance_name(b"decision", decision_n, &mut name)?;
                 decision_n += 1;
-                kinds[n_chain] = 1;
-                decisions[n_chain] = container;
-                let c = &mut chain[n_chain];
-                set(&mut c.name, &mut c.name_len, &name[..nl])?;
-                set(&mut c.in_port, &mut c.in_len, b"record_in")?;
-                set(&mut c.out_port, &mut c.out_len, b"result_out")?;
+                c.kinds[n_chain] = INSTANCE_DECISION;
+                c.containers[n_chain] = container;
+                let node = &mut c.nodes[n_chain];
+                set(&mut node.name, &mut node.name_len, &name[..nl])?;
+                set(&mut node.in_port, &mut node.in_len, b"record_in")?;
+                set(&mut node.out_port, &mut node.out_len, b"result_out")?;
                 n_chain += 1;
                 i += 1;
             }
             GraphStage::Aggregation { container } => {
+                c.instance_of[i] = n_chain as u8;
                 let mut name = [0u8; NAME_CAP];
                 let nl = instance_name(b"aggregation", agg_n, &mut name)?;
                 agg_n += 1;
-                kinds[n_chain] = 3;
-                decisions[n_chain] = container;
-                let c = &mut chain[n_chain];
-                set(&mut c.name, &mut c.name_len, &name[..nl])?;
-                set(&mut c.in_port, &mut c.in_len, b"record_in")?;
-                set(&mut c.out_port, &mut c.out_len, b"result_out")?;
+                c.kinds[n_chain] = INSTANCE_AGGREGATION;
+                c.containers[n_chain] = container;
+                let node = &mut c.nodes[n_chain];
+                set(&mut node.name, &mut node.name_len, &name[..nl])?;
+                set(&mut node.in_port, &mut node.in_len, b"record_in")?;
+                set(&mut node.out_port, &mut node.out_len, b"result_out")?;
                 n_chain += 1;
                 i += 1;
             }
             GraphStage::Effect(binding) => {
-                needs_net = true;
+                c.needs_net = true;
                 // The effect is a request the pipeline instance before it asks:
                 // that instance becomes the requester, and the response continues
                 // the chain from its `result_out`. With no pipeline instance to
                 // carry it — the effect comes first, follows a
                 // decision, or follows another effect — an instance with no stages
                 // is placed to carry it.
-                let carrier_free =
-                    n_chain > 0 && kinds[n_chain - 1] == 0 && requester_of[n_chain - 1].is_none();
+                let carrier_free = n_chain > 0
+                    && c.kinds[n_chain - 1] == INSTANCE_PIPELINE
+                    && c.requester_of[n_chain - 1].is_none();
                 if !carrier_free {
                     if n_chain >= MAX_CHAIN {
                         return Err(GraphError::TooLarge);
@@ -529,12 +585,12 @@ pub fn lower_pipeline_with(
                     let mut name = [0u8; NAME_CAP];
                     let nl = instance_name(b"pipeline", pipe_n, &mut name)?;
                     pipe_n += 1;
-                    kinds[n_chain] = 0;
-                    run_lens[n_chain] = 0;
-                    let c = &mut chain[n_chain];
-                    set(&mut c.name, &mut c.name_len, &name[..nl])?;
-                    set(&mut c.in_port, &mut c.in_len, b"record_in")?;
-                    set(&mut c.out_port, &mut c.out_len, b"result_out")?;
+                    c.kinds[n_chain] = INSTANCE_PIPELINE;
+                    c.run_lens[n_chain] = 0;
+                    let node = &mut c.nodes[n_chain];
+                    set(&mut node.name, &mut node.name_len, &name[..nl])?;
+                    set(&mut node.in_port, &mut node.in_len, b"record_in")?;
+                    set(&mut node.out_port, &mut node.out_len, b"result_out")?;
                     n_chain += 1;
                     if n_chain >= MAX_CHAIN {
                         return Err(GraphError::TooLarge);
@@ -570,22 +626,39 @@ pub fn lower_pipeline_with(
 
                 // The provider is a side instance: it answers its requester and is
                 // not a link in the record chain.
-                kinds[n_chain] = 2;
-                effects[n_chain] = Some(*binding);
-                requester_of[carrier] = Some(n_chain);
-                let c = &mut chain[n_chain];
-                set(&mut c.name, &mut c.name_len, &name[..nl])?;
-                set(&mut c.in_port, &mut c.in_len, b"request_in")?;
-                set(&mut c.out_port, &mut c.out_len, b"response_out")?;
+                c.instance_of[i] = n_chain as u8;
+                c.kinds[n_chain] = INSTANCE_PROVIDER;
+                c.effects[n_chain] = Some(*binding);
+                c.requester_of[carrier] = Some(n_chain);
+                let node = &mut c.nodes[n_chain];
+                set(&mut node.name, &mut node.name_len, &name[..nl])?;
+                set(&mut node.in_port, &mut node.in_len, b"request_in")?;
+                set(&mut node.out_port, &mut node.out_len, b"response_out")?;
                 n_chain += 1;
                 i += 1;
             }
         }
     }
+    c.n = n_chain;
+    Ok(())
+}
 
-    // ---- pass 2: the document, now that `needs_net` is known ----
-    let mut p = header_end;
-    if needs_net {
+/// Pass 2 of lowering: the graph YAML for chain `c`, whose runs `scratch`
+/// holds as [`lower_chain`] packed them.
+fn write_chain(
+    c: &Chain,
+    scratch: &[u8],
+    profile: &TargetProfile,
+    tick_us: u32,
+    out: &mut [u8],
+) -> Result<usize, GraphError> {
+    let n_chain = c.n;
+    let mut p = gput(out, 0, b"target: ")?;
+    p = gput(out, p, profile.target)?;
+    p = gput(out, p, b"\ntick_us: ")?;
+    p = gput_u32(out, p, tick_us)?;
+    p = gput(out, p, b"\n")?;
+    if c.needs_net {
         p = gput(out, p, b"scheduler:\n  accept_cycles: true\n")?;
     }
 
@@ -593,14 +666,14 @@ pub fn lower_pipeline_with(
     // `platform:` parses as null ("must be a mapping") and `wiring` is required
     // outright — an embedded compute-only graph has both empty, and fluxor
     // refuses either as a bare key.
-    if !profile.host_cli && !needs_net {
+    if !profile.host_cli && !c.needs_net {
         p = gput(out, p, b"\nplatform: {}\n")?;
     } else {
         p = gput(out, p, b"\nplatform:\n")?;
         if profile.host_cli {
             p = gput(out, p, b"  cli: {}\n")?;
         }
-        if needs_net {
+        if c.needs_net {
             p = gput(out, p, b"  net: {}\n")?;
         }
     }
@@ -612,33 +685,33 @@ pub fn lower_pipeline_with(
     }
     for k in 0..n_chain {
         p = gput(out, p, b"  - name: ")?;
-        p = gput(out, p, chain[k].name())?;
+        p = gput(out, p, c.nodes[k].name())?;
         p = gput(out, p, b"\n")?;
-        match kinds[k] {
-            0 => {
+        match c.kinds[k] {
+            INSTANCE_PIPELINE => {
                 // `type:` only when the instance name is not the module name.
                 // The first compute instance is `pipeline`, so the name implies the
                 // type; a second run is `pipeline2`, and without an explicit
                 // type fluxor looks for a module by that name and refuses the
                 // graph. Same rule as the decision arm below.
-                if chain[k].name() != b"pipeline" {
+                if c.nodes[k].name() != b"pipeline" {
                     p = gput(out, p, b"    type: pipeline\n")?;
                 }
                 p = gput(out, p, b"    params:\n")?;
-                if run_lens[k] > 0 {
+                if c.run_lens[k] > 0 {
                     p = gput(out, p, b"      ir: {hex: \"")?;
-                    let (off, len) = ir_spans[k];
+                    let (off, len) = c.ir_spans[k];
                     p = put_hex(out, p, &scratch[off..off + len])?;
                     p = gput(out, p, b"\"}\n")?;
                 }
-                if let Some(e) = requester_of[k] {
-                    let c = effects[e].ok_or(GraphError::EffectUnbound)?;
+                if let Some(e) = c.requester_of[k] {
+                    let e = c.effects[e].ok_or(GraphError::EffectUnbound)?;
                     p = gput(out, p, b"      op: ")?;
-                    p = gput_u32(out, p, c.op as u32)?;
+                    p = gput_u32(out, p, e.op as u32)?;
                     p = gput(out, p, b"\n      method: ")?;
-                    p = gput_u32(out, p, c.method as u32)?;
+                    p = gput_u32(out, p, e.method as u32)?;
                     p = gput(out, p, b"\n")?;
-                    if let Some((request, response)) = c.raw {
+                    if let Some((request, response)) = e.raw {
                         p = gput(out, p, b"      encode: {hex: \"")?;
                         p = put_hex(out, p, &raw_encode(request))?;
                         p = gput(out, p, b"\"}\n      response_decode: {hex: \"")?;
@@ -646,41 +719,41 @@ pub fn lower_pipeline_with(
                         p = gput(out, p, b"\"}\n")?;
                     }
                 }
-                if run_kinded[k] {
+                if c.run_kinded[k] {
                     p = gput(out, p, b"      stage_kinds: {hex: \"")?;
-                    p = put_hex(out, p, &run_kinds[k][..run_lens[k]])?;
+                    p = put_hex(out, p, &c.run_kinds[k][..c.run_lens[k]])?;
                     p = gput(out, p, b"\"}\n")?;
                 }
             }
-            1 => {
+            INSTANCE_DECISION => {
                 // `type:` only when the instance name is NOT the module name —
                 // the first decision instance is called `decision`, so the name
                 // implies the type and it is omitted.
-                if chain[k].name() != b"decision" {
+                if c.nodes[k].name() != b"decision" {
                     p = gput(out, p, b"    type: decision\n")?;
                 }
                 p = gput(out, p, b"    params:\n      program: {hex: \"")?;
-                p = put_hex(out, p, decisions[k])?;
+                p = put_hex(out, p, c.containers[k])?;
                 p = gput(out, p, b"\"}\n")?;
             }
-            3 => {
+            INSTANCE_AGGREGATION => {
                 // The same naming rule: the first is `aggregation`. Its
                 // definition travels as IR, which the module lowers at load.
-                if chain[k].name() != b"aggregation" {
+                if c.nodes[k].name() != b"aggregation" {
                     p = gput(out, p, b"    type: aggregation\n")?;
                 }
                 p = gput(out, p, b"    params:\n      ir: {hex: \"")?;
-                p = put_hex(out, p, decisions[k])?;
+                p = put_hex(out, p, c.containers[k])?;
                 p = gput(out, p, b"\"}\n")?;
             }
             _ => {
-                let c = effects[k].ok_or(GraphError::EffectUnbound)?;
+                let e = c.effects[k].ok_or(GraphError::EffectUnbound)?;
                 let mut m = [0u8; NAME_CAP];
-                let ml = c.provider_module(&mut m)?;
+                let ml = e.provider_module(&mut m)?;
                 p = gput(out, p, b"    type: ")?;
                 p = gput(out, p, &m[..ml])?;
                 p = gput(out, p, b"\n    params:\n")?;
-                p = emit_connector_params(out, p, &c)?;
+                p = emit_connector_params(out, p, &e)?;
             }
         }
     }
@@ -694,8 +767,8 @@ pub fn lower_pipeline_with(
     // counted first and only opened if something goes in it.
     let mut links = [0usize; MAX_CHAIN];
     let mut n_links = 0usize;
-    for (k, kind) in kinds.iter().enumerate().take(n_chain) {
-        if *kind != 2 {
+    for (k, kind) in c.kinds.iter().enumerate().take(n_chain) {
+        if *kind != INSTANCE_PROVIDER {
             links[n_links] = k;
             n_links += 1;
         }
@@ -714,8 +787,8 @@ pub fn lower_pipeline_with(
         p = gput(out, p, b"\nwiring:\n")?;
     }
     if n_links > 0 {
-        let first = chain[links[0]];
-        let last = chain[links[n_links - 1]];
+        let first = c.nodes[links[0]];
+        let last = c.nodes[links[n_links - 1]];
         if profile.host_cli {
             p = emit_wire(
                 out,
@@ -727,7 +800,7 @@ pub fn lower_pipeline_with(
             )?;
         }
         for w in 0..n_links - 1 {
-            let (a, b) = (chain[links[w]], chain[links[w + 1]]);
+            let (a, b) = (c.nodes[links[w]], c.nodes[links[w + 1]]);
             p = emit_wire(out, p, a.name(), a.out_port(), b.name(), b.in_port())?;
         }
         if profile.host_cli {
@@ -743,19 +816,19 @@ pub fn lower_pipeline_with(
     }
     // Each requester's exchange with its provider, in instance order.
     for k in 0..n_chain {
-        let Some(e) = requester_of[k] else {
+        let Some(e) = c.requester_of[k] else {
             continue;
         };
-        let (r, v) = (chain[k].name(), chain[e].name());
+        let (r, v) = (c.nodes[k].name(), c.nodes[e].name());
         p = emit_wire(out, p, r, b"request_out", v, b"request_in")?;
         p = emit_wire(out, p, v, b"response_out", r, b"response_in")?;
     }
     // Transport edges last, in instance order — the canonical order.
     for k in 0..n_chain {
-        if kinds[k] != 2 {
+        if c.kinds[k] != INSTANCE_PROVIDER {
             continue;
         }
-        let name = chain[k].name();
+        let name = c.nodes[k].name();
         p = emit_wire(out, p, name, b"net_out", profile.transport, b"net_in")?;
         p = emit_wire(out, p, profile.transport, b"net_out", name, b"net_in")?;
     }
