@@ -43,7 +43,6 @@ const F_DEPENDENCIES: u32 = 10;
 /// `ArtefactRef { name = 1, kind = 2, pinned = 3 }`.
 const F_REF_KIND: u32 = 2;
 const F_REF_PINNED: u32 = 3;
-/// `CapabilityRequirement { capability = 1, optional = 2 }`.
 /// `ResourceBindingRequirement { contract = 1, required = 2 }`.
 const F_BIND_CONTRACT: u32 = 1;
 const F_BIND_REQUIRED: u32 = 2;
@@ -82,7 +81,7 @@ pub enum ActivationError {
         /// The `ArtefactKind` the reference expected.
         kind: i32,
     },
-    /// Step 5: a REQUIRED capability is unsupported.
+    /// Step 5: a capability the plan requires is unsupported.
     CapabilityUnsupported,
     /// Step 6: a REQUIRED resource binding is absent.
     MissingBinding,
@@ -106,7 +105,7 @@ pub struct ResolvedActivation {
     pub dependencies: usize,
     /// Pinned artefact references resolved.
     pub artefacts: usize,
-    /// Capabilities requested AND supported (optional ones may be absent).
+    /// Capabilities the plan requires, every one supported.
     pub capabilities_satisfied: usize,
     /// Required bindings confirmed present.
     pub bindings: usize,
@@ -264,8 +263,7 @@ fn check_artefacts(plan: &[u8], node: &NodeState) -> Result<usize, ActivationErr
     Ok(n)
 }
 
-/// Step 5: required capabilities must be supported. An unsupported OPTIONAL
-/// capability is simply not satisfied, which is not a failure.
+/// Step 5: every capability the plan requires must be supported.
 fn check_capabilities(plan: &[u8], node: &NodeState) -> Result<usize, ActivationError> {
     let mut n = 0;
     let mut r = PbR::new(plan);
@@ -274,20 +272,16 @@ fn check_capabilities(plan: &[u8], node: &NodeState) -> Result<usize, Activation
             continue;
         }
         let mut name: &[u8] = &[];
-        let mut optional = false;
         let mut cr = PbR::new(f.bytes);
         while let Some(cf) = cr.next_field()? {
-            match cf.number {
-                F_CAP_NAME if cf.wire == WT_LEN => name = cf.bytes,
-                F_CAP_OPTIONAL if cf.wire == WT_VARINT => optional = cf.value != 0,
-                _ => {}
+            if cf.number == F_CAP_NAME && cf.wire == WT_LEN {
+                name = cf.bytes;
             }
         }
-        if names_contain(node.capabilities, name) {
-            n += 1;
-        } else if !optional {
+        if !names_contain(node.capabilities, name) {
             return Err(ActivationError::CapabilityUnsupported);
         }
+        n += 1;
     }
     Ok(n)
 }

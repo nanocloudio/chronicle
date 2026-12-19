@@ -17,7 +17,7 @@ message Plan {
   ArtefactHeader header = 1;  // kind = ARTEFACT_KIND_PLAN
 
   // Content of the plan, referenced by digest (content-addressed).
-  repeated ArtefactRef schemas = 2;         // descriptor bundles
+  repeated ArtefactRef schemas = 2;         // the plan's message layouts
   repeated ArtefactRef expressions = 3;
   repeated ArtefactRef transformations = 4;
   repeated ArtefactRef decisions = 5;
@@ -31,7 +31,7 @@ message Plan {
   // Dependencies on other Plans by digest.
   repeated ArtefactRef dependencies = 10;
 
-  // Capabilities the plan requires of the runtime, or uses when present.
+  // Capabilities the plan requires of the runtime.
   repeated CapabilityRequirement capabilities = 11;
 
   // Entry points: pipelines exposed as the plan's activatable surfaces.
@@ -52,16 +52,11 @@ message EntryPoint {
   ArtefactRef pipeline = 2;
 }
 
+// What the document states of its origin (`provenance revision … toolchain
+// …`). Inside the digest, so a signature attests to it.
 message Provenance {
-  string source_revision = 1;        // git sha
+  string source_revision = 1;        // e.g. a git sha
   string build_toolchain = 2;
-  ProvenanceClass provenance_class = 3;
-}
-
-enum ProvenanceClass {
-  PROVENANCE_CLASS_UNSPECIFIED = 0;
-  PROVENANCE_CLASS_LOCAL_BUILD = 1;  // io.fluxor.provenance = local-build
-  PROVENANCE_CLASS_PUBLISHED = 2;    // io.fluxor.provenance = published
 }
 
 message Signature {

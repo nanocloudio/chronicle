@@ -44,27 +44,11 @@ enum ArtefactKind {
   ARTEFACT_KIND_RESOURCE = 8;
 }
 
-// Free-form documentation attached to any artefact or member.
-message Documentation {
-  string summary = 1;      // one line
-  string description = 2;  // long form, markdown permitted (non-normative)
-}
-
-// A typed key/value annotation. Keys are reverse-DNS to avoid collision,
-// e.g. "io.nanocloud.owner". Annotations never affect the content digest's
-// semantics but ARE part of the canonical representation.
-message Annotation {
-  string key = 1;
-  string value = 2;
-}
-
 // A capability the artefact requires of the runtime, e.g.
-// "expression.cel.strict.v1", "aggregation.event-time.sliding.v1".
-// Optional capabilities degrade gracefully; required ones are rejected at
-// activation if unsupported.
+// "expression.cel.strict.v1", "aggregation.event-time.sliding.v1". Activation
+// refuses a plan that requires one the runtime does not support.
 message CapabilityRequirement {
   string capability = 1;
-  bool optional = 2;
 }
 
 // The verdict of comparing a new version of a Plan or Schema with the one it
@@ -76,11 +60,10 @@ enum CompatibilityLevel {
   COMPATIBILITY_LEVEL_BREAKING = 3;    // incompatible change
 }
 
-// Reference to a Protobuf type by fully-qualified protobuf name, resolved
-// within a Schema's descriptor closure (e.g. "commerce.Order").
+// Reference to a Protobuf message by fully-qualified name (e.g.
+// "commerce.Order"), resolved within the Schema its Plan references.
 message TypeRef {
-  string message_name = 1;  // fully-qualified protobuf message or enum name
-  Digest schema = 2;        // the providing Schema's `descriptor_digest`
+  string message_name = 1;
 }
 
 // A `@qualified.name` reference to another artefact, optionally digest-pinned
@@ -96,12 +79,10 @@ message ArtefactRef {
 message ArtefactHeader {
   QualifiedName name = 1;
   ArtefactKind kind = 2;
-  Documentation documentation = 3;
-  repeated Annotation annotations = 4;
-  repeated CapabilityRequirement capabilities = 5;
+  repeated CapabilityRequirement capabilities = 3;
   // Digest over the enclosing artefact's canonical representation with this
   // field cleared. MUST be recomputable byte-for-byte from the artefact.
-  Digest content_digest = 6;
+  Digest content_digest = 4;
 }
 
 // A pure expression in its canonical, load-time-checked, execution-ready form.

@@ -44,7 +44,6 @@ A `.plan` declares what a pipeline needs, never what serves it:
 
 ```text
 resource orders_store required {
-  kind database;
   operation put CALL commerce.PutRoute -> commerce.Stored raw;
 }
 ...

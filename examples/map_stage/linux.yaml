@@ -6,7 +6,9 @@
 # pasted here. Pipeline `select` lowers to ONE pipeline instance, since the map
 # is a stage of the compute run rather than a node of its own, so the instance
 # takes the run's `ir` and its `stage_kinds`. The two are always built
-# together, from the same plan and pipeline.
+# together, from the same plan and pipeline. `plan` is the digest of the Plan
+# selector.plan seals, the one `chronicle author` prints: the instance logs it
+# at load, naming the Plan it runs.
 target: linux
 tick_us: 1000
 
@@ -24,6 +26,10 @@ modules:
         build: "@plan_compiler"
         from: selector.plan
         params: { pipeline: select, stage: m, param: stage_kinds }
+      plan:
+        build: "@plan_compiler"
+        from: selector.plan
+        params: { pipeline: select, param: plan }
 
 wiring:
   - from: cli_in.stdin_out

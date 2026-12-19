@@ -55,7 +55,6 @@ plan commerce.process_order {
   }
 
   resource orders_store required {
-    kind database;
     operation put CALL commerce.PutRoute -> commerce.Stored raw;
   }
 
@@ -96,8 +95,7 @@ transformation:= 'transformation' IDENT '(' IDENT ':' type ')' '->' type
 decision      := 'decision' IDENT '(' IDENT ':' type ')' '->' type '{' rule* '}'
 rule          := 'when' EXPR '->' EXPR ';' | 'default' '->' EXPR ';'
 resource      := 'resource' QNAME ['required'] (';' | '{' rclause* '}')
-rclause       := 'kind' IDENT ';'
-               | 'operation' IDENT IDENT type '->' type ['raw'] ';'
+rclause       := 'operation' IDENT IDENT type '->' type ['raw'] ';'
 import        := 'import' QNAME '@' 'sha256:' HEX64 ';'
 pipeline      := 'pipeline' IDENT '(' IDENT ':' type ')' '->' type '{' stage* '}'
 stage         := 'call' IDENT '=' QNAME '(' [IDENT (',' IDENT)*] ')' ['else' IDENT] ';'
@@ -130,7 +128,7 @@ The grammar does not show how often a clause may appear. The parser requires:
 - exactly one `default` in a decision, and exactly one `return` in a pipeline;
 - `window`, `key`, `event_time`, `lanes` and `emit` in an aggregation, each at
   most once, and every other aggregation clause except `operator` at most once;
-- a `kind` and at least one `operation` in a resource body;
+- at least one `operation` in a resource body;
 - exactly one each of `over`, `count` and `when` in a map;
 - at most one `provenance`.
 
@@ -166,9 +164,7 @@ matters.
 An effect's `@name` is a plain identifier, so give a resource that a pipeline
 asks a name without dots. A dotted one can only be declared.
 
-A resource `kind` is one of `listener`, `subscription`, `stream`, `upstream`,
-`publisher`, `database`, `state_backend`, `discovery`, `identity`, `secret` or
-`telemetry` (`unknown resource kind` otherwise). An operation's second word is
+An operation's second word is
 the exchange method it asks: `PUBLISH`, an HTTP method that asks a call
 (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`; `CONNECT` opens
 a session and is refused), or `CALL`, a call that names no method, which is
@@ -352,15 +348,13 @@ above, and tools/e2e/guarded-route.sh runs it.
 
 ## Resource contracts and imports
 
-A resource with a body is a contract: what kind of resource it is, and the
-operations an effect may ask of it, each with its exchange method and the
-types it carries. A body states its `kind` and at least one `operation`.
+A resource with a body is a contract: the operations an effect may ask of it, each with its exchange method and the
+types it carries. A body states at least one `operation`.
 
 ```
 import t.base @ sha256:5f0c7a3e1d2b4968a7c3e5f1d9b2a4c6e8f0a1b3c5d7e9f2a4b6c8d0e1f3a5b7;
 
 resource orders_store required {
-  kind upstream;
   operation put PUT t.Order -> t.Order;
 }
 pipeline process(o: t.Order) -> t.Order {
@@ -376,7 +370,7 @@ names no operation of the contract, an operation whose method is none of
 `PUBLISH`, `CALL` and an HTTP method asking a call, and an operation declared twice;
 `graph` refuses the same. An effect needs a contract: on a resource declared
 without a body it is refused (`effect 's' asks resource 'store', which has no
-contract; declare its kind and operations`).
+contract; declare its operations`).
 
 When `graph` binds the effect, a binding that leaves its method field empty
 takes the operation's method, and one that states a different method is
@@ -616,8 +610,10 @@ installed, `fluxor exec chronicle -- <command>` does
 | command | what it does |
 | --- | --- |
 | `chronicle parse <plan_hex>` | parse a document and summarise its declarations |
-| `chronicle author <plan_hex>` | compile and seal every artefact, printing `<name> <digest>` for each and `PLAN <digest>` last |
-| `chronicle graph <plan_hex> <pipeline> [target] [bindings]` | lower a pipeline to bootable graph YAML, binding each effect's resource from `[bindings]` (see [connectors.md](../architecture/connectors.md)) |
+| `chronicle author <plan_hex>` | compile and seal every artefact, printing `<name> <digest>` for each, `SCHEMA <digest>` for the message layouts, and `PLAN <digest>` last |
+| `chronicle graph <plan_hex> <pipeline> [target] [bindings]` | lower a pipeline to bootable graph YAML, binding each effect's resource from `[bindings]` (see [connectors.md](../architecture/connectors.md)), and stamp each engine with the Plan's digest as its `plan` param |
+| `chronicle schema <plan_hex>` | the message layouts the Plan seals, as `FileDescriptorSet` hex |
+| `chronicle compat <old_plan_hex> <new_plan_hex>` | whether the new plan can replace the old: `IDENTICAL`, `COMPATIBLE`, or `BREAKING` (an entry point gone, a capability newly required, or a message or field removed, renumbered or retyped) |
 | `chronicle compile-source <schema> <param> <type> <source>` | type-check source handed over at runtime → `ir` hex |
 | `chronicle compile-stages <schema> <param> <type> <src>…` | the same, as a chain → `ir` hex |
 | `chronicle release <default_tag> <tag>:<prog_hex>…` | build the multi-version `versions` param |
@@ -675,7 +671,7 @@ params:
 | --- | --- |
 | `pipeline` | the pipeline, by name |
 | `stage` | the stage, by its name in the pipeline (`call decide = …`). Left out, it is the one stage that carries `param`; when several do, the build is refused, naming them |
-| `param` | which program: `program` (a decision), `ir` (an aggregation, or a compute run), `stage_kinds` (a compute run), `encode` or `response_decode` (an effect on a [raw operation](#raw-operations)). Left out, it is the stage's own program |
+| `param` | which program: `program` (a decision), `ir` (an aggregation, or a compute run), `stage_kinds` (a compute run), `encode` or `response_decode` (an effect on a [raw operation](#raw-operations)), or `plan`, the 32-byte Plan digest `graph` stamps on every engine, for which `stage` plays no part. Left out, it is the stage's own program |
 | `target` | the target the program is checked against, as `graph` checks it: linux, bcm2712, rp2350 or rp2040; left out, the graph's own runtime |
 
 A transformation, a map and a guard share their compute run's `pipeline`
@@ -689,7 +685,7 @@ A plan that does not compile fails the build, naming the plan and the reason.
 Fluxor keeps each built program by the plan's bytes and the step's params, so
 an unchanged plan is not compiled again, and `fluxor ci` runs every step again
 and refuses one whose bytes differ. `examples/map_stage/linux.yaml` gives its
-pipeline both programs this way.
+pipeline both programs and its `plan` stamp this way.
 
 ## Scope
 

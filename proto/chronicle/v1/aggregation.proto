@@ -12,30 +12,28 @@ message Aggregation {
   ArtefactHeader header = 1;
 
   TypeRef input = 2;   // event message type
-  TypeRef state = 3;   // state message type
-  TypeRef output = 4;  // emitted message type
+  TypeRef output = 3;  // emitted message type
 
   // Key: checked CEL over the input, e.g. @commerce.customer_key. Each key
   // holds one lane.
-  CompiledExpression key = 5;
+  CompiledExpression key = 4;
   // Event-time selector: checked CEL over the input yielding a timestamp.
-  CompiledExpression event_time = 6;
+  CompiledExpression event_time = 5;
 
-  Window window = 7;
-  Watermark watermark = 8;
+  Window window = 6;
+  Watermark watermark = 7;
 
   // The operators composing the state. Each folds an event into its value, and
   // its value does not depend on the order events are folded in. A total that
   // leaves i64 on the way is emitted absent.
-  repeated Operator operators = 9;
+  repeated Operator operators = 8;
 
   // Final typed construction of the output from key + finished state + window.
-  CompiledExpression emit = 10;
+  CompiledExpression emit = 9;
 
-  // Bounded cardinality guard: the most distinct keys ("lanes") held at once.
-  // An event with a new key past the cap is counted and answered with its state
-  // absent.
-  BoundedCardinality cardinality = 11;
+  // The plan's `lanes`: the most distinct keys held at once. An event with a
+  // new key past the cap is counted and answered with its state absent.
+  uint32 max_lanes = 10;
 }
 
 message Window {
@@ -106,9 +104,4 @@ enum OperatorKind {
   OPERATOR_KIND_QUANTILE = 6;  // `parameter` carries the permille
   OPERATOR_KIND_TOPK = 7;      // `parameter` carries k
   OPERATOR_KIND_DISTINCT = 8;
-}
-
-message BoundedCardinality {
-  uint32 max_lanes = 1;   // the plan's `lanes`
-  uint32 warn_lanes = 2;  // three quarters of max_lanes
 }

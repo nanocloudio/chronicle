@@ -35,6 +35,7 @@ pub mod dec {
     include!("../../common/pipeline_core.rs");
     include!("../../common/decision_core.rs");
     include!("../../common/blob_core.rs");
+    include!("../../common/plan_stamp_core.rs");
     include!("../../common/disposition_core.rs");
     include!("../../common/io_core.rs");
     include!("../../common/accounting_core.rs");
@@ -43,8 +44,8 @@ pub mod dec {
 }
 use dec::{
     decision_step, describe_decision_error, scan_decision_container, Accounting, BlobIn, Branch,
-    DecisionError, Mode, Pending, Ran, Reason, StepResult, SysChan, Undecided, ACCT_IS_GAUGE,
-    ACCT_METRIC_COUNT,
+    DecisionError, Mode, Pending, PlanStamp, Ran, Reason, Stamp, StepResult, SysChan, Undecided,
+    ACCT_IS_GAUGE, ACCT_METRIC_COUNT, PLAN_LOG_CAP,
 };
 
 // Telemetry emit helpers — crate root, after the SDK runtime so its primitives are in scope.
@@ -116,6 +117,8 @@ struct ModuleState {
     pending: Pending,
     /// The `decision` blob's arrival into `cont`.
     prog: BlobIn,
+    /// The Plan this instance's program came from (`plan` param).
+    plan: PlanStamp,
     cont: [u8; CONT_BUF],
     cont_len: u16,
     /// The common accounting taxonomy: a delivered non-empty result is
@@ -162,6 +165,10 @@ fluxor_rt::define_params! {
     1, program, blob, 0 => |s, d, len| {
         s.prog.take(&mut s.cont, core::slice::from_raw_parts(d, len));
     };
+    // The sealed Plan's digest (`plan_stamp_core`).
+    2, plan, blob, 0 => |s, d, len| {
+        s.plan.take(core::slice::from_raw_parts(d, len));
+    };
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
@@ -202,6 +209,7 @@ pub extern "C" fn module_new(
         s.out_chan = out_chan;
         s.pending = Pending { off: 0, len: 0 };
         s.prog = BlobIn::new();
+        s.plan = PlanStamp::new();
         s.cont_len = 0;
         s.acct = Accounting::default();
         s.mode = Mode::AwaitingConfig.as_u8();
@@ -244,12 +252,19 @@ pub extern "C" fn module_new(
                 }
             }
         }
+        if s.plan.check() == Stamp::Malformed {
+            fault = b"[decision] FAULT: plan param is not a 32-byte digest";
+        }
         if !fault.is_empty() {
             s.cont_len = 0;
             s.faulted = 1;
             dev_log(sys, 1, fault.as_ptr(), fault.len());
         } else if s.cont_len == 0 {
             dev_log(sys, 3, b"[decision] no program param".as_ptr(), 27);
+        } else if s.plan.check() == Stamp::Held {
+            let mut line = [0u8; PLAN_LOG_CAP];
+            let n = s.plan.log_line(b"[decision] init", &mut line);
+            dev_log(sys, 3, line.as_ptr(), n);
         } else {
             dev_log(sys, 3, b"[decision] init".as_ptr(), 15);
         }

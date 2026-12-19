@@ -29,10 +29,14 @@ Three standards carry the model:
 | 6 | Pipeline | artefacts and effects composed into a typed workflow | `pipeline.proto` |
 | 7 | Plan | the immutable deployment and compatibility unit that bundles the others | `plan.proto` |
 
-`.plan` authoring seals Expressions, Transformations, Decisions, Aggregations,
-Pipelines and the Plan. It does not seal a Schema: a document's message types
-are checked inline, where its bodies are compiled, and the Plan records no
-schema reference.
+`.plan` authoring seals all seven. A document's message types are checked
+inline, where its bodies are compiled, and are also sealed as the plan's
+Schema: a `FileDescriptorSet` that holds each message's name and each field's
+name, number and type, and nothing else. Files are in package order, messages
+in name order and fields in number order, so declaration order is not layout.
+The Plan references the Schema like any other artefact, so a renumbered or
+retyped field is a different Plan. `chronicle schema` prints the closure for
+any protobuf reader, and `chronicle compat` compares two plans' Schemas.
 
 Two further protos, `common.proto` and `resource.proto`, hold support types
 that are not artefacts (see [Resources](#resources)). The Protobuf package is
@@ -42,9 +46,13 @@ artefact layers are typed `application/vnd.nanocloud.chronicle.artefact.v1+pb`.
 
 Sealing and running are separate paths. `chronicle author` seals a document and
 prints each artefact's digest; `chronicle graph` lowers the same document to a
-Fluxor graph, whose engines load the programs that came of it. `graph` does not
-read the sealed Plan and does not activate it: a deployment that wants the
-Plan's requirements checked runs `chronicle activate` on it first. No command
+Fluxor graph, whose engines load the programs that came of it. `graph` also
+seals the document and stamps the Plan's digest on every engine instance as
+its `plan` param; each engine logs it at load (`init plan sha256:…`), so a
+running instance names the Plan it runs. The `@plan_compiler` build step's
+`param: plan` gives the same digest. `graph` does not activate the Plan: a
+deployment that wants the Plan's requirements checked runs `chronicle
+activate` on it first. No command
 signs a Plan. Activation verifies signatures made elsewhere.
 
 A Chronicle plan is not a Fluxor owner plan. Fluxor uses the word for the
@@ -170,18 +178,16 @@ resource as a `ResourceBindingRequirement`, and activation refuses a plan whose
 required resources are unbound. The binding is not part of plan identity,
 because addresses, credentials and endpoints change without changing the plan.
 
-A resource declared with a body also states what it is and what may be asked
-of it:
+A resource declared with a body also states what may be asked of it:
 
 ```
 resource orders_store required {
-  kind upstream;
   operation put PUT commerce.Order -> commerce.Order;
 }
 ```
 
-Authoring seals that as a `ResourceContract` artefact (its kind and its typed
-operations, each with the exchange method it asks), and the Plan references it
+Authoring seals that as a `ResourceContract` artefact (its typed operations,
+each with the exchange method it asks), and the Plan references it
 in `resource_contracts`, so activation refuses the plan on a node that does not
 hold it. Every effect names an operation of its resource's contract, which is
 what types it; an effect on a resource without one is refused. When
@@ -195,18 +201,18 @@ dependencies the node does not hold.
 
 ## What v1 seals and what it only defines
 
-Each field of the canonical protos is in one of four classes. Most are in the
-first; the table names the members of the others.
+Each field of the canonical protos is in one of three classes. Most are in the
+first; the table names the members of the others. No field is defined and
+unused: a field nothing writes is removed, and the rest are numbered densely.
 
 | Class | Fields |
 |---|---|
-| Sealed and run | compiled programs and their cost bounds; Transformation `requires` and `ensures` guards; Decision rules and default; Aggregation window and trigger, watermark lateness and correction horizon, operators with their filters, and the lane ceiling; `MapSpec`; Pipeline stages, their failure routes, inputs and outputs; Plan artefact refs, resource contracts, dependencies, binding requirements, capabilities, entry points and signatures. A compiled program runs as the same source compiled again by `graph`, or as a param an operator passes; the Plan's own fields are read by `activate` and by the compatibility check |
-| Sealed, read by nothing | the source text beside each program; rule names; Plan `Provenance`; Aggregation `state` type and `warn_lanes`; `ResourceContract` kind and operations (activation checks that the node holds the contract; `graph` takes an effect's method from the document's own declaration of it) |
+| Sealed and run | compiled programs and their cost bounds; Transformation `requires` and `ensures` guards; Decision rules and default; Aggregation window and trigger, watermark lateness and correction horizon, operators with their filters, and the lane ceiling; `MapSpec`; Pipeline stages, their failure routes, inputs and outputs; Plan artefact refs, resource contracts, dependencies, binding requirements, capabilities, entry points and signatures; the Schema's closure; the Plan digest each engine is stamped with. A compiled program runs as the same source compiled again by `graph`, or as a param an operator passes; the Plan's own fields are read by `activate` and by `chronicle compat`, which also reads the Schema |
+| Sealed, read by nothing | the source text beside each program; Plan `Provenance`; `ResourceContract` operations (activation checks that the node holds the contract; `graph` takes an effect's method from the document's own declaration of it) |
 | Run, not sealed | record-frame fields `253` to `255` |
-| Defined, unused | the Schema artefact and `TypeRef.schema`; `ArtefactHeader` `documentation` and `annotations`; `Rule.documentation`; `ResourceContract` protocol, security, delivery and capabilities; `Pipeline.sources` |
 
-A field in the last class is part of the v1 type namespace, but no toolchain
-writes it and no runtime reads it, so it carries no behaviour.
+A field in the second class changes the digest, so it is part of what was
+sealed, but no runtime behaviour depends on it.
 
 A Plan's capabilities (`CapabilityRequirement`, such as
 `expression.cel.strict.v1`) are what the plan needs of the runtime, checked at

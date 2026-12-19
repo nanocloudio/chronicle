@@ -347,7 +347,7 @@ pub fn lower_pipeline(
 ) -> Result<usize, GraphError> {
     let mut profile = TargetProfile::host();
     profile.target = target;
-    lower_pipeline_with(stages, &[], &profile, tick_us, out, scratch)
+    lower_pipeline_with(stages, &[], &profile, tick_us, None, out, scratch)
 }
 
 /// Lower `stages` into fluxor graph YAML for `profile`.
@@ -361,17 +361,22 @@ pub fn lower_pipeline(
 /// leaves the remaining stages unrouted. A route must stay inside its stage's
 /// compute run ([`GraphError::RouteOutsideRun`]); it is written as the index
 /// within that run's instance.
+///
+/// `plan` is the digest of the sealed Plan the stages were compiled from;
+/// given, every engine instance carries it as its `plan` param
+/// (`plan_stamp_core`).
 pub fn lower_pipeline_with(
     stages: &[GraphStage],
     routes: &[u8],
     profile: &TargetProfile,
     tick_us: u32,
+    plan: Option<&[u8; 32]>,
     out: &mut [u8],
     scratch: &mut [u8],
 ) -> Result<usize, GraphError> {
     let mut c = Chain::blank();
     lower_chain(stages, routes, scratch, &mut c)?;
-    write_chain(&c, scratch, profile, tick_us, out)
+    write_chain(&c, scratch, profile, tick_us, plan, out)
 }
 
 /// What an instance of a [`Chain`] is (`Chain::kinds`).
@@ -643,6 +648,16 @@ pub fn lower_chain<'a>(
     Ok(())
 }
 
+/// An engine instance's `plan` param: the sealed Plan's digest, when given.
+fn put_plan(out: &mut [u8], p: usize, plan: Option<&[u8; 32]>) -> Result<usize, GraphError> {
+    let Some(d) = plan else {
+        return Ok(p);
+    };
+    let p = gput(out, p, b"      plan: {hex: \"")?;
+    let p = put_hex(out, p, d)?;
+    gput(out, p, b"\"}\n")
+}
+
 /// Pass 2 of lowering: the graph YAML for chain `c`, whose runs `scratch`
 /// holds as [`lower_chain`] packed them.
 fn write_chain(
@@ -650,6 +665,7 @@ fn write_chain(
     scratch: &[u8],
     profile: &TargetProfile,
     tick_us: u32,
+    plan: Option<&[u8; 32]>,
     out: &mut [u8],
 ) -> Result<usize, GraphError> {
     let n_chain = c.n;
@@ -724,6 +740,7 @@ fn write_chain(
                     p = put_hex(out, p, &c.run_kinds[k][..c.run_lens[k]])?;
                     p = gput(out, p, b"\"}\n")?;
                 }
+                p = put_plan(out, p, plan)?;
             }
             INSTANCE_DECISION => {
                 // `type:` only when the instance name is NOT the module name —
@@ -735,6 +752,7 @@ fn write_chain(
                 p = gput(out, p, b"    params:\n      program: {hex: \"")?;
                 p = put_hex(out, p, c.containers[k])?;
                 p = gput(out, p, b"\"}\n")?;
+                p = put_plan(out, p, plan)?;
             }
             INSTANCE_AGGREGATION => {
                 // The same naming rule: the first is `aggregation`. Its
@@ -745,6 +763,7 @@ fn write_chain(
                 p = gput(out, p, b"    params:\n      ir: {hex: \"")?;
                 p = put_hex(out, p, c.containers[k])?;
                 p = gput(out, p, b"\"}\n")?;
+                p = put_plan(out, p, plan)?;
             }
             _ => {
                 let e = c.effects[k].ok_or(GraphError::EffectUnbound)?;

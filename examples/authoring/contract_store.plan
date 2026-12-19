@@ -22,7 +22,6 @@ plan t.contract_store {
   }
 
   resource orders_store required {
-    kind upstream;
     operation put PUT t.Order -> t.Order;
     operation notify PUBLISH t.Order -> t.Order;
   }

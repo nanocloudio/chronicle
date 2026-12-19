@@ -22,12 +22,11 @@ message Decision {
   DecisionResult default = 5;
 }
 
+// A rule is identified by its place in `rules`.
 message Rule {
-  string name = 1;
   // `when` predicate: compiled expression over `input`, result type bool.
-  CompiledExpression when = 2;
-  DecisionResult result = 3;
-  Documentation documentation = 4;
+  CompiledExpression when = 1;
+  DecisionResult result = 2;
 }
 
 message DecisionResult {

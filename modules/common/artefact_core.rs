@@ -25,10 +25,6 @@ pub const KIND_PLAN: i32 = 7;
 /// The kind an `effect` stage targets.
 pub const KIND_RESOURCE: i32 = 8;
 
-/// `ProvenanceClass` — how the artefact was produced.
-pub const PROVENANCE_LOCAL_BUILD: i32 = 1;
-pub const PROVENANCE_PUBLISHED: i32 = 2;
-
 /// The capability an artefact of `kind` requires of the runtime: the one its
 /// header records, and the set a Plan's `capabilities` collects (see
 /// [`plan_capabilities`]). Empty for a kind that requires none.
@@ -90,7 +86,7 @@ pub fn pb_digest(w: &mut Pb, field: u32, algorithm: &[u8], value: &[u8]) -> Resu
     w.close(m)
 }
 
-/// `TypeRef { message_name = 1, schema = 2 }` as a nested field.
+/// `TypeRef { message_name = 1 }` as a nested field.
 pub fn pb_type_ref(w: &mut Pb, field: u32, message_name: &[u8]) -> Result<(), PbError> {
     let m = w.open(field)?;
     w.bytes_field(1, message_name)?;
@@ -103,7 +99,7 @@ pub struct HeaderSpec<'a> {
     pub package: &'a [u8],
     pub symbol: &'a [u8],
     pub kind: i32,
-    /// The single required `CapabilityRequirement { capability = 1 }`; empty
+    /// The single `CapabilityRequirement { capability = 1 }`; empty
     /// emits none.
     ///
     /// Deliberately ONE slice, not `&[&[u8]]`: a PIC module does not relocate
@@ -115,8 +111,8 @@ pub struct HeaderSpec<'a> {
     pub capability: &'a [u8],
 }
 
-/// `ArtefactHeader { name = 1, kind = 2, …, capabilities = 5, …,
-/// content_digest = 6 }`. `digest` is `None` while computing identity — the
+/// `ArtefactHeader { name = 1, kind = 2, capabilities = 3,
+/// content_digest = 4 }`. `digest` is `None` while computing identity — the
 /// rule that makes a digest recomputable from the artefact itself.
 pub fn pb_header(
     w: &mut Pb,
@@ -128,12 +124,12 @@ pub fn pb_header(
     pb_qualified_name(w, 1, spec.package, spec.symbol)?;
     w.i32_field(2, spec.kind)?;
     if !spec.capability.is_empty() {
-        let c = w.open(5)?;
+        let c = w.open(3)?;
         w.bytes_field(1, spec.capability)?;
         w.close(c)?;
     }
     if let Some(d) = digest {
-        pb_digest(w, 6, b"sha256", d)?;
+        pb_digest(w, 4, b"sha256", d)?;
     }
     w.close(m)
 }
@@ -152,8 +148,7 @@ pub struct ExpressionSpec<'a> {
     pub max_cost: u64,
 }
 
-/// `Expression { header = 1, parameters = 2, result = 3, compiled = 4,
-/// max_cost = 5 }`.
+/// `Expression { header = 1, parameters = 2, result = 3, compiled = 4 }`.
 ///
 /// The first parameter, then any `more_params`, under the strict-CEL capability
 /// the header names.
@@ -186,8 +181,6 @@ pub fn encode_expression(
     w.bytes_field(2, spec.bytecode)?;
     w.u64_field(3, spec.max_cost)?;
     w.close(c)?;
-
-    w.u64_field(5, spec.max_cost)?;
     Ok(w.len())
 }
 
@@ -251,7 +244,7 @@ pub struct TransformationSpec<'a> {
 }
 
 /// `Transformation { header = 1, input = 2, output = 3, compiled = 4,
-/// requires = 5, ensures = 6, max_cost = 7 }`.
+/// requires = 5, ensures = 6 }`.
 pub fn encode_transformation(
     out: &mut [u8],
     header: &HeaderSpec,
@@ -269,7 +262,6 @@ pub fn encode_transformation(
     for g in spec.ensures {
         pb_artefact_ref(&mut w, 6, g.package, g.symbol, KIND_EXPRESSION, g.digest)?;
     }
-    w.u64_field(7, spec.max_cost)?;
     Ok(w.len())
 }
 
@@ -291,7 +283,6 @@ pub fn seal_transformation(
 /// a PIC module must not walk a slice-of-slices.
 #[derive(Clone, Copy)]
 pub struct RuleSpec<'a> {
-    pub name: &'a [u8],
     pub when_source: &'a [u8],
     pub when_code: &'a [u8],
     pub when_cost: u64,
@@ -300,13 +291,12 @@ pub struct RuleSpec<'a> {
     pub result_cost: u64,
 }
 
-/// `Rule { name = 1, when = 2, result = 3 }`, where
-/// `DecisionResult { return_value = 1 }`.
+/// `Rule { when = 1, result = 2 }`, where `DecisionResult { return_value = 1 }`.
+/// A rule is identified by its place among the decision's rules.
 pub fn pb_rule(w: &mut Pb, field: u32, r: &RuleSpec) -> Result<(), PbError> {
     let m = w.open(field)?;
-    w.bytes_field(1, r.name)?;
-    pb_compiled(w, 2, r.when_source, r.when_code, r.when_cost)?;
-    let o = w.open(3)?;
+    pb_compiled(w, 1, r.when_source, r.when_code, r.when_cost)?;
+    let o = w.open(2)?;
     pb_compiled(w, 1, r.result_source, r.result_code, r.result_cost)?;
     w.close(o)?;
     w.close(m)
@@ -417,8 +407,7 @@ pub fn plan_field_for_kind(kind: i32) -> Option<u32> {
 }
 
 /// One typed operation of a resource contract: `ResourceOperation { name = 1,
-/// direction = 2, request = 3, response = 4, method = 5, raw = 6 }`. Every operation an
-/// effect can name is a target.
+/// request = 2, response = 3, method = 4, raw = 5 }`.
 #[derive(Clone, Copy)]
 pub struct ResourceOpSpec<'a> {
     pub name: &'a [u8],
@@ -428,30 +417,22 @@ pub struct ResourceOpSpec<'a> {
     pub raw: bool,
 }
 
-/// `RESOURCE_DIRECTION_TARGET`: used by a Pipeline effect.
-pub const DIRECTION_TARGET: i32 = 2;
-
-/// `ResourceContract { header = 1, kind = 2, operations = 3 }`. The protocol,
-/// security, delivery and capability requirements (4..7) are a deployment's
-/// to meet, not a document's to state, so none is written.
+/// `ResourceContract { header = 1, operations = 2 }`.
 pub fn encode_resource_contract(
     out: &mut [u8],
     header: &HeaderSpec,
-    kind: i32,
     ops: &[ResourceOpSpec],
     digest: Option<&[u8]>,
 ) -> Result<usize, PbError> {
     let mut w = Pb::new(out);
     pb_header(&mut w, 1, header, digest)?;
-    w.i32_field(2, kind)?;
     for op in ops {
-        let m = w.open(3)?;
+        let m = w.open(2)?;
         w.bytes_field(1, op.name)?;
-        w.i32_field(2, DIRECTION_TARGET)?;
-        pb_type_ref(&mut w, 3, op.request)?;
-        pb_type_ref(&mut w, 4, op.response)?;
-        w.bytes_field(5, op.method)?;
-        w.bool_field(6, op.raw)?;
+        pb_type_ref(&mut w, 2, op.request)?;
+        pb_type_ref(&mut w, 3, op.response)?;
+        w.bytes_field(4, op.method)?;
+        w.bool_field(5, op.raw)?;
         w.close(m)?;
     }
     Ok(w.len())
@@ -462,12 +443,11 @@ pub fn seal_resource_contract(
     out: &mut [u8],
     scratch: &mut [u8],
     header: &HeaderSpec,
-    kind: i32,
     ops: &[ResourceOpSpec],
 ) -> Result<(usize, [u8; 32]), PbError> {
-    let n = encode_resource_contract(scratch, header, kind, ops, None)?;
+    let n = encode_resource_contract(scratch, header, ops, None)?;
     let digest = sha256(&scratch[..n]);
-    let sealed = encode_resource_contract(out, header, kind, ops, Some(&digest))?;
+    let sealed = encode_resource_contract(out, header, ops, Some(&digest))?;
     Ok((sealed, digest))
 }
 
@@ -502,8 +482,7 @@ pub struct SignatureSpec<'a> {
 pub struct PlanSpec<'a> {
     pub source_revision: &'a [u8],
     pub build_toolchain: &'a [u8],
-    pub provenance_class: i32,
-    /// `CapabilityRequirement`s, all required, ascending and each once (as
+    /// `CapabilityRequirement`s, ascending and each once (as
     /// [`plan_capabilities`] builds them). Empty writes none.
     pub capabilities: &'a [&'a [u8]],
     /// The Plans this one depends on, each pinned by digest (`dependencies =
@@ -561,8 +540,7 @@ pub fn encode_plan(
         pb_artefact_ref(&mut w, 10, d.package, d.symbol, KIND_PLAN, d.digest)?;
     }
 
-    // CapabilityRequirement = 11 { capability = 1 }, required (optional = 2
-    // false, so omitted).
+    // CapabilityRequirement = 11 { capability = 1 }.
     for c in spec.capabilities {
         let m = w.open(11)?;
         w.bytes_field(1, c)?;
@@ -577,11 +555,10 @@ pub fn encode_plan(
         w.close(m)?;
     }
 
-    // Provenance = 13 { source_revision = 1, build_toolchain = 2, class = 3 }
+    // Provenance = 13 { source_revision = 1, build_toolchain = 2 }
     let p = w.open(13)?;
     w.bytes_field(1, spec.source_revision)?;
     w.bytes_field(2, spec.build_toolchain)?;
-    w.i32_field(3, spec.provenance_class)?;
     w.close(p)?;
 
     // Detached signatures = 14. Excluded from the digest, so they are written
@@ -666,7 +643,6 @@ pub struct OperatorSpec<'a> {
 /// non-zero a sliding one with that step.
 pub struct AggregationSpec<'a> {
     pub input_type: &'a [u8],
-    pub state_type: &'a [u8],
     pub output_type: &'a [u8],
     pub key_source: &'a [u8],
     pub key_code: &'a [u8],
@@ -688,12 +664,10 @@ pub struct AggregationSpec<'a> {
     pub emit_code: &'a [u8],
     pub emit_cost: u64,
     pub max_lanes: u32,
-    pub warn_lanes: u32,
 }
 
-/// `Aggregation { header = 1, input = 2, state = 3, output = 4, key = 5,
-/// event_time = 6, window = 7, watermark = 8, operators = 9, emit = 10,
-/// cardinality = 11 }`. `Window` is a oneof: `sliding = 1 { size_ms = 1,
+/// `Aggregation { header = 1, input = 2, output = 3, key = 4, event_time = 5,
+/// window = 6, watermark = 7, operators = 8, emit = 9, max_lanes = 10 }`. `Window` is a oneof: `sliding = 1 { size_ms = 1,
 /// step_ms = 2 }`, `tumbling = 2 { size_ms = 1 }` or `rolling = 4 { size_ms = 1,
 /// max_events = 2 }`.
 pub fn encode_aggregation(
@@ -706,14 +680,13 @@ pub fn encode_aggregation(
     let mut w = Pb::new(out);
     pb_header(&mut w, 1, header, digest)?;
     pb_type_ref(&mut w, 2, spec.input_type)?;
-    pb_type_ref(&mut w, 3, spec.state_type)?;
-    pb_type_ref(&mut w, 4, spec.output_type)?;
-    pb_compiled(&mut w, 5, spec.key_source, spec.key_code, spec.key_cost)?;
-    pb_compiled(&mut w, 6, spec.time_source, spec.time_code, spec.time_cost)?;
+    pb_type_ref(&mut w, 3, spec.output_type)?;
+    pb_compiled(&mut w, 4, spec.key_source, spec.key_code, spec.key_cost)?;
+    pb_compiled(&mut w, 5, spec.time_source, spec.time_code, spec.time_cost)?;
 
-    // Window window = 7 { oneof kind { sliding = 1, tumbling = 2, rolling = 4 },
+    // Window window = 6 { oneof kind { sliding = 1, tumbling = 2, rolling = 4 },
     //                     trigger = 3 }
-    let win = w.open(7)?;
+    let win = w.open(6)?;
     if spec.window_events != 0 {
         let rol = w.open(4)?;
         w.u64_field(1, spec.window_size_ms)?;
@@ -742,17 +715,17 @@ pub fn encode_aggregation(
     }
     w.close(win)?;
 
-    // Watermark watermark = 8 { lateness_allowance_ms = 1,
+    // Watermark watermark = 7 { lateness_allowance_ms = 1,
     //                           correction_horizon_ms = 2 }
-    let wm = w.open(8)?;
+    let wm = w.open(7)?;
     w.u64_field(1, spec.lateness_ms)?;
     w.u64_field(2, spec.horizon_ms)?;
     w.close(wm)?;
 
-    // repeated Operator operators = 9 { name = 1, kind = 2, selector = 3,
+    // repeated Operator operators = 8 { name = 1, kind = 2, selector = 3,
     //                                   predicate = 4, parameter = 5 }
     for op in operators {
-        let m = w.open(9)?;
+        let m = w.open(8)?;
         w.bytes_field(1, op.name)?;
         w.i32_field(2, op.kind)?;
         if !op.selector_code.is_empty() {
@@ -777,13 +750,8 @@ pub fn encode_aggregation(
         w.close(m)?;
     }
 
-    pb_compiled(&mut w, 10, spec.emit_source, spec.emit_code, spec.emit_cost)?;
-
-    // BoundedCardinality cardinality = 11 { max = 1, warn = 2 }
-    let c = w.open(11)?;
-    w.u64_field(1, spec.max_lanes as u64)?;
-    w.u64_field(2, spec.warn_lanes as u64)?;
-    w.close(c)?;
+    pb_compiled(&mut w, 9, spec.emit_source, spec.emit_code, spec.emit_cost)?;
+    w.u64_field(10, u64::from(spec.max_lanes))?;
     Ok(w.len())
 }
 
@@ -814,7 +782,8 @@ pub struct StageSpec<'a> {
     pub target_kind: i32,
     /// The resource operation an Effect names; empty when it names none.
     pub operation: &'a [u8],
-    /// Single `Argument { name = 1, value_ref = 2 }`, both set to this value.
+    /// The stage's one argument (`arguments = 4`): an earlier stage or the
+    /// input port.
     pub argument: &'a [u8],
     /// A MAP stage: the Call's expression is applied to every element of a
     /// repeated field (`Stage.map = 6`). `None` for every other stage, whose
@@ -837,8 +806,8 @@ pub struct MapStageSpec<'a> {
     pub count_unknown: &'a [u8],
 }
 
-/// `Pipeline { header = 1, inputs = 2, outputs = 3, sources = 4, stages = 5,
-/// return_stage = 6 }`, with one input and one output port.
+/// `Pipeline { header = 1, inputs = 2, outputs = 3, stages = 4,
+/// return_stage = 5 }`, with one input and one output port.
 pub struct PipelineSpec<'a> {
     pub input_port: &'a [u8],
     pub input_type: &'a [u8],
@@ -866,10 +835,10 @@ pub fn encode_pipeline(
     pb_type_ref(&mut w, 2, spec.output_type)?;
     w.close(o)?;
 
-    // repeated Stage stages = 5 { name = 1, action oneof {Call=2, Effect=3},
+    // repeated Stage stages = 4 { name = 1, action oneof {Call=2, Effect=3},
     //                             arguments = 4, on_failure = 5, map = 6 }
     for st in stages {
-        let m = w.open(5)?;
+        let m = w.open(4)?;
         w.bytes_field(1, st.name)?;
         // An effect targets a Resource, with or without an operation; every
         // other target is a call.
@@ -897,10 +866,7 @@ pub fn encode_pipeline(
             w.bytes_field(2, st.operation)?;
             w.close(eff)?;
         }
-        let b = w.open(4)?;
-        w.bytes_field(1, st.argument)?;
-        w.bytes_field(2, st.argument)?;
-        w.close(b)?;
+        w.bytes_field(4, st.argument)?;
         w.bytes_field(5, st.on_failure)?;
         if let Some(mp) = st.map {
             let ms = w.open(6)?;
@@ -914,7 +880,7 @@ pub fn encode_pipeline(
         w.close(m)?;
     }
 
-    w.bytes_field(6, spec.return_stage)?;
+    w.bytes_field(5, spec.return_stage)?;
     Ok(w.len())
 }
 
@@ -934,51 +900,19 @@ pub fn seal_pipeline(
 
 // ---- Schema ---------------------------------------------------------------
 
-/// `Schema { header = 1, closure = 2, descriptor_digest = 3 }`.
-///
-/// The closure is an arbitrary `FileDescriptorSet`, so it is taken as
-/// ALREADY-ENCODED BYTES rather than a typed structure: a device receives a
-/// descriptor set (from storage, a port, or an authoring tool), it does not
-/// construct one, and re-implementing descriptor.proto here would be a large
-/// open-ended surface for no gain.
-///
-/// TWO DIFFERENT BYTE STRINGS, deliberately. A Schema embeds the closure
-/// VERBATIM as it was given, but computes `descriptor_digest` over a SORTED
-/// copy (files by name, messages within each file by name). So:
-///
-///   * `closure` — exactly the bytes to embed; the artefact's own identity
-///     therefore DOES depend on file order;
-///   * `descriptor_digest` — over the sorted encoding, which is what makes the
-///     *descriptor* identity stable across ordering and surrounding metadata.
-///
-/// This core cannot sort (it does not parse the blob), so the caller supplies
-/// both: the closure as given, and the digest of its sorted form.
+/// `Schema { header = 1, closure = 2 }`: the plan's message layouts as a
+/// `FileDescriptorSet`, already encoded in its canonical order (see
+/// `author_core::plan_schema_closure`).
 pub fn encode_schema(
     out: &mut [u8],
     header: &HeaderSpec,
     closure: &[u8],
-    descriptor_digest: &[u8],
     digest: Option<&[u8]>,
 ) -> Result<usize, PbError> {
     let mut w = Pb::new(out);
     pb_header(&mut w, 1, header, digest)?;
     w.bytes_field(2, closure)?;
-    if !descriptor_digest.is_empty() {
-        pb_digest(&mut w, 3, b"sha256", descriptor_digest)?;
-    }
     Ok(w.len())
-}
-
-/// The descriptor digest for an ALREADY-SORTED closure — sha256 over the bytes
-/// as given. See [`encode_schema`] on why sorting is the caller's job.
-///
-/// Named for the precondition, not the result. `compat_core` has a
-/// `schema_descriptor_digest` that DOES the sorting first; if both were called
-/// that, a file including both cores would silently bind whichever came first in
-/// include order and hash an unsorted closure — producing a confident wrong
-/// identity rather than an error.
-pub fn sorted_closure_digest(closure: &[u8]) -> [u8; 32] {
-    sha256(closure)
 }
 
 /// Seal a Schema — same two-pass identity rule as [`seal_expression`].
@@ -987,10 +921,9 @@ pub fn seal_schema(
     scratch: &mut [u8],
     header: &HeaderSpec,
     closure: &[u8],
-    descriptor_digest: &[u8],
 ) -> Result<(usize, [u8; 32]), PbError> {
-    let n = encode_schema(scratch, header, closure, descriptor_digest, None)?;
+    let n = encode_schema(scratch, header, closure, None)?;
     let digest = sha256(&scratch[..n]);
-    let sealed = encode_schema(out, header, closure, descriptor_digest, Some(&digest))?;
+    let sealed = encode_schema(out, header, closure, Some(&digest))?;
     Ok((sealed, digest))
 }

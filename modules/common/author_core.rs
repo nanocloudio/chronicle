@@ -362,9 +362,14 @@ pub const CODE_POOL: usize = 2 * MAX_CONTAINER_BIN_FULL;
 /// Sized for a document that routes a whole protocol surface: the reference
 /// identity provider declares 80 message fields across 13 messages and 33
 /// decision rules across 8 junctions.
+/// The most messages a document declares: the parser's message table.
+pub const PLAN_MESSAGES: usize = 32;
+/// The most fields a document's messages declare between them.
+pub const PLAN_FIELDS: usize = 256;
+
 pub struct PlanTables {
-    pub messages: [MessageDecl; 32],
-    pub fields: [FieldDecl; 256],
+    pub messages: [MessageDecl; PLAN_MESSAGES],
+    pub fields: [FieldDecl; PLAN_FIELDS],
     /// A `decision` matches on a TYPED DISCRIMINANT another module produced,
     /// so a document that routes a protocol names every value of every
     /// discriminant it routes on: kagi's `verify_err` alone is twelve.
@@ -390,8 +395,8 @@ pub struct PlanTables {
 impl Default for PlanTables {
     fn default() -> Self {
         PlanTables {
-            messages: [Default::default(); 32],
-            fields: [Default::default(); 256],
+            messages: [Default::default(); PLAN_MESSAGES],
+            fields: [Default::default(); PLAN_FIELDS],
             enums: [Default::default(); 48],
             expressions: [Default::default(); 16],
             transformations: [Default::default(); 24],
@@ -1238,7 +1243,7 @@ fn effect_refused(
         p = append(
             out,
             p,
-            b"', which has no contract; declare its kind and operations\n",
+            b"', which has no contract; declare its operations\n",
         );
         return Some((p, 1));
     }
@@ -1916,7 +1921,6 @@ pub fn append_plan_reason(out: &mut [u8], at: usize, k: PlanErrorKind) -> usize 
         PlanErrorKind::ExpectedDigest => {
             append(out, at, b"expected `sha256:` and 64 lowercase hex digits")
         }
-        PlanErrorKind::UnknownResourceKind => append(out, at, b"unknown resource kind"),
         PlanErrorKind::RollingWindow => append(
             out,
             at,
@@ -1926,6 +1930,111 @@ pub fn append_plan_reason(out: &mut [u8], at: usize, k: PlanErrorKind) -> usize 
             append(out, at, b"a sliding window's step is at most its size")
         }
     }
+}
+
+/// The `FieldDescriptorProto.type` a plan field's type is written as:
+/// `int` INT64, `uint` UINT64, `bool` BOOL, `string` STRING, `bytes` BYTES,
+/// and anything else a message (MESSAGE, with its name in `type_name`).
+fn descriptor_type(ty: &[u8]) -> i32 {
+    match ty {
+        b"int" => 3,
+        b"uint" => 4,
+        b"bool" => 8,
+        b"string" | b"str" => 9,
+        b"bytes" => 12,
+        _ => 11,
+    }
+}
+
+/// The plan's message layouts as a `FileDescriptorSet`, in the one order a
+/// Schema is written in: one `FileDescriptorProto { package = 2,
+/// message_type = 4 }` per package, ascending by package; within it each
+/// `DescriptorProto { name = 1, field = 2 }`, ascending by name; within that
+/// each `FieldDescriptorProto { name = 1, number = 3, type = 5, type_name = 6 }`,
+/// ascending by number. Nothing else of descriptor.proto is written: no file
+/// name, and no label, since repetition is a property of the frame, not the declaration. So
+/// equal layouts are equal bytes, whatever order the document declares them in.
+pub fn plan_schema_closure(
+    src: &[u8],
+    doc: &Doc,
+    arena: &PlanArena,
+    out: &mut [u8],
+) -> Result<usize, PbError> {
+    // Sized by the parser's own tables, so a document that parsed fits.
+    let n = doc.n_messages;
+    if n > PLAN_MESSAGES {
+        return Err(PbError::Overflow);
+    }
+    // Messages ascending by (package, name); a name splits at its last dot.
+    let mut order = [0usize; PLAN_MESSAGES];
+    for (k, o) in order.iter_mut().enumerate().take(n) {
+        *o = k;
+    }
+    // `(package, name)`, both slices of the declared name: split by index, so
+    // no literal slice enters a comparison a module would lower to a table.
+    let key = |k: usize| {
+        let q = arena.messages[k].name.of(src);
+        let dot = q.iter().rposition(|&c| c == b'.');
+        match dot {
+            Some(d) => (&q[..d], &q[d + 1..]),
+            None => (&q[..0], q),
+        }
+    };
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 && key(order[j - 1]) > key(order[j]) {
+            order.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    let mut w = Pb::new(out);
+    let mut i = 0;
+    while i < n {
+        let (pkg, _) = key(order[i]);
+        let file = w.open(1)?;
+        w.bytes_field(2, pkg)?;
+        while i < n && key(order[i]).0 == pkg {
+            let m = arena.messages[order[i]];
+            let msg = w.open(4)?;
+            w.bytes_field(1, key(order[i]).1)?;
+            let nf = m.n_fields as usize;
+            if nf > PLAN_FIELDS {
+                return Err(PbError::Overflow);
+            }
+            let mut fo = [0u16; PLAN_FIELDS];
+            for (k, o) in fo.iter_mut().enumerate().take(nf) {
+                *o = k as u16;
+            }
+            let num = |k: u16| arena.fields[m.first_field as usize + k as usize].number;
+            for a in 1..nf {
+                let mut b = a;
+                while b > 0 && num(fo[b - 1]) > num(fo[b]) {
+                    fo.swap(b - 1, b);
+                    b -= 1;
+                }
+            }
+            for &k in fo.iter().take(nf) {
+                let f = arena.fields[m.first_field as usize + k as usize];
+                let ty = f.ty.of(src);
+                let t = descriptor_type(ty);
+                let fd = w.open(2)?;
+                w.bytes_field(1, f.name.of(src))?;
+                w.u64_field(3, u64::from(f.number))?;
+                w.i32_field(5, t)?;
+                if t == 11 {
+                    let tn = w.open(6)?;
+                    w.raw(b".")?;
+                    w.raw(ty)?;
+                    w.close(tn)?;
+                }
+                w.close(fd)?;
+            }
+            w.close(msg)?;
+            i += 1;
+        }
+        w.close(file)?;
+    }
+    Ok(w.len())
 }
 
 /// Author every artefact a `.plan` declares: parse it, emit the schema, compile
@@ -1947,6 +2056,7 @@ pub fn author_document(
     st_out: &mut [u8],
 ) -> (usize, i32) {
     let mut plan_len = 0;
+    let mut digest = [0u8; 32];
     author_into(
         src,
         arena,
@@ -1957,6 +2067,7 @@ pub fn author_document(
         st_pool,
         st_out,
         &mut plan_len,
+        &mut digest,
     )
 }
 
@@ -1978,6 +2089,7 @@ pub fn author_document_sealed(
     st_out: &mut [u8],
 ) -> (usize, i32, usize) {
     let mut plan_len = 0;
+    let mut digest = [0u8; 32];
     let (n, rc) = author_into(
         src,
         arena,
@@ -1988,8 +2100,49 @@ pub fn author_document_sealed(
         st_pool,
         st_out,
         &mut plan_len,
+        &mut digest,
     );
     (n, rc, if rc == 0 { plan_len } else { 0 })
+}
+
+/// The digest of the Plan `src` seals, as `author` prints it on its `PLAN`
+/// line. A document that does not author is refused with `author`'s reply;
+/// one that declares nothing seals no Plan, and is refused.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "author_document's CLI State buffers, unchanged"
+)]
+pub fn author_plan_digest(
+    src: &[u8],
+    arena: &mut PlanArena,
+    st_prog: &mut [u8],
+    st_code: &mut [u8],
+    st_cont: &mut [u8],
+    st_scratch: &mut [u8],
+    st_pool: &mut CodePool,
+    st_out: &mut [u8],
+) -> Result<[u8; 32], (usize, i32)> {
+    let mut plan_len = 0;
+    let mut digest = [0u8; 32];
+    let (n, rc) = author_into(
+        src,
+        arena,
+        st_prog,
+        st_code,
+        st_cont,
+        st_scratch,
+        st_pool,
+        st_out,
+        &mut plan_len,
+        &mut digest,
+    );
+    if rc != 0 {
+        return Err((n, rc));
+    }
+    if plan_len == 0 {
+        return Err((append(st_out, 0, b"error: the document seals no plan\n"), 1));
+    }
+    Ok(digest)
 }
 
 #[allow(
@@ -2006,6 +2159,7 @@ fn author_into(
     st_pool: &mut CodePool,
     st_out: &mut [u8],
     plan_len: &mut usize,
+    plan_digest: &mut [u8; 32],
 ) -> (usize, i32) {
     let doc = match plan_parse(src, &mut *arena) {
         Ok(d) => d,
@@ -2044,6 +2198,30 @@ fn author_into(
         }
         append(out, p, b"\n")
     };
+
+    // ---- The Schema: the plan's message layouts, so the Plan's digest covers
+    //      every field's name, number and type ------------------------------
+    if doc.n_messages > 0 {
+        let tail = &mut st_prog[slen..];
+        let Ok(clen) = plan_schema_closure(src, &doc, arena, tail) else {
+            return (append(&mut *st_out, 0, b"error: schema too large\n"), 1);
+        };
+        let header = HeaderSpec {
+            package: pkg,
+            symbol: _sym,
+            kind: KIND_SCHEMA,
+            capability: b"",
+        };
+        let Ok((_, digest)) = seal_schema(&mut *st_cont, &mut *st_scratch, &header, &tail[..clen])
+        else {
+            return seal_refused(&mut *st_out, b"the schema");
+        };
+        rdigest[0] = digest;
+        rsym[0] = _sym;
+        rkind[0] = KIND_SCHEMA;
+        nrefs = 1;
+        out_p = emit(&mut *st_out, out_p, b"SCHEMA", &digest);
+    }
 
     // ---- Expressions and Transformations: one compiled body each ----------
     for i in 0..doc.n_expressions + doc.n_transformations {
@@ -2374,8 +2552,9 @@ fn author_into(
                 1,
             );
         }
+        // Declaration order is the rules' precedence: the first whose `when`
+        // holds wins.
         let mut rules = [RuleSpec {
-            name: b"",
             when_source: b"",
             when_code: b"",
             when_cost: 0,
@@ -2383,19 +2562,9 @@ fn author_into(
             result_code: b"",
             result_cost: 0,
         }; MAX_RULE];
-        // Rules are named `rule_<i>` in declaration order, which is also their
-        // precedence: the first whose `when` holds wins.
-        let mut rname = [[0u8; 16]; MAX_RULE];
-        let mut rnlen = [0usize; MAX_RULE];
-        for k in 0..d.n_rules as usize {
-            let mut q = append(&mut rname[k], 0, b"rule_");
-            q = append_u32(&mut rname[k], q, k as u32);
-            rnlen[k] = q;
-        }
         for k in 0..d.n_rules as usize {
             let r = arena.rules[d.first_rule as usize + k];
             rules[k] = RuleSpec {
-                name: &rname[k][..rnlen[k]],
                 when_source: r.when.of(src),
                 when_code: in_pool(pool, wcode[k]),
                 when_cost: wcost[k],
@@ -2764,16 +2933,6 @@ fn author_into(
             };
         }
 
-        // The state type is the synthesized `<pkg>.<agg>.State`.
-        let mut state_ty = [0u8; 128];
-        let mut sp = 0usize;
-        if !pkg.is_empty() {
-            sp = append(&mut state_ty, sp, pkg);
-            sp = append(&mut state_ty, sp, b".");
-        }
-        sp = append(&mut state_ty, sp, ag.name.of(src));
-        sp = append(&mut state_ty, sp, b".State");
-
         let header = HeaderSpec {
             package: pkg,
             symbol: ag.name.of(src),
@@ -2786,7 +2945,6 @@ fn author_into(
             &header,
             &AggregationSpec {
                 input_type: ag.input_type.of(src),
-                state_type: &state_ty[..sp],
                 output_type: ag.output_type.of(src),
                 key_source: ag.key.of(src),
                 key_code: in_pool(pool, kcode),
@@ -2811,10 +2969,6 @@ fn author_into(
                 emit_code: in_pool(pool, (used, eclen)),
                 emit_cost: ecost,
                 max_lanes: ag.max_lanes,
-                // The warn threshold is derived, not authored: three quarters of
-                // the ceiling, computed without overflowing it. It is sealed, so
-                // it is part of the identity.
-                warn_lanes: ag.max_lanes - ag.max_lanes / 4,
             },
             &ops[..ag.n_ops as usize],
         ) else {
@@ -2869,7 +3023,6 @@ fn author_into(
             &mut *st_cont,
             &mut *st_scratch,
             &header,
-            res.kind as i32,
             &ops[..res.n_ops as usize],
         ) else {
             return seal_refused(&mut *st_out, header.symbol);
@@ -2992,7 +3145,6 @@ fn author_into(
             } else {
                 doc.provenance_toolchain.of(src)
             },
-            provenance_class: PROVENANCE_LOCAL_BUILD,
             capabilities: plan_capabilities(&refs[..nrefs], &mut caps),
             dependencies: &deps[..doc.n_imports],
         };
@@ -3009,6 +3161,7 @@ fn author_into(
             return (append(&mut *st_out, 0, b"error: plan seal failed\n"), 1);
         };
         *plan_len = plen;
+        *plan_digest = pdigest;
         out_p = emit(&mut *st_out, out_p, b"PLAN", &pdigest);
     }
 
@@ -3555,6 +3708,7 @@ pub fn graph_document(
     pipeline: &[u8],
     target: &[u8],
     bindings: &[ResourceBinding],
+    plan: Option<&[u8; 32]>,
 ) -> (usize, i32) {
     let mut low = Lowered::blank();
     if let Err(refusal) = plan_graph_stages(
@@ -3582,12 +3736,111 @@ pub fn graph_document(
         &low.routes[..low.n],
         &profile,
         1000,
+        plan,
         &mut *st_out,
         &mut *st_scratch,
     ) {
         Ok(p) => (p, 0),
         Err(e) => graph_refused(&mut *st_out, e),
     }
+}
+
+/// `chronicle graph`: lower `pipeline` with the digest of the Plan the whole
+/// document seals on every engine instance (`plan_stamp_core`), so the graph
+/// names the Plan its programs were compiled from. A pipeline that does not
+/// lower is refused as `graph` refuses it; a document that lowers but does
+/// not author, with `author`'s reply.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "graph_document's CLI State buffers, plus the code pool sealing needs"
+)]
+pub fn graph_document_sealed(
+    src: &[u8],
+    arena: &mut PlanArena,
+    st_prog: &mut [u8],
+    st_code: &mut [u8],
+    st_cont: &mut [u8],
+    st_scratch: &mut [u8],
+    st_pool: &mut CodePool,
+    st_out: &mut [u8],
+    pipeline: &[u8],
+    target: &[u8],
+    bindings: &[ResourceBinding],
+) -> (usize, i32) {
+    // `graph` holds what it prints to `BIN_BUF`.
+    let bound = st_cont.len().min(BIN_BUF);
+    let lowered = graph_document(
+        src,
+        arena,
+        st_prog,
+        st_code,
+        &mut st_cont[..bound],
+        st_scratch,
+        st_out,
+        pipeline,
+        target,
+        bindings,
+        None,
+    );
+    if lowered.1 != 0 {
+        return lowered;
+    }
+    let digest = match author_plan_digest(
+        src, arena, st_prog, st_code, st_cont, st_scratch, st_pool, st_out,
+    ) {
+        Ok(d) => d,
+        Err(refusal) => return refusal,
+    };
+    graph_document(
+        src,
+        arena,
+        st_prog,
+        st_code,
+        &mut st_cont[..bound],
+        st_scratch,
+        st_out,
+        pipeline,
+        target,
+        bindings,
+        Some(&digest),
+    )
+}
+
+/// The `@plan_compiler` build step's `param: plan`: the 32 bytes of the
+/// digest of the Plan `src` seals, for an engine's `plan` param. `pipeline`
+/// must be one the document declares, as for every other `param`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "author_document's CLI State buffers, plus the pipeline it names"
+)]
+pub fn plan_digest_document(
+    src: &[u8],
+    arena: &mut PlanArena,
+    st_prog: &mut [u8],
+    st_code: &mut [u8],
+    st_cont: &mut [u8],
+    st_scratch: &mut [u8],
+    st_pool: &mut CodePool,
+    st_out: &mut [u8],
+    pipeline: &[u8],
+) -> (usize, i32) {
+    let digest = match author_plan_digest(
+        src, arena, st_prog, st_code, st_cont, st_scratch, st_pool, st_out,
+    ) {
+        Ok(d) => d,
+        Err(refusal) => return refusal,
+    };
+    // `author_into` left this document's declarations in `arena`.
+    let Ok(doc) = plan_parse(src, arena) else {
+        return (0, 1);
+    };
+    let named = (0..doc.n_pipelines).any(|k| arena.pipelines[k].name.of(src) == pipeline);
+    if !named {
+        let mut p = append(st_out, 0, b"error: no pipeline named '");
+        p = append(st_out, p, pipeline);
+        return (append(st_out, p, b"'\n"), 1);
+    }
+    (append(st_out, 0, &digest), 0)
 }
 
 /// The refusal for a pipeline its graph stages do not lower.
@@ -3769,7 +4022,7 @@ pub fn compile_program(
         let mut p = append(
             &mut *st_out,
             0,
-            b"error: `param` is program, ir, stage_kinds, encode or response_decode, \
+            b"error: `param` is program, ir, stage_kinds, encode, response_decode or plan, \
               or empty for the stage's own program; not '",
         );
         p = append(&mut *st_out, p, param);

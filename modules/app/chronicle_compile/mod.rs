@@ -64,7 +64,7 @@ pub mod tc {
     pub use fluxor_sdk::crypto::sha256::*;
     include!("../../common/author_core.rs");
 }
-use tc::{append, compile_program, BIN_BUF, SEAL_BUF};
+use tc::{append, compile_program, plan_digest_document, BIN_BUF, SEAL_BUF};
 
 /// The largest `.plan` this step reads: the applet's bound, so a document one
 /// compiles the other compiles.
@@ -127,6 +127,8 @@ struct Work {
     /// `<input>: ` and the refusal.
     diag: [u8; MAX_PATH + 2 + OUT_BUF],
     tables: tc::PlanTables,
+    /// Where sealing compiles each declaration's programs (`param: plan`).
+    pool: tc::CodePool,
 }
 
 fluxor_rt::module_facts! { state: State, stack: tc::CELC_MAX_DEPTH * 1024 + 16 * 1024 }
@@ -303,6 +305,23 @@ fn step_compile(s: &mut State) {
     let target: &[u8] = &s.target[..s.target_len];
     let w = &mut s.w;
     let mut arena = w.tables.arena();
+    // `plan`: the digest of the Plan the whole document seals, for an
+    // engine's `plan` param.
+    if &s.param[..s.param_len] == b"plan" {
+        let (n, code) = plan_digest_document(
+            &w.src[..s.src_len],
+            &mut arena,
+            &mut w.prog,
+            &mut w.code,
+            &mut w.cont,
+            &mut w.scratch,
+            &mut w.pool,
+            &mut w.out,
+            &s.pipeline[..s.pipeline_len],
+        );
+        finish(s, n, code);
+        return;
+    }
     let (n, code) = compile_program(
         &w.src[..s.src_len],
         &mut arena,

@@ -606,6 +606,7 @@ pub mod pipe {
     include!("../../common/decision_core.rs");
     include!("../../common/hex_core.rs");
     include!("../../common/blob_core.rs");
+    include!("../../common/plan_stamp_core.rs");
     include!("../../common/ser_core.rs");
     include!("../../common/rd_core.rs");
     include!("../../common/version_core.rs");
@@ -725,9 +726,10 @@ use pipe::{
     run_stages_with, scan_decision_container, scan_map_container, scan_stage_code,
     scan_version_table, stage_at, stage_count, version_selector_from_frame, Accounting, Admit,
     Answer, BlobIn, Builder, EvalError, Field, FieldMap, Inflight, Message, Mode, Pending,
-    PipeError, RdFrame, Scratch, Stage, StageEval, Staged, SysChan, Value, ACCT_IS_GAUGE,
-    ACCT_METRIC_COUNT, CARRY_FIELD, EXCHANGE_STATUS_FIELD, MAX_INSTANCE_STAGES, MAX_PIPE_FIELDS,
-    STAGE_KIND_COMPUTE, STAGE_KIND_DECISION, STAGE_KIND_GUARD, STAGE_KIND_MAP, STAGE_SCRATCH_CAP,
+    PipeError, PlanStamp, RdFrame, Scratch, Stage, StageEval, Staged, Stamp, SysChan, Value,
+    ACCT_IS_GAUGE, ACCT_METRIC_COUNT, CARRY_FIELD, EXCHANGE_STATUS_FIELD, MAX_INSTANCE_STAGES,
+    MAX_PIPE_FIELDS, PLAN_LOG_CAP, STAGE_KIND_COMPUTE, STAGE_KIND_DECISION, STAGE_KIND_GUARD,
+    STAGE_KIND_MAP, STAGE_SCRATCH_CAP,
 };
 
 // Telemetry emit helpers — crate root, after the SDK runtime so its primitives are in scope.
@@ -795,6 +797,8 @@ struct ModuleState {
     buf_a: [u8; REC_BUF],
     buf_b: [u8; REC_BUF],
     out_buf: [u8; REC_BUF],
+    /// The Plan this instance's programs came from (`plan` param).
+    plan: PlanStamp,
     // `ir`, arrived into `ir_scratch` and lowered into `prog`, which
     // becomes the single default version when no `versions` table is given.
     ir_in: BlobIn,
@@ -1006,6 +1010,10 @@ fluxor_rt::define_params! {
     1, ir, blob, 0 => |s, d, len| {
         s.ir_in.take(&mut s.ir_scratch, core::slice::from_raw_parts(d, len));
     };
+    // The sealed Plan's digest (`plan_stamp_core`).
+    19, plan, blob, 0 => |s, d, len| {
+        s.plan.take(core::slice::from_raw_parts(d, len));
+    };
 
     // Which data fields carry the parts of an exchange that are not its body
     // (`exchange_core::FieldMap`); `0` leaves a part unmapped. Each must name a
@@ -1154,6 +1162,7 @@ pub extern "C" fn module_new(
         s.rejected = 0;
         s.unavailable = 0;
         s.faulted = 0;
+        s.plan = PlanStamp::new();
 
         parse_tlv(s, params, params_len);
         // A program param given but cut short or past its buffer is a FAULT
@@ -1300,6 +1309,9 @@ pub extern "C" fn module_new(
         if s.dec_fixed > 0 && (s.dec_len == 0 || s.dec_fixed as usize > REC_BUF) {
             fault = b"[pipeline] FAULT: decode_len needs decode and fits one record";
         }
+        if s.plan.check() == Stamp::Malformed {
+            fault = b"[pipeline] FAULT: plan param is not a 32-byte digest";
+        }
         s.acct = Accounting::default();
         if !fault.is_empty() {
             s.vbin_len = 0;
@@ -1313,6 +1325,10 @@ pub extern "C" fn module_new(
             && !s.answer
         {
             dev_log(sys, 3, b"[pipeline] no program param".as_ptr(), 27);
+        } else if s.plan.check() == Stamp::Held {
+            let mut line = [0u8; PLAN_LOG_CAP];
+            let n = s.plan.log_line(b"[pipeline] init", &mut line);
+            dev_log(sys, 3, line.as_ptr(), n);
         } else {
             dev_log(sys, 3, b"[pipeline] init".as_ptr(), 15);
         }

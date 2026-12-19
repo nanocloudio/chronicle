@@ -14,13 +14,10 @@ message Pipeline {
   repeated Port inputs = 2;
   repeated Port outputs = 3;
 
-  // Source Resources bound to the Pipeline's inputs.
-  repeated ArtefactRef sources = 4; // ResourceContract refs, direction=source
-
-  repeated Stage stages = 5;
+  repeated Stage stages = 4;
 
   // Which stage output is returned.
-  string return_stage = 6;
+  string return_stage = 5;
 }
 
 message Port {
@@ -38,8 +35,9 @@ message Stage {
     Effect effect = 3;
   }
 
-  // Inputs to this stage, by name, referencing earlier stage outputs or ports.
-  repeated Argument arguments = 4;
+  // Inputs to this stage: each names an earlier stage or an input port, whose
+  // typed value the runtime supplies.
+  repeated string arguments = 4;
 
   // The name of a later stage to continue from when this one fails (failure
   // routing): the plan's `else`. The stage routed to is handed what this one
@@ -70,12 +68,5 @@ message Call {
 message Effect {
   ArtefactRef resource = 1;  // @resource.name
   string operation = 2;      // ResourceOperation.name
-}
-
-// A named argument: `value_ref` names a prior stage or input port; the
-// runtime supplies that typed value as the argument.
-message Argument {
-  string name = 1;
-  string value_ref = 2;      // "order", "normalised", "route", ...
 }
 

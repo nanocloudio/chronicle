@@ -30,7 +30,7 @@
 //   decision      := 'decision' IDENT '(' IDENT ':' type ')' '->' type '{' rule* '}'
 //   rule          := 'when' EXPR '->' EXPR ';' | 'default' '->' EXPR ';'
 //   resource      := 'resource' QNAME ['required'] (';' | '{' rclause+ '}')
-//   rclause       := 'kind' IDENT ';' | 'operation' IDENT IDENT type '->' type ';'
+//   rclause       := 'operation' IDENT IDENT type '->' type ['raw'] ';'
 //   import        := 'import' QNAME '@' 'sha256:' HEX64 ';'
 //   pipeline      := 'pipeline' IDENT '(' IDENT ':' type ')' '->' type '{' stage* '}'
 //   stage         := 'call' IDENT '=' QNAME '(' args ')' ['else' IDENT] ';'
@@ -120,8 +120,6 @@ pub enum PlanErrorKind {
     TooManyCollections,
     /// An `import` whose pin is not `sha256:` and 64 lowercase hex digits.
     ExpectedDigest,
-    /// A resource `kind` the contract vocabulary does not name.
-    UnknownResourceKind,
     /// A sliding window whose step passes its size.
     WindowShape,
     /// A rolling window with a trigger, a horizon or a collection operator.
@@ -180,8 +178,6 @@ pub struct DecisionDecl {
 pub struct ResourceDecl {
     pub name: Span,
     pub required: bool,
-    /// The contract's `kind` (`RESOURCE_KIND_*`, 0 when not stated).
-    pub kind: u8,
     /// The contract's operations, in the arena's `resource_ops`. A resource
     /// declared without a body has none, and seals no contract.
     pub first_op: u16,
@@ -210,25 +206,6 @@ pub struct ResourceOpDecl {
 pub struct ImportDecl {
     pub name: Span,
     pub digest: Span,
-}
-
-/// The `ResourceKind` number a contract's `kind` word names. A `match` on
-/// the word rather than a table of names: a module holds no pointer tables.
-pub fn resource_kind(word: &[u8]) -> Option<u8> {
-    Some(match word {
-        b"listener" => 1,
-        b"subscription" => 2,
-        b"stream" => 3,
-        b"upstream" => 4,
-        b"publisher" => 5,
-        b"database" => 6,
-        b"state_backend" => 7,
-        b"discovery" => 8,
-        b"identity" => 9,
-        b"secret" => 10,
-        b"telemetry" => 11,
-        _ => return None,
-    })
 }
 
 /// Stage kinds. `Call` uses `artefact` + the arg range; `Effect` uses
@@ -1149,21 +1126,8 @@ fn parse_resource(
     }
     p.expect_byte(b'{')?;
     d.contract = true;
-    let mut seen_kind = false;
     while !p.eat_byte(b'}') {
-        if p.keyword(b"kind") {
-            p.once(&mut seen_kind)?;
-            let w = p.ident()?;
-            let word = w.of(p.s);
-            d.kind = match resource_kind(word) {
-                Some(n) => n,
-                None => {
-                    p.i = w.start as usize;
-                    return p.err(PlanErrorKind::UnknownResourceKind);
-                }
-            };
-            p.expect_byte(b';')?;
-        } else if p.keyword(b"operation") {
+        if p.keyword(b"operation") {
             let name = p.ident()?;
             let method = p.ident()?;
             let request = p.ty()?;
@@ -1188,8 +1152,8 @@ fn parse_resource(
             return p.err(PlanErrorKind::UnknownDeclaration);
         }
     }
-    // A contract states what the resource is and at least one operation.
-    if !seen_kind || d.n_ops == 0 {
+    // A contract states at least one operation.
+    if d.n_ops == 0 {
         return p.err(PlanErrorKind::MissingClause);
     }
     Ok(d)

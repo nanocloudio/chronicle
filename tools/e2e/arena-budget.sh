@@ -10,16 +10,16 @@
 #
 # The envelope is everything the kernel carves from the state arena: the
 # natives it instantiates (`cli_in`, `cli_out`, 72 B each), which carve first,
-# then the modules (`sensor_intake` 328, `decision` 24,776). The two graphs
+# then the modules (`sensor_intake` 328, `decision` 24,840). The two graphs
 # differ by ONE BYTE of envelope:
-#   fits  — 25,248 B, exactly that sum. Must build, load and decide.
-#   tight — 25,247 B. The build must refuse it, over by 1 B, and write nothing.
+#   fits  — 25,312 B, exactly that sum. Must build, load and decide.
+#   tight — 25,311 B. The build must refuse it, over by 1 B, and write nothing.
 #
 # A module's carve is its state size plus a 4-byte canary, 8-byte aligned. The
 # last check holds the build's state-arena table for `fits` to the state figure
-# `pack` recorded in each `.fmod` (whole 64-byte units, 24,768 and 320) plus
+# `pack` recorded in each `.fmod` (whole 64-byte units, 24,832 and 320) plus
 # the 8 bytes the carve adds, the natives to 72, and the envelope to the
-# table's total — so none of 24,776 / 328 / 72 / 25,248 is taken on trust.
+# table's total — so none of 24,840 / 328 / 72 / 25,312 is taken on trust.
 . "$(dirname "$0")/../lib.sh"
 modules_ready || { no arena "fluxor modules build failed"; finish; exit; }
 

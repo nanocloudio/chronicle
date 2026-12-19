@@ -42,11 +42,11 @@ if build_graph packaging/applet/chronicle/linux.yaml >/dev/null; then
   want=$(cli graph "$SRC" select linux)
   hex_of() { printf '%s\n' "$want" | grep -oE "^      $1: \{hex: \"[0-9a-f]+\"\}" | grep -oE '[0-9a-f]{2,}'; }
   pasted=$E2E_GEN/pasted-$E2E_RUN.yaml
-  python3 -I - examples/map_stage/linux.yaml "$pasted" "$(hex_of ir)" "$(hex_of stage_kinds)" <<'PY'
+  python3 -I - examples/map_stage/linux.yaml "$pasted" "$(hex_of ir)" "$(hex_of stage_kinds)" "$(hex_of plan)" <<'PY'
 import re, sys
-src, out, ir, kinds = sys.argv[1:5]
+src, out, ir, kinds, plan = sys.argv[1:6]
 g = open(src).read()
-for param, hexs in (("ir", ir), ("stage_kinds", kinds)):
+for param, hexs in (("ir", ir), ("stage_kinds", kinds), ("plan", plan)):
     g = re.sub(r"      %s:\n        build:.*\n        from:.*\n        params:.*\n" % param,
                '      %s: {hex: "%s"}\n' % (param, hexs), g)
 open(out, "w").write(g)
@@ -63,6 +63,17 @@ PY
     ok "the image is the one \`chronicle graph\`'s programs make, byte for byte"
   else
     no compile "built image ${built:-none} against pasted ${pasted_img:-none}"
+  fi
+
+  # The running instance names the Plan it runs: the digest `chronicle author`
+  # prints for the same document, logged at load from its `plan` param.
+  sealed=$(cli author "$SRC" | sed -n 's/^PLAN //p')
+  logged=$(timeout -k 2 3 "$FL_BIN" --image "target/linux/compiled-$E2E_RUN/node.img" </dev/null 2>&1 >/dev/null \
+    | grep -a -o '\[pipeline\] init plan sha256:[0-9a-f]*' | sed 's/.*sha256://')
+  if [ -n "$sealed" ] && [ "$logged" = "$sealed" ]; then
+    ok "the instance logs the Plan \`chronicle author\` seals for the same document"
+  else
+    no compile "logged plan '${logged:-none}' against sealed '${sealed:-none}'"
   fi
 else
   no compile "cli graph build"

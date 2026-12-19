@@ -1,7 +1,6 @@
-// Semantic + structural diffing — deciding whether a new version of a plan or
-// a schema can replace the old one. A no_std, no-alloc core like activation's,
-// so it can run wherever activation does; no module mounts it, and the
-// chronicle_cli harness covers it.
+// Semantic + structural diffing — deciding whether a new version of a plan
+// can replace the old one. A no_std, no-alloc core like activation's;
+// `chronicle compat` runs it over two documents.
 //
 // This is the question to settle before swapping something out. Activation asks
 // "can I run this?"; compatibility asks "can I run this INSTEAD, without
@@ -16,24 +15,15 @@
 //              version requires a capability the old one did not (a stricter
 //              demand on the runtime, so a node that ran the old may not run the
 //              new). Otherwise COMPATIBLE: additive.
-//   SCHEMA   — IDENTICAL when the descriptor digests match. BREAKING when a
-//              message vanishes, or a field is removed, renumbered, or changes
-//              type or label. Otherwise COMPATIBLE: fields may be ADDED.
+//   SCHEMA   — IDENTICAL when the two closures are the same bytes. BREAKING
+//              when a message vanishes, or a field is removed, renumbered, or
+//              changes type or label. Otherwise COMPATIBLE: fields may be ADDED,
+//              and renamed, since a frame carries numbers, not names.
 //
-// The schema digest is the subtle part. It is the `descriptor_digest` a sealed
-// Schema carries (`artefact_core`), taken over a SORTED copy — files by name,
-// messages within a file by name — so two descriptor sets that differ only in
-// ordering are Identical. Comparing raw bytes here would call those
-// Compatible instead, a quiet disagreement on exactly the case the sorting
-// exists to handle. So `schema_descriptor_digest` rebuilds the sorted encoding
-// before hashing, permuting whole encoded regions rather than re-encoding their
-// contents.
+// A Schema's closure is written in one canonical order
+// (`author_core::plan_schema_closure`), so equal layouts are equal bytes.
 //
-// That permutation assumes the input is canonical protobuf (fields ascending by
-// number), which is what every producer in this system emits — the same
-// assumption `plansig_core`'s strip makes.
-//
-// Requires `pb_core` and `plansig_core`, plus the fluxor SDK `sha256`.
+// Requires `pb_core` and `plansig_core`.
 
 /// `CompatibilityLevel` (proto/chronicle/v1/common.proto).
 pub const COMPAT_UNSPECIFIED: i32 = 0;
@@ -47,8 +37,7 @@ const F_ENTRY_POINTS: u32 = 12;
 const F_EP_NAME: u32 = 1;
 /// `FileDescriptorSet { file = 1 }`.
 const F_FDS_FILE: u32 = 1;
-/// `FileDescriptorProto { name = 1, package = 2, message_type = 4 }`.
-const F_FD_NAME: u32 = 1;
+/// `FileDescriptorProto { package = 2, message_type = 4 }`.
 const F_FD_PACKAGE: u32 = 2;
 const F_FD_MESSAGE_TYPE: u32 = 4;
 /// `DescriptorProto { name = 1, field = 2 }`.
@@ -60,20 +49,12 @@ const F_FIELD_LABEL: u32 = 4;
 const F_FIELD_TYPE: u32 = 5;
 const F_FIELD_TYPE_NAME: u32 = 6;
 
-/// Bounds on what one descriptor set may hold. Exceeding either is reported
-/// rather than truncated — a diff computed over part of a schema would be a
-/// confident wrong answer.
-pub const MAX_FILES: usize = 32;
-pub const MAX_MSGS_PER_FILE: usize = 64;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompatError {
     /// The bytes are not a well-formed message.
     Malformed,
     /// A caller buffer was too small.
     TooLarge,
-    /// More files or messages than the bounded tables hold.
-    TooMany,
 }
 
 impl From<PbError> for CompatError {
@@ -113,24 +94,26 @@ fn has_entry_point(plan: &[u8], name: &[u8]) -> Result<bool, CompatError> {
     Ok(false)
 }
 
-/// Whether `name` is a REQUIRED capability of `plan`.
+/// A `CapabilityRequirement`'s name.
+fn cap_name(cap: &[u8]) -> Result<&[u8], CompatError> {
+    let mut cr = PbR::new(cap);
+    while let Some(cf) = cr.next_field()? {
+        if cf.number == F_CAP_NAME && cf.wire == WT_LEN {
+            return Ok(cf.bytes);
+        }
+    }
+    Ok(&[])
+}
+
+/// Whether `plan` requires the capability `name`.
 fn requires_capability(plan: &[u8], name: &[u8]) -> Result<bool, CompatError> {
     let mut r = PbR::new(plan);
     while let Some(f) = r.next_field()? {
         if f.number != F_CAPABILITIES || f.wire != WT_LEN {
             continue;
         }
-        let mut cname: &[u8] = &[];
-        let mut optional = false;
-        let mut cr = PbR::new(f.bytes);
-        while let Some(cf) = cr.next_field()? {
-            match cf.number {
-                F_CAP_NAME if cf.wire == WT_LEN => cname = cf.bytes,
-                F_CAP_OPTIONAL if cf.wire == WT_VARINT => optional = cf.value != 0,
-                _ => {}
-            }
-        }
-        if !optional && cname == name {
+        let cname = cap_name(f.bytes)?;
+        if cname == name {
             return Ok(true);
         }
     }
@@ -170,24 +153,15 @@ pub fn plan_compatibility(
         }
     }
 
-    // A newly REQUIRED capability is a stricter demand on the runtime: a node
+    // A newly required capability is a stricter demand on the runtime: a node
     // that ran the old version may not be able to run this one.
     let mut r = PbR::new(new);
     while let Some(f) = r.next_field()? {
         if f.number != F_CAPABILITIES || f.wire != WT_LEN {
             continue;
         }
-        let mut cname: &[u8] = &[];
-        let mut optional = false;
-        let mut cr = PbR::new(f.bytes);
-        while let Some(cf) = cr.next_field()? {
-            match cf.number {
-                F_CAP_NAME if cf.wire == WT_LEN => cname = cf.bytes,
-                F_CAP_OPTIONAL if cf.wire == WT_VARINT => optional = cf.value != 0,
-                _ => {}
-            }
-        }
-        if !optional && !requires_capability(old, cname)? {
+        let cname = cap_name(f.bytes)?;
+        if !requires_capability(old, cname)? {
             return Ok(COMPAT_BREAKING);
         }
     }
@@ -219,100 +193,8 @@ fn sub_varint(msg: &[u8], field: u32) -> Result<u64, CompatError> {
     Ok(0)
 }
 
-/// Order `idx[..n]` so the referenced names sort ascending. An insertion sort:
-/// `n` is bounded and small, and it needs no allocation.
-fn sort_by_name(idx: &mut [usize], n: usize, names: &[&[u8]]) {
-    let mut i = 1;
-    while i < n {
-        let mut j = i;
-        while j > 0 && names[idx[j - 1]] > names[idx[j]] {
-            idx.swap(j - 1, j);
-            j -= 1;
-        }
-        i += 1;
-    }
-}
-
-/// Rebuild one `FileDescriptorProto` with its `message_type` entries sorted by
-/// name, into `w`.
-fn write_sorted_file(w: &mut Pb, file: &[u8]) -> Result<(), CompatError> {
-    // Collect the message_type regions and their names.
-    let mut raws = [(&[] as &[u8], &[] as &[u8]); MAX_MSGS_PER_FILE];
-    let mut count = 0usize;
-    let mut r = PbR::new(file);
-    while let Some(f) = r.next_field()? {
-        if f.number == F_FD_MESSAGE_TYPE && f.wire == WT_LEN {
-            if count == MAX_MSGS_PER_FILE {
-                return Err(CompatError::TooMany);
-            }
-            raws[count] = (sub_bytes(f.bytes, F_DP_NAME)?, f.raw);
-            count += 1;
-        }
-    }
-    let mut names = [&[] as &[u8]; MAX_MSGS_PER_FILE];
-    let mut idx = [0usize; MAX_MSGS_PER_FILE];
-    for k in 0..count {
-        names[k] = raws[k].0;
-        idx[k] = k;
-    }
-    sort_by_name(&mut idx, count, &names);
-
-    // Emit fields in encounter order; at the FIRST message_type, emit all of
-    // them in sorted order and skip the rest. Canonical protobuf orders fields
-    // ascending, so the repeated entries are contiguous and this preserves the
-    // overall field order.
-    let mut emitted_msgs = false;
-    let mut r = PbR::new(file);
-    while let Some(f) = r.next_field()? {
-        if f.number == F_FD_MESSAGE_TYPE && f.wire == WT_LEN {
-            if !emitted_msgs {
-                for k in 0..count {
-                    w.raw(raws[idx[k]].1)?;
-                }
-                emitted_msgs = true;
-            }
-            continue;
-        }
-        w.raw(f.raw)?;
-    }
-    Ok(())
-}
-
-/// A Schema's `descriptor_digest`: sha256 over the descriptor set with files
-/// sorted by name and each file's messages sorted by name.
-pub fn schema_descriptor_digest(fds: &[u8], scratch: &mut [u8]) -> Result<[u8; 32], CompatError> {
-    let mut raws = [(&[] as &[u8], &[] as &[u8]); MAX_FILES];
-    let mut count = 0usize;
-    let mut r = PbR::new(fds);
-    while let Some(f) = r.next_field()? {
-        if f.number == F_FDS_FILE && f.wire == WT_LEN {
-            if count == MAX_FILES {
-                return Err(CompatError::TooMany);
-            }
-            raws[count] = (sub_bytes(f.bytes, F_FD_NAME)?, f.bytes);
-            count += 1;
-        }
-    }
-    let mut names = [&[] as &[u8]; MAX_FILES];
-    let mut idx = [0usize; MAX_FILES];
-    for k in 0..count {
-        names[k] = raws[k].0;
-        idx[k] = k;
-    }
-    sort_by_name(&mut idx, count, &names);
-
-    let mut w = Pb::new(scratch);
-    for k in 0..count {
-        let m = w.open(F_FDS_FILE)?;
-        write_sorted_file(&mut w, raws[idx[k]].1)?;
-        w.close(m)?;
-    }
-    let n = w.len();
-    Ok(sha256(&scratch[..n]))
-}
-
 /// Find the message named `pkg`.`name` in `fds`, returning its `DescriptorProto`.
-fn find_message<'a>(
+fn descriptor_message<'a>(
     fds: &'a [u8],
     pkg: &[u8],
     name: &[u8],
@@ -338,17 +220,9 @@ fn find_message<'a>(
     Ok(None)
 }
 
-/// Compare two descriptor closures.
-///
-/// Each scratch buffer holds one sorted re-encoding and must be at least as
-/// large as the descriptor set it serves.
-pub fn schema_compatibility(
-    old: &[u8],
-    new: &[u8],
-    scratch_a: &mut [u8],
-    scratch_b: &mut [u8],
-) -> Result<i32, CompatError> {
-    if schema_descriptor_digest(old, scratch_a)? == schema_descriptor_digest(new, scratch_b)? {
+/// Compare two Schema closures (`FileDescriptorSet`s in canonical order).
+pub fn schema_compatibility(old: &[u8], new: &[u8]) -> Result<i32, CompatError> {
+    if old == new {
         return Ok(COMPAT_IDENTICAL);
     }
 
@@ -366,7 +240,7 @@ pub fn schema_compatibility(
                 continue;
             }
             let mname = sub_bytes(mf.bytes, F_DP_NAME)?;
-            let Some(nm) = find_message(new, pkg, mname)? else {
+            let Some(nm) = descriptor_message(new, pkg, mname)? else {
                 return Ok(COMPAT_BREAKING); // message removed
             };
             let mut dr = PbR::new(mf.bytes);
@@ -375,7 +249,7 @@ pub fn schema_compatibility(
                     continue;
                 }
                 let num = sub_varint(df.bytes, F_FIELD_NUMBER)?;
-                let Some(nf) = find_field(nm, num)? else {
+                let Some(nf) = descriptor_field(nm, num)? else {
                     return Ok(COMPAT_BREAKING); // field removed or renumbered
                 };
                 if sub_varint(nf, F_FIELD_TYPE)? != sub_varint(df.bytes, F_FIELD_TYPE)?
@@ -391,7 +265,7 @@ pub fn schema_compatibility(
 }
 
 /// The field with number `num` in a `DescriptorProto`.
-fn find_field(msg: &[u8], num: u64) -> Result<Option<&[u8]>, CompatError> {
+fn descriptor_field(msg: &[u8], num: u64) -> Result<Option<&[u8]>, CompatError> {
     let mut r = PbR::new(msg);
     while let Some(f) = r.next_field()? {
         if f.number == F_DP_FIELD && f.wire == WT_LEN && sub_varint(f.bytes, F_FIELD_NUMBER)? == num

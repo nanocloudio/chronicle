@@ -11,9 +11,9 @@ the params.
 | Module | Role | Params |
 |--------|------|--------|
 | `app/expression` | one checked-CEL Expression | `program` and `max_cost`, or `ir` |
-| `app/pipeline` | staged Transformations, Decisions and map stages, with wire codecs, versions and the exchange roles | `ir` or `versions`, `stage_kinds`, `encode`, `decode`, `decode_len`, `response_decode`; for exchanges `id_field`, `method_field`, `target_field`, `meta_field`, `status_field`, `content_type_field`, `op`, `method`, `content_type`, `answer`, `ack` |
-| `app/aggregation` | the event-time stateful engine | `program` or `ir`, `state`, `checkpoint_every`, `barrier` |
-| `app/decision` | a first-hit rule container | `program` |
+| `app/pipeline` | staged Transformations, Decisions and map stages, with wire codecs, versions and the exchange roles | `ir` or `versions`, `stage_kinds`, `encode`, `decode`, `decode_len`, `response_decode`; for exchanges `id_field`, `method_field`, `target_field`, `meta_field`, `status_field`, `content_type_field`, `op`, `method`, `content_type`, `answer`, `ack`; `plan` |
+| `app/aggregation` | the event-time stateful engine | `program` or `ir`, `state`, `checkpoint_every`, `barrier`, `plan` |
+| `app/decision` | a first-hit rule container | `program`, `plan` |
 | `app/sensor_intake` | a `SensorSample` to a typed record frame | none |
 | `app/chronicle_cli` | the toolchain applet (`fluxor exec chronicle`) | none |
 
@@ -262,6 +262,12 @@ form of a program before lowering. An engine given IR lowers it to bytecode at
 load and derives each cost bound itself rather than trusting one from a param,
 so a program that does not lower is refused at load rather than when a record
 reaches it. `ADD_VERSION_IR` does the same for a version added at run time.
+
+`plan` is the 32-byte digest of the Plan the program came from, which `graph`
+stamps on every pipeline, decision and aggregation instance. It changes
+nothing the engine computes: the engine logs it at load (`[decision] init plan
+sha256:…`), so a running instance names the Plan it runs. A `plan` param that
+is not 32 bytes is a fault at load; an instance without one logs nothing.
 
 ## Record lifecycle and accounting
 

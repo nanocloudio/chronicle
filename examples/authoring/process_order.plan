@@ -89,7 +89,6 @@ plan commerce.process_order {
   // ---- Resource: its contract here, its binding at deploy time ----
   // `raw`: the statement goes as it stands, and the answer's text comes back.
   resource orders_store required {
-    kind database;
     operation put CALL commerce.PutRoute -> commerce.Stored raw;
   }
 

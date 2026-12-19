@@ -23,6 +23,4 @@ message Transformation {
   // has one.
   repeated ArtefactRef requires = 5;
   repeated ArtefactRef ensures = 6;
-
-  uint64 max_cost = 7;
 }

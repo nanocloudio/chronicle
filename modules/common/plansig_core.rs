@@ -31,7 +31,7 @@
 const F_HEADER: u32 = 1;
 const F_SIGNATURES: u32 = 14;
 /// Header field number of the content digest (`artefact_core::pb_header`).
-const F_HEADER_DIGEST: u32 = 6;
+const F_HEADER_DIGEST: u32 = 4;
 /// `Digest { algorithm = 1, value = 2 }`.
 const F_DIGEST_ALGORITHM: u32 = 1;
 const F_DIGEST_VALUE: u32 = 2;
@@ -41,7 +41,7 @@ const DIGEST_ALGORITHM: &[u8] = b"sha256";
 const F_SIG_ALGORITHM: u32 = 1;
 const F_SIG_SIGNATURE: u32 = 2;
 const F_SIG_SIGNER: u32 = 3;
-/// `Capability { name = 1, optional = 2 }`, at Plan field 11.
+/// `CapabilityRequirement { capability = 1 }`, at Plan field 11.
 ///
 /// These live here rather than in each reader because BOTH `activation_core` and
 /// `compat_core` walk the capability list, and two copies of a field number are
@@ -50,7 +50,6 @@ const F_SIG_SIGNER: u32 = 3;
 /// not be while each defined its own.
 pub const F_CAPABILITIES: u32 = 11;
 pub const F_CAP_NAME: u32 = 1;
-pub const F_CAP_OPTIONAL: u32 = 2;
 
 /// The only signature algorithm accepted. An unrecognised algorithm is not
 /// "maybe fine" — it is a signature this node cannot check, so it does not count.

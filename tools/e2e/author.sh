@@ -19,7 +19,8 @@ hex_of() { python3 -c 'import sys;print(open(sys.argv[1],"rb").read().hex())' "$
 DOC=$(hex_of examples/authoring/process_order.plan)
 
 # The document declares `is_large`; sealing it must yield a 64-char digest.
-got=$(cli author "$DOC" 2>/dev/null | head -1)
+# (The first line is the SCHEMA its messages seal to; `is_large` follows.)
+got=$(cli author "$DOC" 2>/dev/null | sed -n 2p)
 name=${got%% *}
 digest=${got##* }
 if [ "$name" = "is_large" ] && [ ${#digest} -eq 64 ]; then
@@ -30,7 +31,7 @@ fi
 
 # Authoring is DETERMINISTIC — the same source must seal to the same identity,
 # or a digest could not be a pin.
-again=$(cli author "$DOC" 2>/dev/null | head -1)
+again=$(cli author "$DOC" 2>/dev/null | sed -n 2p)
 [ "$again" = "$got" ] && ok "authoring the same document twice is deterministic" \
   || no author "second run differed: '$again' vs '$got'"
 
@@ -44,12 +45,12 @@ else
   no author "author=$digest hand=$hand"
 fi
 
-# EVERY declared artefact kind is sealed, not just expressions: the document
-# declares expressions, transformations, a decision, a pipeline and a
-# resource contract, one of every kind it uses.
+# EVERY declared artefact kind is sealed, not just expressions: the document's
+# messages as its Schema, then expressions, transformations, a decision, a
+# pipeline and a resource contract, one of every kind it uses.
 names=$(cli author "$DOC" 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
 lines=$(cli author "$DOC" 2>/dev/null | grep -c .)
-if [ "$names" = "is_large was_stored normalize put_route acknowledge route process orders_store PLAN " ]; then
+if [ "$names" = "SCHEMA is_large was_stored normalize put_route acknowledge route process orders_store PLAN " ]; then
   ok "every kind is sealed, then the PLAN that contains them"
 else
   no author "got '$names'"
@@ -67,13 +68,13 @@ fi
 # Aggregations seal too, including the `emit` expression — which reads a
 # SYNTHESIZED context (operator state + window bounds) that appears nowhere in
 # the document, so sealing one exercises the whole lowering path.
-agg=$(cli author "$(hex_of examples/authoring/customer_totals.plan)" 2>/dev/null | head -1)
+agg=$(cli author "$(hex_of examples/authoring/customer_totals.plan)" 2>/dev/null | sed -n 2p)
 aggname=${agg%% *}
 aggdigest=${agg##* }
 # 2026-12-15: customer_totals.plan's lateness went from 2000 to 200, so a lane
 # needs no more window panes than the engine holds; that sealed watermark
 # value is the only change behind this pin and PINNED_AGG_PLAN below.
-PINNED_AGG=1ccbc5caf3265835af947a9100fa78e142665f219345402b593f823daae4f62a
+PINNED_AGG=f25ca4cc78cbdaaec5e21e84075a10f9374e76132e025f6965f51fee9b2f2f67
 if [ "$aggname" = "customer_totals" ] && [ "$aggdigest" = "$PINNED_AGG" ]; then
   ok "the aggregation digest matches its pinned digest (emit context included)"
 else
@@ -107,14 +108,27 @@ fi
 # method a database client takes, where it asked POST. Later that day the
 # pipeline pin moved with it: `put` became `raw`, so the plan builds the SQL the
 # store is asked (`put_route`) and reads its answer (`acknowledge`).
-PINNED_IS_LARGE=65a2d063473e1ec3b963c738927f69f08d8a0bce3b1419bafc30e73e6f6ce03b
-PINNED_NORMALIZE=b5ab26eb03caccd32ff7d3a3dc46a0a9345a3afbdbfa9866df7dd00f4713c805
-PINNED_ROUTE=7033521d30857961d066d0288c2bd3333bba0f26cbb9298a603f93990bd08ebb
+#
+# 2026-12-19: every pin moved. Every field nothing read was removed and the
+# rest numbered densely (the header, the Expression's and Transformation's
+# duplicate `max_cost`, rule names, the resource kind, the Provenance class,
+# the Aggregation's state and warn_lanes), and the document's messages are now
+# sealed as a Schema the Plan references. The encoders are held to prost by the
+# corpus suite; the Schema's closure equals protoc's descriptor (author.rs).
+PINNED_SCHEMA=f432c965d004dec0f95eb88a167e948c57a61c389c7dde90cd559ae82a2785a5
+PINNED_IS_LARGE=e1b4cc884f60ab3d874aa4885471b9fad868c30d438c9b37dde9ce4bc18b4d82
+PINNED_NORMALIZE=e94ef52100633c0c32f6a2cfdec1562058612c6a82b4792d83216f75fc1fd6a6
+PINNED_ROUTE=36037dbeaef842ed0a7999c37229365f5c6712286b4b078c747f827fce8f3798
 
 dev_all=$(cli author "$DOC" 2>/dev/null)
 dev_is_large=$(echo "$dev_all" | awk '$1=="is_large"{print $2}')
 dev_normalize=$(echo "$dev_all" | awk '$1=="normalize"{print $2}')
 dev_route=$(echo "$dev_all" | awk '$1=="route"{print $2}')
+dev_schema=$(echo "$dev_all" | awk '$1=="SCHEMA"{print $2}')
+
+[ "$dev_schema" = "$PINNED_SCHEMA" ] \
+  && ok "the schema digest matches its pinned digest" \
+  || no author "schema: dev=$dev_schema want=$PINNED_SCHEMA"
 
 if [ "$dev_is_large" = "$PINNED_IS_LARGE" ]; then
   ok "the expression digest matches its pinned digest"
@@ -132,7 +146,7 @@ fi
   || no author "decision: dev=$dev_route want=$PINNED_ROUTE"
 
 dev_process=$(echo "$dev_all" | awk '$1=="process"{print $2}')
-PINNED_PROCESS_D=e07e789be9606131f3381e376e936404215265b691f2ff6f2357c32ff35b6470
+PINNED_PROCESS_D=b768321a8bc535271da7b9ce2341f9aa829e479d202cfa1d2fa5674af55702d5
 [ "$dev_process" = "$PINNED_PROCESS_D" ] \
   && ok "the pipeline digest matches its pinned digest" \
   || no author "pipeline: dev=$dev_process want=$PINNED_PROCESS_D"
@@ -141,7 +155,7 @@ PINNED_PROCESS_D=e07e789be9606131f3381e376e936404215265b691f2ff6f2357c32ff35b647
 # resource bindings the deployment must satisfy, and the entry points. Pinning
 # it means one document always seals to one plan, so a registry reference to
 # that plan stays valid.
-PINNED_PLAN=67431ff705704cb8e989c7870d9b88f592217f40e76a1579c7a2ef0e84d370df
+PINNED_PLAN=6484c922b76e54d7e29f340cb55fdc794d0d54806ee03854edc0cad8d680a220
 dev_plan=$(echo "$dev_all" | awk '$1=="PLAN"{print $2}')
 [ "$dev_plan" = "$PINNED_PLAN" ] \
   && ok "the sealed PLAN digest matches its pinned digest" \
@@ -149,7 +163,7 @@ dev_plan=$(echo "$dev_all" | awk '$1=="PLAN"{print $2}')
 
 # ...and for the aggregation document too, whose plan contains an Aggregation
 # ref rather than a pipeline — a different ref field in the sealed encoding.
-PINNED_AGG_PLAN=ecbaff9106cda7892cf9c4840cd1fa102b7f25b51362ec9d1743b89003e378e2
+PINNED_AGG_PLAN=21a87b08f467652a93b9378e5f91b18b71380078a689000ce947a4c28e13a278
 dev_agg_plan=$(cli author "$(hex_of examples/authoring/customer_totals.plan)" 2>/dev/null | awk '$1=="PLAN"{print $2}')
 [ "$dev_agg_plan" = "$PINNED_AGG_PLAN" ] \
   && ok "the aggregation plan digest matches its pinned digest" \

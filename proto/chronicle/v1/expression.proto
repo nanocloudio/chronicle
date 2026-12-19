@@ -22,7 +22,7 @@ message Expression {
   ArtefactHeader header = 1;
 
   // Typed parameters. Names bind into the CEL activation; types resolve within
-  // the referenced Schema closures.
+  // the Plan's Schema.
   repeated Parameter parameters = 2;
 
   // Declared result type.
@@ -32,11 +32,8 @@ message Expression {
   // compiler against the parameter types.
   // This is the artefact's semantic payload; its digest contributes to content
   // identity.
+  // Its `max_cost` is the static execution-cost ceiling.
   CompiledExpression compiled = 4;
-
-  // Static execution-cost ceiling. Evaluation
-  // that would exceed this is rejected at check time or aborted deterministically.
-  uint64 max_cost = 5;
 }
 
 message Parameter {

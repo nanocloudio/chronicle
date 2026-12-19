@@ -66,6 +66,7 @@ pub mod tc {
     include!("../../common/plan_lower_core.rs");
     include!("../../common/plansig_core.rs");
     include!("../../common/activation_core.rs");
+    include!("../../common/compat_core.rs");
     include!("../../common/barrier_core.rs");
     // The deployment half of authoring: pack a compiled artefact into the param
     // container a module loads, resolve a document's pipeline into graph stages,
@@ -107,6 +108,7 @@ use tc::{
     append_slot_reason,
     append_u32,
     author_document,
+    author_document_sealed,
     blob_get,
     blob_put,
     blob_range,
@@ -122,7 +124,7 @@ use tc::{
     emit_hex_buf,
     emit_sealed_buf,
     encode_frame_scratch,
-    graph_document,
+    graph_document_sealed,
     hex_decode,
     hex_encode,
     kind_from_name,
@@ -133,8 +135,10 @@ use tc::{
     oci_push,
     oci_resolve_tag,
     parse_bindings,
+    plan_compatibility,
     plan_line_col,
     plan_parse,
+    plan_schema_closure,
     plan_verify,
     print_digest,
     put_prog,
@@ -144,6 +148,7 @@ use tc::{
     run_decision_metered,
     run_stages,
     scan_decision_container,
+    schema_compatibility,
     scratch_over,
     scratch_refused,
     seal_expression,
@@ -190,6 +195,9 @@ use tc::{
     VerifyError,
     Want,
     BIN_BUF,
+    COMPAT_BREAKING,
+    COMPAT_COMPATIBLE,
+    COMPAT_IDENTICAL,
     KIND_EXPRESSION,
     KIND_PLAN,
     KIND_TRANSFORMATION,
@@ -201,7 +209,6 @@ use tc::{
     MAX_PIPE_FIELDS,
     MAX_SET,
     MEDIA_TYPE_PLAN,
-    PROVENANCE_LOCAL_BUILD,
     ROUTE_NONE,
     SEAL_BUF,
     STAGE_KIND_COMPUTE,
@@ -394,6 +401,10 @@ fn cmd_help(out: &mut [u8]) -> usize {
           \x20                                        full activation sequence ('-' for an empty list)\n\
           \x20 chronicle verify <plan_hex> <trusted_pubkey_hex>...\n\
           \x20                                        recompute the digest + check a trusted signature\n\
+          \x20 chronicle schema <plan_hex>            the message layouts its Plan seals, as\n\
+          \x20                                        FileDescriptorSet hex\n\
+          \x20 chronicle compat <old_plan_hex> <new_plan_hex>\n\
+          \x20                                        IDENTICAL, COMPATIBLE or BREAKING\n\
           \x20 chronicle oci-init                     create an OCI image layout in the store\n\
           \x20 chronicle oci-push <hex> <tag>         publish a bundle, print its manifest digest\n\
           \x20 chronicle oci-resolve <tag>            the digest a tag points at\n\
@@ -675,7 +686,6 @@ fn cmd_seal_plan(s: &mut Work, arec: &[u8], argv: &[(usize, usize)], argc: usize
     let spec = PlanSpec {
         source_revision: &arec[r1.0..r1.1],
         build_toolchain: &arec[t1.0..t1.1],
-        provenance_class: PROVENANCE_LOCAL_BUILD,
         // The raw encoder: a plan sealed here lists exactly what it is given.
         capabilities: &[],
         dependencies: &[],
@@ -716,6 +726,153 @@ fn cmd_author(s: &mut Work, hex: &[u8]) -> (usize, i32) {
         &mut s.u_codepool,
         &mut s.out,
     )
+}
+
+/// `schema <plan_hex>`: the message layouts the document's Plan seals, as
+/// the hex of the Schema's closure: a `google.protobuf.FileDescriptorSet`, so
+/// any protobuf reader can check a producer's layout against it. A document
+/// that declares no message has no Schema and prints an empty line.
+fn cmd_schema(s: &mut Work, hex: &[u8]) -> (usize, i32) {
+    let Some(n) = hex_decode(hex, &mut s.ir) else {
+        return (append(&mut s.out, 0, b"error: not valid hex\n"), 1);
+    };
+    let mut arena = s.tables.arena();
+    let Ok(doc) = plan_parse(&s.ir[..n], &mut arena) else {
+        return (
+            append(&mut s.out, 0, b"error: the document does not parse\n"),
+            1,
+        );
+    };
+    match plan_schema_closure(&s.ir[..n], &doc, &arena, &mut s.cont) {
+        Ok(w) => emit_hex_buf(&s.cont, w, &mut s.out),
+        Err(_) => (append(&mut s.out, 0, b"error: schema too large\n"), 1),
+    }
+}
+
+/// `compat <old_plan_hex> <new_plan_hex>`: whether the new document's plan can
+/// replace the old one's. Prints `IDENTICAL` (the same Plan digest),
+/// `BREAKING` (an entry point gone, a capability newly required, or a message
+/// or field of the old Schema removed, renumbered or retyped) or
+/// `COMPATIBLE`, with exit 0; a document that does not author is refused.
+fn cmd_compat(s: &mut Work, old_hex: &[u8], new_hex: &[u8]) -> (usize, i32) {
+    // Both documents, side by side in `ir`: the argv record holds both as hex,
+    // so together they fit the one buffer.
+    let Some(n1) = hex_decode(old_hex, &mut s.ir) else {
+        return (append(&mut s.out, 0, b"error: old: not valid hex\n"), 1);
+    };
+    let Some(n2) = hex_decode(new_hex, &mut s.ir[n1..]) else {
+        return (append(&mut s.out, 0, b"error: new: not valid hex\n"), 1);
+    };
+    // Each sealed Plan is kept in the top half of `out` while the other
+    // document authors into the bottom half.
+    const HALF: usize = OUT_BUF / 2;
+    let mut lens = [0usize; 2];
+    for k in 0..2 {
+        let (from, to) = if k == 0 { (0, n1) } else { (n1, n1 + n2) };
+        // Checked, so no panic message (a pointer table) is linked.
+        let Some((low, high)) = s.out.split_at_mut_checked(HALF) else {
+            return (0, 1);
+        };
+        let mut arena = s.tables.arena();
+        let (n, rc, plen) = author_document_sealed(
+            &s.ir[from..to],
+            &mut arena,
+            &mut s.prog,
+            &mut s.code,
+            &mut s.cont,
+            &mut s.scratch,
+            &mut s.u_codepool,
+            low,
+        );
+        if rc != 0 || plen == 0 {
+            // `author`'s own refusal, after naming which document it is.
+            let mut tmp = [0u8; 512];
+            let m = if rc != 0 {
+                append(&mut tmp, 0, &low[..n.min(low.len())])
+            } else {
+                0
+            };
+            let skip = if m > 7 && tmp[..7] == *b"error: " {
+                7
+            } else {
+                0
+            };
+            let mut p = append(&mut s.out, 0, b"error: ");
+            if k == 0 {
+                p = append(&mut s.out, p, b"old: ");
+            } else {
+                p = append(&mut s.out, p, b"new: ");
+            }
+            p = append(&mut s.out, p, &tmp[skip..m]);
+            if m == 0 {
+                p = append(&mut s.out, p, b"the document seals no plan\n");
+            }
+            return (p, 1);
+        }
+        let at = if k == 0 { 0 } else { lens[0] };
+        if at + plen > high.len() {
+            return (
+                append(&mut s.out, 0, b"error: plan too large to compare\n"),
+                1,
+            );
+        }
+        high[at..at + plen].copy_from_slice(&s.cont[..plen]);
+        lens[k] = plen;
+    }
+    let high = &s.out[HALF..];
+    let old_plan = &high[..lens[0]];
+    let new_plan = &high[lens[0]..lens[0] + lens[1]];
+    let Some((sa, sb)) = s.scratch.split_at_mut_checked(SEAL_BUF / 2) else {
+        return (0, 1);
+    };
+    let plan = match plan_compatibility(old_plan, new_plan, sa, sb) {
+        Ok(v) => v,
+        Err(_) => return (append(&mut s.out, 0, b"error: a plan does not parse\n"), 1),
+    };
+    let verdict = if plan == COMPAT_IDENTICAL {
+        COMPAT_IDENTICAL
+    } else {
+        // The two Schemas, rebuilt from the documents: the closures each
+        // Plan's Schema seals.
+        let mut clen = [0usize; 2];
+        for (k, len) in clen.iter_mut().enumerate() {
+            let (from, to) = if k == 0 { (0, n1) } else { (n1, n1 + n2) };
+            let mut arena = s.tables.arena();
+            let Ok(doc) = plan_parse(&s.ir[from..to], &mut arena) else {
+                return (
+                    append(&mut s.out, 0, b"error: a document does not parse\n"),
+                    1,
+                );
+            };
+            let made = if k == 0 {
+                plan_schema_closure(&s.ir[from..to], &doc, &arena, &mut s.code)
+            } else {
+                plan_schema_closure(&s.ir[from..to], &doc, &arena, &mut s.cont)
+            };
+            match made {
+                Ok(n) => *len = n,
+                Err(_) => return (append(&mut s.out, 0, b"error: schema too large\n"), 1),
+            }
+        }
+        match schema_compatibility(&s.code[..clen[0]], &s.cont[..clen[1]]) {
+            Ok(v) if v == COMPAT_BREAKING || plan == COMPAT_BREAKING => COMPAT_BREAKING,
+            Ok(_) => COMPAT_COMPATIBLE,
+            Err(_) => {
+                return (
+                    append(&mut s.out, 0, b"error: a schema does not parse\n"),
+                    1,
+                )
+            }
+        }
+    };
+    let p = if verdict == COMPAT_IDENTICAL {
+        append(&mut s.out, 0, b"IDENTICAL\n")
+    } else if verdict == COMPAT_BREAKING {
+        append(&mut s.out, 0, b"BREAKING\n")
+    } else {
+        append(&mut s.out, 0, b"COMPATIBLE\n")
+    };
+    (p, 0)
 }
 
 /// `slot-verify <image_digest_hex> [abi_surface_hex]`: check an OTA slot image
@@ -1119,13 +1276,14 @@ fn cmd_graph(
         return (append(&mut s.out, 0, b"error: malformed binding spec\n"), 1);
     };
 
-    graph_document(
+    graph_document_sealed(
         &s.ir[..n],
         &mut arena,
         &mut s.prog,
         &mut s.code,
-        &mut s.cont[..BIN_BUF],
+        &mut s.cont,
         &mut s.scratch,
+        &mut s.u_codepool,
         &mut s.out,
         pipeline,
         target,
@@ -2238,6 +2396,31 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                         } else {
                             (
                                 append(&mut s.out, 0, b"error: author needs <plan_hex>\n"),
+                                1,
+                            )
+                        }
+                    } else if sub == b"schema" {
+                        if argc >= 2 {
+                            let (a, b) = argv[1];
+                            cmd_schema(s, &arec[a..b])
+                        } else {
+                            (
+                                append(&mut s.out, 0, b"error: schema needs <plan_hex>\n"),
+                                1,
+                            )
+                        }
+                    } else if sub == b"compat" {
+                        if argc >= 3 {
+                            let (a, b) = argv[1];
+                            let (c, d) = argv[2];
+                            cmd_compat(s, &arec[a..b], &arec[c..d])
+                        } else {
+                            (
+                                append(
+                                    &mut s.out,
+                                    0,
+                                    b"error: compat needs <old_plan_hex> <new_plan_hex>\n",
+                                ),
                                 1,
                             )
                         }

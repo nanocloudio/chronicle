@@ -23,7 +23,9 @@
 # chooses among the programs one stage carries: `program` (a decision), `ir`
 # (an aggregation, or a compute run), `stage_kinds` (a compute run, given with
 # its `ir`), `encode` and `response_decode` (an effect on a `raw` operation);
-# left out, it is the stage's own program. A transformation, a map and a
+# left out, it is the stage's own program. `plan` is the digest of the Plan
+# the whole document seals (as `chronicle author` prints it), for an engine's
+# `plan` param; `stage` plays no part in it. A transformation, a map and a
 # guard share their compute run's instance, and with it its `ir` and
 # `stage_kinds`. `target` is the target class the program is checked against,
 # as `chronicle graph` checks it; left out, it is the graph's own runtime.

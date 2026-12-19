@@ -61,6 +61,7 @@ pub mod agg {
     include!("../../common/agg_core.rs");
     include!("../../common/hex_core.rs");
     include!("../../common/blob_core.rs");
+    include!("../../common/plan_stamp_core.rs");
     // Lower a shipped checked aggregation IR at load (the `ir` param), transcoding
     // it to the bytecode definition `build_spec` consumes. `op::`/`ir::` resolve here
     // because vm_core.rs is include!'d into this same block. Same self-validation
@@ -74,7 +75,8 @@ pub mod agg {
 use agg::{
     admit_frame, agg_op_read, drain_all, frame_len, ingest, lower_def, read_prog, Accounting,
     Admit, AggSpec, AggState, BarrierGate, BlobIn, Durability, EmitTrigger, Mode, OpSpec, Pending,
-    Staged, SysChan, ACCT_IS_GAUGE, ACCT_METRIC_COUNT, MAX_LANES, MAX_OPS, MAX_PANES, MAX_SNAPSHOT,
+    PlanStamp, Staged, Stamp, SysChan, ACCT_IS_GAUGE, ACCT_METRIC_COUNT, MAX_LANES, MAX_OPS,
+    MAX_PANES, MAX_SNAPSHOT, PLAN_LOG_CAP,
 };
 use agg::{proposal_reply_action, ReplyAction};
 
@@ -162,6 +164,8 @@ struct ModuleState {
     syscalls: *const SyscallTable,
     in_chan: i32,
     out_chan: i32,
+    /// The Plan this instance's definition came from (`plan` param).
+    plan: PlanStamp,
     in_buf: [u8; REC_BUF],
     // Emission queue: one event's window emissions, length-prefixed
     // (`[len:u16][frame]`…), captured during `ingest` and drained one frame per
@@ -291,6 +295,10 @@ fluxor_rt::define_params! {
     5, barrier, blob, 0 => |s, d, len| {
         s.barrier_in.take(&mut s.barrier_buf, core::slice::from_raw_parts(d, len));
     };
+    // The sealed Plan's digest (`plan_stamp_core`).
+    6, plan, blob, 0 => |s, d, len| {
+        s.plan.take(core::slice::from_raw_parts(d, len));
+    };
 }
 
 fluxor_rt::module_facts! { state: ModuleState }
@@ -365,6 +373,7 @@ pub extern "C" fn module_new(
         s.repropose = false;
         s.faulted = false;
         s.agg.reset();
+        s.plan = PlanStamp::new();
 
         parse_tlv(s, params, params_len);
         // A param truncated at its buffer is a terminal fault — a truncated definition could
@@ -383,6 +392,11 @@ pub extern "C" fn module_new(
             s.faulted = true;
             let m: &'static [u8] =
                 b"[aggregation] FAULT: a program param was cut short or exceeded its buffer";
+            dev_log(sys, 1, m.as_ptr(), m.len());
+        }
+        if s.plan.check() == Stamp::Malformed {
+            s.faulted = true;
+            let m: &'static [u8] = b"[aggregation] FAULT: plan param is not a 32-byte digest";
             dev_log(sys, 1, m.as_ptr(), m.len());
         }
         if let Some(n) = s.ir_in.whole() {
@@ -526,6 +540,10 @@ pub extern "C" fn module_new(
         }
         if s.cont_len < 20 {
             dev_log(sys, 3, b"[aggregation] no program param".as_ptr(), 30);
+        } else if s.plan.check() == Stamp::Held {
+            let mut line = [0u8; PLAN_LOG_CAP];
+            let n = s.plan.log_line(b"[aggregation] init", &mut line);
+            dev_log(sys, 3, line.as_ptr(), n);
         } else {
             dev_log(sys, 3, b"[aggregation] init".as_ptr(), 18);
         }

@@ -194,6 +194,8 @@ memory is the consumer's budget, not a constant; these are the ceilings inside i
 | `PLAN_BUF` | 65536 | B | per document | capacity | `.plan` source > 64 KiB → refused before author (does not hang) | source staging | one document carrying a whole protocol surface: discovery, authn, mTLS, authz, admission and CRUD on one request path | larger variant, in state |
 | `ARGV_BUF` | `2 * PLAN_BUF` (131072) | B | per invocation | capacity | argv record past the buffer → bounded retry then ERROR, applet gets no argv | argv staging | the hex of a max document as one argv record; DERIVED so the two cannot drift apart and leave a document that compiles but never reaches the applet | tracks `PLAN_BUF` (2x) |
 | `MAX_RULE` | 32 | rec | per decision (author) | capacity | 33rd rule arm → author reject | a span per program in the module's `CodePool` (`CODE_POOL`), not the stack | a state machine's arm count follows its states: entry and exit conditions over a handful of states reach the twenties without padding | raise with the buffers in state, never on a PIC frame |
+| `PLAN_MESSAGES` | 32 | op | per document | capacity | message 33 → a parse error at that declaration (`TooMany`), compile aborts | one `MessageDecl` per message in the parser's tables (module state), and one index per message on the stack while the Schema's closure is sorted | the messages one plan's stages read and write; the Schema's closure is sized by this table, so a document that parses always seals | fix-forward |
+| `PLAN_FIELDS` | 256 | op | per document | capacity | field 257 → a parse error at that declaration (`TooMany`), compile aborts | one `FieldDecl` per field in the parser's tables, and one `u16` per field of the message being sorted while the Schema's closure is built | every field of every message the document declares; the closure sorts one message's fields in a buffer of this size | fix-forward |
 | `CODE_POOL` | `2 * MAX_CONTAINER_BIN_FULL` — 32768 | B | per declaration (author) | capacity | the programs of one decision or aggregation compiling past it together → author reject | one buffer in module state | every `when` and result of a decision, end to end; twice the largest container an engine loads, so `author` takes whatever `graph` lowers | tracks `MAX_CONTAINER_BIN_FULL` |
 | `BIN_BUF` | 16384 | B | per artefact (author) | capacity | artefact past the buffer → author reports and refuses | 3 work buffers in module state | one sealed artefact: its container, its lowered code, and the digest-free encoding the two-pass seal needs | larger variant, in state |
 | `SEAL_BUF` | `3 * MAX_CONTAINER_BIN_FULL` — 49152 | B | per sealed artefact (author) | capacity | `error: '<name>' is too large to seal: an artefact holds at most 49152 bytes` | 2 work buffers in module state | a sealed decision holds each arm's source beside its bytecode, so it is larger than the container an engine loads | tracks `MAX_CONTAINER_BIN_FULL` |
@@ -321,6 +323,8 @@ CARRY_FIELD | modules/common/pipeline_core.rs | 254
 STACK_CAP | modules/common/vm_core.rs | 32
 STAGE_SCRATCH_CAP | modules/common/pipeline_core.rs | if cfg!(target_pointer_width = "64") { 12288 } else { 512 }
 MAX_RULE | modules/common/author_core.rs | 32
+PLAN_MESSAGES | modules/common/author_core.rs | 32
+PLAN_FIELDS | modules/common/author_core.rs | 256
 CODE_POOL | modules/common/author_core.rs | 2 * MAX_CONTAINER_BIN_FULL
 SEAL_BUF | modules/common/author_core.rs | 3 * MAX_CONTAINER_BIN_FULL
 BIN_BUF | modules/common/author_core.rs | 16384

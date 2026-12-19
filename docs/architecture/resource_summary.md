@@ -55,12 +55,12 @@ module does not declare that target.
 
 | Module | bcm2712 | rp2350 | rp2040 |
 |---|---:|---:|---:|
-| aggregation | 899,648 | 116,928 | 13,568 |
+| aggregation | 899,648 | 116,928 | 13,632 |
 | chronicle_cli | 479,936 | n/a | n/a |
 | chronicle_compile | n/a | n/a | n/a |
-| decision | 24,768 | 24,768 | 7,360 |
+| decision | 24,832 | 24,832 | 7,424 |
 | expression | 9,408 | 9,408 | 2,240 |
-| pipeline | 279,872 | 145,664 | 29,696 |
+| pipeline | 279,936 | 145,664 | 29,760 |
 | sensor_intake | 320 | 256 | 256 |
 
 State arena for reference: rp2040 64 KiB, rp2350 240 KiB, bcm2712 960 MiB.

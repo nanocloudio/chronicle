@@ -8,16 +8,16 @@
 #
 # The kernel carves the state arena for the natives it instantiates first
 # (`cli_in` and `cli_out`, 72 B each), then 328 B for `sensor_intake` and
-# 24,776 B for `decision`: each module's state size plus a 4-byte canary,
-# 8-byte aligned. The `.fmod`s record 24,768 and 320, those state sizes rounded
+# 24,840 B for `decision`: each module's state size plus a 4-byte canary,
+# 8-byte aligned. The `.fmod`s record 24,832 and 320, those state sizes rounded
 # up to whole 64-byte units, and tools/e2e/arena-budget.sh holds the build's
 # state-arena table to each recorded figure plus 8, so the charged numbers are
 # the recorded ones and not an independent estimate that happens to look right.
 # Neither engine takes an `ELASTIC_ALLOC` grant, so the envelope sets
 # `elastic_region: 0` and the build charges no elastic ceiling.
 #
-# `fits` is sized at the sum of the four carves, 72 + 328 + 24,776 + 72 =
-# 25,248. `tight` is one byte under it. tools/e2e/arena-budget.sh drives both:
+# `fits` is sized at the sum of the four carves, 72 + 328 + 24,840 + 72 =
+# 25,312. `tight` is one byte under it. tools/e2e/arena-budget.sh drives both:
 # the first must build, load and decide; the second must be REFUSED BY THE
 # BUILD, over by 1 B, so it never reaches the loader.
 #
@@ -29,7 +29,7 @@
 target: linux
 tick_us: 100
 capacity:
-  state_arena: 25247
+  state_arena: 25311
   elastic_region: 0
 platform:
   cli: {}

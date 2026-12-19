@@ -169,10 +169,15 @@ esac
 # Each new pin was checked outside the encoder: the artefact decodes under
 # proto/ with `protoc --decode`, and `protoc --encode` of that text with the
 # digest removed hashes to the pin.
+#
+# 2026-12-19: all three moved. Every field nothing read was removed and the rest
+# numbered densely: the header is name, kind, capabilities, digest; the
+# Expression and Transformation lost their duplicate `max_cost`; the Plan's
+# Provenance lost its class. Each new pin was checked with protoc the same way.
 got=$(cli seal 'commerce.Order{customer_id:str@2}' 'order:commerce.Order' \
         'order.customer_id' 'commerce' 'customer_key' 'order' 'commerce.Order' 'string' \
         2>/dev/null | head -1)
-want=08a4914ccf417ddcc2acb2d75774cdb4607ccd5f775eebd5eab286e55a19ccd4
+want=835947cc74ba8939b21f717532840b15b25ea996cb035b930c7ade6a94b4c260
 if [ "$got" = "$want" ]; then
   ok "cli seal produces the pinned Expression digest"
 else
@@ -183,7 +188,7 @@ fi
 got=$(cli seal-tf 'commerce.Order{id:str@1};commerce.Norm{id:str@1}' 'order:commerce.Order' \
         'commerce.Norm{ id: order.id }' 'commerce' 'normalize' 'commerce.Order' 'commerce.Norm' \
         2>/dev/null | head -1)
-if [ "$got" = "183428f3b522834a81313da68aa27e5499d7a6ed44053e46f5409a915282689c" ]; then
+if [ "$got" = "8c23083464f8f63e4f7940bc1604dd8c7222e874def14ebaa4cea221fd7a8f3d" ]; then
   ok "cli seal-tf produces the pinned Transformation digest"
 else
   no "cli seal-tf" "digest='$got'"
@@ -195,7 +200,7 @@ got=$(cli seal-plan 'commerce' 'orders' 'abc123' 'rustc-1.81' \
         pipeline 'commerce.process' 2222222222222222222222222222222222222222222222222222222222222222 \
         expression 'commerce.customer_key' 1111111111111111111111111111111111111111111111111111111111111111 \
         2>/dev/null | head -1)
-if [ "$got" = "4e4efeb1ce545f3c245ee598bdb3505b6d120ea7ee6536299c8164a7f903a84e" ]; then
+if [ "$got" = "3438d9a28a32dda75b361c2f63d4edb4860d083dcdd745f20ae65bc9dfb9e527" ]; then
   ok "cli seal-plan produces the pinned Plan digest"
 else
   no "cli seal-plan" "digest='$got'"

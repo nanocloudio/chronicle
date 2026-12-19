@@ -220,7 +220,10 @@ pub fn request_head(
         resp_credit,
         body,
     };
-    write_request_head::<Http>(&head, out).ok_or(ExchangeFault::TooLarge)
+    // The body goes inline whole, up to the contract's payload. The port
+    // names no `inline_body_param` and declares no `inline_body` of its own,
+    // so the composer refuses a provider that takes less.
+    write_request_head::<Http>(&head, exchange::PAYLOAD_MAX, out).ok_or(ExchangeFault::TooLarge)
 }
 
 /// Write the response HEAD a record answers with: one HEAD carrying the whole
