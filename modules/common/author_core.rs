@@ -245,9 +245,7 @@ pub fn append_release_reason(out: &mut [u8], at: usize, e: ReleaseError) -> usiz
 pub const MAX_ARGV: usize = 24;
 /// Items one comma-separated argument lists: as many as the artefacts a plan
 /// seals, so `activate` can be told of every one.
-pub const MAX_SET: usize = MAX_ART;
-/// Artefacts one document seals.
-pub const MAX_ART: usize = 24;
+pub const MAX_SET: usize = PLAN_ARTEFACTS;
 
 /// The compile work buffers one `.plan` artefact is assembled in: the
 /// container, the lowered code, and the digest-free encoding the two-pass
@@ -354,6 +352,32 @@ fn stage_calls_expression(out: &mut [u8], target: &[u8]) -> (usize, i32) {
 /// lowers.
 pub const CODE_POOL: usize = 2 * MAX_CONTAINER_BIN_FULL;
 
+/// The most messages a document declares: the parser's message table.
+pub const PLAN_MESSAGES: usize = 32;
+/// The most fields a document's messages declare between them.
+pub const PLAN_FIELDS: usize = 256;
+/// The parser's tables of declarations that each seal one artefact.
+pub const PLAN_EXPRESSIONS: usize = 16;
+pub const PLAN_TRANSFORMATIONS: usize = 24;
+pub const PLAN_MAPS: usize = 8;
+pub const PLAN_DECISIONS: usize = 16;
+pub const PLAN_PIPELINES: usize = 16;
+pub const PLAN_AGGREGATIONS: usize = 8;
+pub const PLAN_RESOURCES: usize = 8;
+/// The artefacts one document seals at most: its Schema, and one for each
+/// declaration the parser's tables can hold that seals one (an expression, a
+/// transformation, a map's predicate, a decision, a pipeline, an aggregation,
+/// a resource contract). Derived from those tables, so every document that
+/// parses seals; the table is module state ([`PlanTables`]), not a frame.
+pub const PLAN_ARTEFACTS: usize = 1
+    + PLAN_EXPRESSIONS
+    + PLAN_TRANSFORMATIONS
+    + PLAN_MAPS
+    + PLAN_DECISIONS
+    + PLAN_PIPELINES
+    + PLAN_AGGREGATIONS
+    + PLAN_RESOURCES;
+
 /// The declaration tables a `.plan` parses into: one definition, so every
 /// module that reads a plan (the `chronicle_cli` applet, the
 /// `chronicle_compile` build step) accepts the same documents. Held in module
@@ -362,11 +386,6 @@ pub const CODE_POOL: usize = 2 * MAX_CONTAINER_BIN_FULL;
 /// Sized for a document that routes a whole protocol surface: the reference
 /// identity provider declares 80 message fields across 13 messages and 33
 /// decision rules across 8 junctions.
-/// The most messages a document declares: the parser's message table.
-pub const PLAN_MESSAGES: usize = 32;
-/// The most fields a document's messages declare between them.
-pub const PLAN_FIELDS: usize = 256;
-
 pub struct PlanTables {
     pub messages: [MessageDecl; PLAN_MESSAGES],
     pub fields: [FieldDecl; PLAN_FIELDS],
@@ -374,20 +393,22 @@ pub struct PlanTables {
     /// so a document that routes a protocol names every value of every
     /// discriminant it routes on: kagi's `verify_err` alone is twelve.
     pub enums: [EnumDecl; 48],
-    pub expressions: [FnDecl; 16],
-    pub transformations: [FnDecl; 24],
-    pub decisions: [DecisionDecl; 16],
+    pub expressions: [FnDecl; PLAN_EXPRESSIONS],
+    pub transformations: [FnDecl; PLAN_TRANSFORMATIONS],
+    pub decisions: [DecisionDecl; PLAN_DECISIONS],
     pub rules: [RuleDecl; 48],
-    pub resources: [ResourceDecl; 8],
-    pub pipelines: [PipelineDecl; 16],
+    pub resources: [ResourceDecl; PLAN_RESOURCES],
+    pub pipelines: [PipelineDecl; PLAN_PIPELINES],
     pub stages: [StageDecl; 48],
     pub args: [Span; 32],
-    pub aggregations: [AggregationDecl; 8],
+    pub aggregations: [AggregationDecl; PLAN_AGGREGATIONS],
     pub operators: [OperatorDecl; 16],
     pub entries: [EntryDecl; 8],
     pub resource_ops: [ResourceOpDecl; 16],
     pub imports: [ImportDecl; 8],
-    pub maps: [MapDecl; 8],
+    pub maps: [MapDecl; PLAN_MAPS],
+    /// The artefacts authoring seals from the document, for its Plan.
+    pub refs: [ArtefactRef; PLAN_ARTEFACTS],
 }
 
 /// Empty tables. A module's are its state, set as the parser fills them;
@@ -398,20 +419,21 @@ impl Default for PlanTables {
             messages: [Default::default(); PLAN_MESSAGES],
             fields: [Default::default(); PLAN_FIELDS],
             enums: [Default::default(); 48],
-            expressions: [Default::default(); 16],
-            transformations: [Default::default(); 24],
-            decisions: [Default::default(); 16],
+            expressions: [Default::default(); PLAN_EXPRESSIONS],
+            transformations: [Default::default(); PLAN_TRANSFORMATIONS],
+            decisions: [Default::default(); PLAN_DECISIONS],
             rules: [Default::default(); 48],
-            resources: [Default::default(); 8],
-            pipelines: [Default::default(); 16],
+            resources: [Default::default(); PLAN_RESOURCES],
+            pipelines: [Default::default(); PLAN_PIPELINES],
             stages: [Default::default(); 48],
             args: [Default::default(); 32],
-            aggregations: [Default::default(); 8],
+            aggregations: [Default::default(); PLAN_AGGREGATIONS],
             operators: [Default::default(); 16],
             entries: [Default::default(); 8],
             resource_ops: [Default::default(); 16],
             imports: [Default::default(); 8],
-            maps: [Default::default(); 8],
+            maps: [Default::default(); PLAN_MAPS],
+            refs: [Default::default(); PLAN_ARTEFACTS],
         }
     }
 }
@@ -437,6 +459,7 @@ impl PlanTables {
             resource_ops: &mut self.resource_ops,
             imports: &mut self.imports,
             maps: &mut self.maps,
+            refs: &mut self.refs,
         }
     }
 }
@@ -2161,6 +2184,94 @@ fn author_into(
     plan_len: &mut usize,
     plan_digest: &mut [u8; 32],
 ) -> (usize, i32) {
+    // The sealed-artefact table travels with the arena (module state); it is
+    // lent to the body apart from the parser's tables, which the body reads
+    // while it fills this one, and handed back whatever the outcome.
+    let refs = core::mem::take(&mut arena.refs);
+    let r = author_with_refs(
+        src,
+        arena,
+        refs,
+        st_prog,
+        st_code,
+        st_cont,
+        st_scratch,
+        st_pool,
+        st_out,
+        plan_len,
+        plan_digest,
+    );
+    arena.refs = refs;
+    r
+}
+
+/// The artefacts the document will seal: its Schema (when it declares a
+/// message) and one per expression, transformation, map, decision, pipeline,
+/// aggregation and resource contract.
+fn sealed_artefact_count(doc: &Doc, arena: &PlanArena) -> usize {
+    let contracts = arena.resources[..doc.n_resources]
+        .iter()
+        .filter(|r| r.contract)
+        .count();
+    usize::from(doc.n_messages > 0)
+        + doc.n_expressions
+        + doc.n_transformations
+        + doc.n_maps
+        + doc.n_decisions
+        + doc.n_pipelines
+        + doc.n_aggregations
+        + contracts
+}
+
+/// `error: the plan seals N artefacts, and at most M fit`.
+fn too_many_artefacts(out: &mut [u8], count: usize, limit: usize) -> (usize, i32) {
+    let mut p = append(out, 0, b"error: the plan seals ");
+    p = append_u32(out, p, count as u32);
+    p = append(out, p, b" artefacts, and at most ");
+    p = append_u32(out, p, limit as u32);
+    (append(out, p, b" fit\n"), 1)
+}
+
+/// The sealed artefacts as the Plan encoder reads them: each a [`PlanEntry`]
+/// made on demand from the table, so no entry array is built on the stack.
+struct SealedRefs<'a> {
+    package: &'a [u8],
+    src: &'a [u8],
+    refs: &'a [ArtefactRef],
+}
+
+impl PlanRefs for SealedRefs<'_> {
+    fn count(&self) -> usize {
+        self.refs.len()
+    }
+    fn entry(&self, i: usize) -> PlanEntry<'_> {
+        let r = &self.refs[i];
+        PlanEntry {
+            package: self.package,
+            symbol: r.symbol.of(self.src),
+            kind: r.kind,
+            digest: &r.digest,
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "author_into's work buffers, and the table it lends"
+)]
+fn author_with_refs(
+    src: &[u8],
+    arena: &mut PlanArena,
+    refs: &mut [ArtefactRef],
+    st_prog: &mut [u8],
+    st_code: &mut [u8],
+    st_cont: &mut [u8],
+    st_scratch: &mut [u8],
+    st_pool: &mut CodePool,
+    st_out: &mut [u8],
+    plan_len: &mut usize,
+    plan_digest: &mut [u8; 32],
+) -> (usize, i32) {
     let doc = match plan_parse(src, &mut *arena) {
         Ok(d) => d,
         Err(e) => {
@@ -2183,9 +2294,10 @@ fn author_into(
 
     // Every sealed artefact becomes a Plan entry, so the document produces a
     // deployment unit rather than a loose pile of digests.
-    let mut rdigest = [[0u8; 32]; MAX_ART];
-    let mut rsym = [b"".as_slice(); MAX_ART];
-    let mut rkind = [0i32; MAX_ART];
+    let sealing = sealed_artefact_count(&doc, &*arena);
+    if sealing > refs.len() {
+        return too_many_artefacts(&mut *st_out, sealing, refs.len());
+    }
     let mut nrefs = 0usize;
 
     let mut out_p = 0usize;
@@ -2216,9 +2328,21 @@ fn author_into(
         else {
             return seal_refused(&mut *st_out, b"the schema");
         };
-        rdigest[0] = digest;
-        rsym[0] = _sym;
-        rkind[0] = KIND_SCHEMA;
+        // The plan's own symbol: the name's tail after its last dot.
+        let name = doc.name;
+        let dot = name
+            .of(src)
+            .iter()
+            .rposition(|&c| c == b'.')
+            .map_or(0, |i| i + 1) as u32;
+        refs[0] = ArtefactRef {
+            kind: KIND_SCHEMA,
+            symbol: Span {
+                start: name.start + dot,
+                len: name.len - dot,
+            },
+            digest,
+        };
         nrefs = 1;
         out_p = emit(&mut *st_out, out_p, b"SCHEMA", &digest);
     }
@@ -2292,15 +2416,15 @@ fn author_into(
                 Ok(v) => v,
                 Err(ensures) => return guard_refused(&mut *st_out, &*arena, src, &d, k, ensures),
             };
-            let Some(at) =
-                (0..nrefs).find(|&r| rkind[r] == KIND_EXPRESSION && rsym[r] == g.name.of(src))
-            else {
+            let Some(at) = (0..nrefs).find(|&r| {
+                refs[r].kind == KIND_EXPRESSION && refs[r].symbol.of(src) == g.name.of(src)
+            }) else {
                 return guard_refused(&mut *st_out, &*arena, src, &d, k, ensures);
             };
             let gr = GuardRef {
                 package: pkg,
-                symbol: rsym[at],
-                digest: &rdigest[at],
+                symbol: refs[at].symbol.of(src),
+                digest: &refs[at].digest,
             };
             if ensures {
                 gens[nens] = gr;
@@ -2344,15 +2468,17 @@ fn author_into(
         let Ok((_, digest)) = sealed else {
             return seal_refused(&mut *st_out, header.symbol);
         };
-        if nrefs >= MAX_ART {
-            return (append(&mut *st_out, 0, b"error: too many artefacts\n"), 1);
+        if nrefs >= refs.len() {
+            return too_many_artefacts(&mut *st_out, sealing, refs.len());
         }
-        rdigest[nrefs] = digest;
-        rsym[nrefs] = d.name.of(src);
-        rkind[nrefs] = if is_expr {
-            KIND_EXPRESSION
-        } else {
-            KIND_TRANSFORMATION
+        refs[nrefs] = ArtefactRef {
+            kind: if is_expr {
+                KIND_EXPRESSION
+            } else {
+                KIND_TRANSFORMATION
+            },
+            symbol: d.name,
+            digest,
         };
         nrefs += 1;
         out_p = emit(&mut *st_out, out_p, d.name.of(src), &digest);
@@ -2425,12 +2551,14 @@ fn author_into(
         ) else {
             return seal_refused(&mut *st_out, header.symbol);
         };
-        if nrefs >= MAX_ART {
-            return (append(&mut *st_out, 0, b"error: too many artefacts\n"), 1);
+        if nrefs >= refs.len() {
+            return too_many_artefacts(&mut *st_out, sealing, refs.len());
         }
-        rdigest[nrefs] = digest;
-        rsym[nrefs] = d.name.of(src);
-        rkind[nrefs] = KIND_EXPRESSION;
+        refs[nrefs] = ArtefactRef {
+            kind: KIND_EXPRESSION,
+            symbol: d.name,
+            digest,
+        };
         nrefs += 1;
         out_p = emit(&mut *st_out, out_p, d.name.of(src), &digest);
     }
@@ -2594,12 +2722,14 @@ fn author_into(
         ) else {
             return seal_refused(&mut *st_out, header.symbol);
         };
-        if nrefs >= MAX_ART {
-            return (append(&mut *st_out, 0, b"error: too many artefacts\n"), 1);
+        if nrefs >= refs.len() {
+            return too_many_artefacts(&mut *st_out, sealing, refs.len());
         }
-        rdigest[nrefs] = digest;
-        rsym[nrefs] = d.name.of(src);
-        rkind[nrefs] = KIND_DECISION;
+        refs[nrefs] = ArtefactRef {
+            kind: KIND_DECISION,
+            symbol: d.name,
+            digest,
+        };
         nrefs += 1;
         out_p = emit(&mut *st_out, out_p, d.name.of(src), &digest);
     }
@@ -2725,12 +2855,14 @@ fn author_into(
         ) else {
             return seal_refused(&mut *st_out, header.symbol);
         };
-        if nrefs >= MAX_ART {
-            return (append(&mut *st_out, 0, b"error: too many artefacts\n"), 1);
+        if nrefs >= refs.len() {
+            return too_many_artefacts(&mut *st_out, sealing, refs.len());
         }
-        rdigest[nrefs] = digest;
-        rsym[nrefs] = pl.name.of(src);
-        rkind[nrefs] = KIND_PIPELINE;
+        refs[nrefs] = ArtefactRef {
+            kind: KIND_PIPELINE,
+            symbol: pl.name,
+            digest,
+        };
         nrefs += 1;
         out_p = emit(&mut *st_out, out_p, pl.name.of(src), &digest);
     }
@@ -2974,12 +3106,14 @@ fn author_into(
         ) else {
             return seal_refused(&mut *st_out, header.symbol);
         };
-        if nrefs >= MAX_ART {
-            return (append(&mut *st_out, 0, b"error: too many artefacts\n"), 1);
+        if nrefs >= refs.len() {
+            return too_many_artefacts(&mut *st_out, sealing, refs.len());
         }
-        rdigest[nrefs] = digest;
-        rsym[nrefs] = ag.name.of(src);
-        rkind[nrefs] = KIND_AGGREGATION;
+        refs[nrefs] = ArtefactRef {
+            kind: KIND_AGGREGATION,
+            symbol: ag.name,
+            digest,
+        };
         nrefs += 1;
         out_p = emit(&mut *st_out, out_p, ag.name.of(src), &digest);
     }
@@ -3027,32 +3161,25 @@ fn author_into(
         ) else {
             return seal_refused(&mut *st_out, header.symbol);
         };
-        if nrefs >= MAX_ART {
-            return (append(&mut *st_out, 0, b"error: too many artefacts\n"), 1);
+        if nrefs >= refs.len() {
+            return too_many_artefacts(&mut *st_out, sealing, refs.len());
         }
-        rdigest[nrefs] = digest;
-        rsym[nrefs] = res.name.of(src);
-        rkind[nrefs] = KIND_RESOURCE;
+        refs[nrefs] = ArtefactRef {
+            kind: KIND_RESOURCE,
+            symbol: res.name,
+            digest,
+        };
         nrefs += 1;
         out_p = emit(&mut *st_out, out_p, res.name.of(src), &digest);
     }
 
     // ---- The Plan itself: the deployment unit the artefacts belong to ------
     {
-        let mut refs = [PlanEntry {
-            package: &[],
-            symbol: &[],
-            kind: 0,
-            digest: &[],
-        }; MAX_ART];
-        for k in 0..nrefs {
-            refs[k] = PlanEntry {
-                package: pkg,
-                symbol: rsym[k],
-                kind: rkind[k],
-                digest: &rdigest[k],
-            };
-        }
+        let sealed = SealedRefs {
+            package: pkg,
+            src,
+            refs: &refs[..nrefs],
+        };
         // Resource declarations become binding REQUIREMENTS the deployment must
         // satisfy; `entry` declarations become the plan's activatable surfaces.
         const MAX_BIND: usize = 8;
@@ -3088,7 +3215,8 @@ fn author_into(
             // An entry names a pipeline; its digest is the one just sealed. An
             // entry naming no pipeline is refused, never left out.
             let target = e.pipeline.of(src);
-            let Some(r) = (0..nrefs).find(|&r| rkind[r] == KIND_PIPELINE && rsym[r] == target)
+            let Some(r) = (0..nrefs)
+                .find(|&r| refs[r].kind == KIND_PIPELINE && refs[r].symbol.of(src) == target)
             else {
                 let mut p = append(&mut *st_out, 0, b"error: entry '");
                 p = append(&mut *st_out, p, e.name.of(src));
@@ -3100,7 +3228,7 @@ fn author_into(
                 name: e.name.of(src),
                 package: pkg,
                 symbol: target,
-                digest: &rdigest[r],
+                digest: &refs[r].digest,
             };
             ne += 1;
         }
@@ -3145,14 +3273,14 @@ fn author_into(
             } else {
                 doc.provenance_toolchain.of(src)
             },
-            capabilities: plan_capabilities(&refs[..nrefs], &mut caps),
+            capabilities: plan_capabilities(&sealed, &mut caps),
             dependencies: &deps[..doc.n_imports],
         };
         let Ok((plen, pdigest)) = seal_plan(
             &mut *st_cont,
             &mut *st_scratch,
             &header,
-            &refs[..nrefs],
+            &sealed,
             &binds[..nb],
             &ents[..ne],
             &spec,

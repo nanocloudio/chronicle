@@ -56,7 +56,7 @@ module does not declare that target.
 | Module | bcm2712 | rp2350 | rp2040 |
 |---|---:|---:|---:|
 | aggregation | 899,648 | 116,928 | 13,632 |
-| chronicle_cli | 479,936 | n/a | n/a |
+| chronicle_cli | 484,224 | n/a | n/a |
 | chronicle_compile | n/a | n/a | n/a |
 | decision | 24,832 | 24,832 | 7,424 |
 | expression | 9,408 | 9,408 | 2,240 |

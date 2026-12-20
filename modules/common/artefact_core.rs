@@ -51,13 +51,13 @@ const CAPABILITY_ORDER: [i32; 5] = [
 
 /// The capabilities a Plan requires: one per kind among `refs`, ascending by
 /// name, each once. Returns the filled prefix of `out`.
-pub fn plan_capabilities<'o>(
-    refs: &[PlanEntry],
+pub fn plan_capabilities<'o, R: PlanRefs + ?Sized>(
+    refs: &R,
     out: &'o mut [&'static [u8]; 5],
 ) -> &'o [&'static [u8]] {
     let mut n = 0;
     for kind in CAPABILITY_ORDER {
-        if refs.iter().any(|r| r.kind == kind) {
+        if (0..refs.count()).any(|i| refs.entry(i).kind == kind) {
             out[n] = capability_for_kind(kind);
             n += 1;
         }
@@ -390,6 +390,26 @@ pub struct PlanEntry<'a> {
     pub digest: &'a [u8],
 }
 
+/// The artefacts a Plan contains, read one at a time, so a caller holding them
+/// in its own table (authoring keeps them in module state) hands them to the
+/// encoder without building a [`PlanEntry`] array on the stack. Statically
+/// dispatched: a PIC module links no vtable.
+pub trait PlanRefs {
+    /// How many there are.
+    fn count(&self) -> usize;
+    /// The `i`-th, `i < count()`.
+    fn entry(&self, i: usize) -> PlanEntry<'_>;
+}
+
+impl PlanRefs for [PlanEntry<'_>] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+    fn entry(&self, i: usize) -> PlanEntry<'_> {
+        self[i]
+    }
+}
+
 /// The Plan field number a contained artefact of `kind` is listed under.
 /// Schemas=2, expressions=3, transformations=4, decisions=5, aggregations=6,
 /// pipelines=7, resource contracts=8.
@@ -502,10 +522,10 @@ pub struct PlanSpec<'a> {
     clippy::too_many_arguments,
     reason = "a Plan aggregates six independent declaration sets; grouping them would only move the list"
 )]
-pub fn encode_plan(
+pub fn encode_plan<R: PlanRefs + ?Sized>(
     out: &mut [u8],
     header: &HeaderSpec,
-    refs: &[PlanEntry],
+    refs: &R,
     bindings: &[BindingSpec],
     entries: &[EntrySpec],
     spec: &PlanSpec,
@@ -519,7 +539,8 @@ pub fn encode_plan(
     // order matches prost's field-by-field emission.
     let mut field = 2u32;
     while field <= 8 {
-        for r in refs {
+        for i in 0..refs.count() {
+            let r = refs.entry(i);
             if plan_field_for_kind(r.kind) == Some(field) {
                 pb_artefact_ref(&mut w, field, r.package, r.symbol, r.kind, r.digest)?;
             }
@@ -580,11 +601,11 @@ pub fn encode_plan(
     clippy::too_many_arguments,
     reason = "mirrors encode_plan's declaration sets"
 )]
-pub fn seal_plan(
+pub fn seal_plan<R: PlanRefs + ?Sized>(
     out: &mut [u8],
     scratch: &mut [u8],
     header: &HeaderSpec,
-    refs: &[PlanEntry],
+    refs: &R,
     bindings: &[BindingSpec],
     entries: &[EntrySpec],
     spec: &PlanSpec,

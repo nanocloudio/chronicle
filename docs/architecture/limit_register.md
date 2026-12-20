@@ -213,7 +213,14 @@ of the document that produced it.
 
 | Limit | Value | Dim | Scope | Kind | Failure (input consumed?) | Memory/work | Rationale | Change rule |
 |---|---|---|---|---|---|---|---|---|
-| `MAX_ART` | 24 | op | per document | capacity | artefact 25 → `error: too many artefacts`, compile aborts | 24 × (digest + symbol + kind) on the compile stack | every sealed artefact becomes a module ref, so this is how many the document's deployment unit may name | fix-forward |
+| `PLAN_ARTEFACTS` | 1 + `PLAN_EXPRESSIONS` + `PLAN_TRANSFORMATIONS` + `PLAN_MAPS` + `PLAN_DECISIONS` + `PLAN_PIPELINES` + `PLAN_AGGREGATIONS` + `PLAN_RESOURCES` — 97 | op | per document | capacity | unreachable from a document that parses: each declaration that seals is bounded by its parser table first (that table's `TooMany` at the declaration). Were the two ever to drift, authoring refuses before sealing anything: `error: the plan seals N artefacts, and at most M fit` | one `ArtefactRef` (kind, symbol span, digest: 44 B) per artefact in module state (`PlanTables::refs`), 4.3 KiB; the Plan encoder reads them one at a time (`PlanRefs`), so no entry array is built on the stack | every sealed artefact becomes a Plan ref, and the Schema is one of them: derived from the parser's tables, so the table never refuses a document the parser accepted | derived — checked, not chosen; tests hold it to the sum and seal a plan that fills every pipeline slot |
+| `PLAN_EXPRESSIONS` | 16 | op | per document | capacity | expression 17 → a parse error at that declaration (`TooMany`), compile aborts | one declaration per entry in the parser's tables (module state) | an `expression` (and each `requires`/`ensures` guard names one): each seals one artefact, so this table is a term of `PLAN_ARTEFACTS` | fix-forward; raising it raises `PLAN_ARTEFACTS` with it |
+| `PLAN_TRANSFORMATIONS` | 24 | op | per document | capacity | transformation 25 → a parse error at that declaration (`TooMany`), compile aborts | one declaration per entry in the parser's tables (module state) | a `transformation`: each seals one artefact, so this table is a term of `PLAN_ARTEFACTS` | fix-forward; raising it raises `PLAN_ARTEFACTS` with it |
+| `PLAN_MAPS` | 8 | op | per document | capacity | map 9 → a parse error at that declaration (`TooMany`), compile aborts | one declaration per entry in the parser's tables (module state) | a `map`, whose predicate seals as an Expression: each seals one artefact, so this table is a term of `PLAN_ARTEFACTS` | fix-forward; raising it raises `PLAN_ARTEFACTS` with it |
+| `PLAN_DECISIONS` | 16 | op | per document | capacity | decision 17 → a parse error at that declaration (`TooMany`), compile aborts | one declaration per entry in the parser's tables (module state) | a `decision`: each seals one artefact, so this table is a term of `PLAN_ARTEFACTS` | fix-forward; raising it raises `PLAN_ARTEFACTS` with it |
+| `PLAN_PIPELINES` | 16 | op | per document | capacity | pipeline 17 → a parse error at that declaration (`TooMany`), compile aborts | one declaration per entry in the parser's tables (module state) | a `pipeline`: each seals one artefact, so this table is a term of `PLAN_ARTEFACTS` | fix-forward; raising it raises `PLAN_ARTEFACTS` with it |
+| `PLAN_AGGREGATIONS` | 8 | op | per document | capacity | aggregation 9 → a parse error at that declaration (`TooMany`), compile aborts | one declaration per entry in the parser's tables (module state) | an `aggregation`: each seals one artefact, so this table is a term of `PLAN_ARTEFACTS` | fix-forward; raising it raises `PLAN_ARTEFACTS` with it |
+| `PLAN_RESOURCES` | 8 | op | per document | capacity | resource 9 → a parse error at that declaration (`TooMany`), compile aborts | one declaration per entry in the parser's tables (module state) | a `resource` (a contract when it has a body): each seals one artefact, so this table is a term of `PLAN_ARTEFACTS` | fix-forward; raising it raises `PLAN_ARTEFACTS` with it |
 | `MAX_PIPELINE_STAGES` | 16 | st | per pipeline, per document | capacity | stage 17 → `error: a pipeline declares at most 16 stages`, from `author` and `graph` alike | 16 × (span, kind, connector) while lowering | the stages one pipeline declares, decisions and effects included; each compute run within it is further held to `MAX_INSTANCE_STAGES` | fix-forward |
 | `MAX_GUARDS` | 4 | op | per transformation, per document | capacity | guard 5 → `error: too many guards on one transformation`, from `author` and `graph` alike | 4 × `GuardRef` while sealing | the `requires` and `ensures` guards one transformation names together; each lowers to a stage of the transformation's compute run, so `MAX_INSTANCE_STAGES` bounds them too | fix-forward |
 | `MAX_LOWERED_STAGES` | `2 * MAX_PIPELINE_STAGES` — 32 | st | per pipeline, per document | capacity | stage 33 → `error: a pipeline lowers to at most 32 stages, its guards counted`, from `author` and `graph` alike | 32 × (span, kind, connector, owner, route) while lowering | the stages a pipeline lowers to once each transformation's guards are stages of their own; within `MAX_CHAIN` | tracks `MAX_PIPELINE_STAGES` |
@@ -223,7 +230,7 @@ of the document that produced it.
 | `MAX_BINDINGS` | 8 | op | per deployment | capacity | binding 9 → parse refuses, the deployment does not compile | 8 × `BindingSpec` | deployment bindings one graph may resolve | fix-forward |
 | `MAX_BINDING_PARAMS` | 12 | fld | per binding | capacity | param 13 → parse refuses | 12 × param span per binding | a connector's parameter list | fix-forward |
 | `MAX_ARGV` | 24 | op | per CLI invocation | capacity | argument 25 → `error: too many arguments`; `split_argv` counts past the buffer so the refusal is on the true count | 24 spans | the applet's argument vector | fix-forward |
-| `MAX_SET` | `MAX_ART` — 24 | op | per comma-separated argument | capacity | item 25 → `error: too many capabilities` / `too many bindings`, or a refused digest list; `split_csv` counts past the buffer | 24 slices | one list-valued CLI argument; `activate` must be told of every artefact a Plan may name | tracks `MAX_ART` |
+| `MAX_SET` | `PLAN_ARTEFACTS` — 97 | op | per comma-separated argument | capacity | item 98 → `error: too many capabilities` / `too many bindings`, or a refused digest list; `split_csv` counts past the buffer | 97 slices on the `activate` frame | one list-valued CLI argument; `activate` must be told of every artefact a Plan may name | tracks `PLAN_ARTEFACTS` |
 | `MAX_REFS` | 6 | op | per `seal-plan` invocation | capacity | ref 7 → `error: too many refs` | 6 × (digest, kind) | the `[<kind> <pkg.sym> <digest>]` artefact refs `chronicle seal-plan` takes | fix-forward |
 | `MAX_TRUSTED` | 8 | op | per `verify` invocation | capacity | key 9 → `error: too many trusted keys` | 8 × 32 B | trusted signing keys one verification may be given | fix-forward |
 
@@ -297,8 +304,15 @@ MAX_PIPE_FIELDS | modules/common/pipeline_core.rs | MAX_BUILD_FIELDS
 MAX_REFS | modules/app/chronicle_cli/mod.rs | 6
 MAX_TRUSTED | modules/app/chronicle_cli/mod.rs | 8
 MAX_ARGV | modules/common/author_core.rs | 24
-MAX_SET | modules/common/author_core.rs | MAX_ART
-MAX_ART | modules/common/author_core.rs | 24
+MAX_SET | modules/common/author_core.rs | PLAN_ARTEFACTS
+PLAN_ARTEFACTS | modules/common/author_core.rs | 1 + PLAN_EXPRESSIONS + PLAN_TRANSFORMATIONS + PLAN_MAPS + PLAN_DECISIONS + PLAN_PIPELINES + PLAN_AGGREGATIONS + PLAN_RESOURCES
+PLAN_EXPRESSIONS | modules/common/author_core.rs | 16
+PLAN_TRANSFORMATIONS | modules/common/author_core.rs | 24
+PLAN_MAPS | modules/common/author_core.rs | 8
+PLAN_DECISIONS | modules/common/author_core.rs | 16
+PLAN_PIPELINES | modules/common/author_core.rs | 16
+PLAN_AGGREGATIONS | modules/common/author_core.rs | 8
+PLAN_RESOURCES | modules/common/author_core.rs | 8
 MAX_PIPELINE_STAGES | modules/common/author_core.rs | 16
 MAX_GUARDS | modules/common/author_core.rs | 4
 MAX_LOWERED_STAGES | modules/common/author_core.rs | 2 * MAX_PIPELINE_STAGES

@@ -334,7 +334,18 @@ pub struct EntryDecl {
     pub pipeline: Span,
 }
 
-/// Caller-provided storage for the parsed declarations.
+/// One artefact a document seals, as its Plan references it: the artefact's
+/// kind, its symbol (a span of the source) and its digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ArtefactRef {
+    pub kind: i32,
+    pub symbol: Span,
+    pub digest: [u8; 32],
+}
+
+/// Caller-provided storage for the parsed declarations, and for the
+/// artefacts authoring seals from them (`refs`, which the parser leaves
+/// alone).
 pub struct PlanArena<'a> {
     pub messages: &'a mut [MessageDecl],
     pub fields: &'a mut [FieldDecl],
@@ -353,6 +364,7 @@ pub struct PlanArena<'a> {
     pub maps: &'a mut [MapDecl],
     pub resource_ops: &'a mut [ResourceOpDecl],
     pub imports: &'a mut [ImportDecl],
+    pub refs: &'a mut [ArtefactRef],
 }
 
 /// How much of each arena array the parse filled.
