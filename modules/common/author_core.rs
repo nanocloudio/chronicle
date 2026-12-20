@@ -77,6 +77,7 @@ pub fn append_celc_err(out: &mut [u8], at: usize, e: CelcErr) -> usize {
         E::NotInteger => append(out, at, b"operand is not integer"),
         E::NotComparable => append(out, at, b"operands of different kinds do not compare"),
         E::FieldType { want, got, .. } => append_type_clash(out, at, want, got, b" for field"),
+        E::DuplicateField { .. } => append(out, at, b"field given twice"),
         E::ResultType { want, got } => append_type_clash(out, at, want, got, b""),
         E::NestedConstruction => append(out, at, b"nested construction"),
         E::Depth => append(out, at, b"expression too deep"),
@@ -102,7 +103,7 @@ fn append_type_clash(out: &mut [u8], at: usize, want: u8, got: u8, what: &[u8]) 
         3 => append(out, at, b"string"),
         4 => append(out, at, b"bytes"),
         5 => append(out, at, b"a message"),
-        _ => append(out, at, b"int, string or bytes"),
+        _ => append(out, at, b"int, uint, string or bytes"),
     };
     let mut p = append(out, at, b"it is ");
     p = if want == 5 && got == 5 {
@@ -883,7 +884,8 @@ pub fn append_celc_fault(
         }
         | E::FieldType {
             field_s, field_e, ..
-        } => Some((field_s, field_e)),
+        }
+        | E::DuplicateField { field_s, field_e } => Some((field_s, field_e)),
         E::UnknownMessageType { buf: BUF_SRC, s, e } => Some((s, e)),
         E::NotAMessage { path_s, path_e, .. } => Some((path_s, path_e)),
         _ => None,
@@ -1023,18 +1025,26 @@ pub fn rule_part(buf: &mut [u8; 24], k: usize, what: &[u8]) -> usize {
     append(buf, q, what)
 }
 
-/// `Some(floor)` when `code` builds more than an engine's stage scratch on
-/// every record that lets it finish ([`scratch_floor`] past
-/// [`STAGE_SCRATCH_CAP`]): the program can never complete, so it is refused
-/// when it is authored, with the numbers, rather than at load or per record.
-pub fn scratch_over(code: &[u8]) -> Option<usize> {
+/// `Some(floor)` when `code` builds more than `cap`, an engine's stage scratch,
+/// on every record that lets it finish ([`scratch_floor`]): the program can
+/// never complete there, so it is refused when it is authored, with the
+/// numbers, rather than at load or per record. `author` checks against the
+/// largest arena ([`STAGE_SCRATCH_HOST`]), since what it seals runs on any
+/// target, and `graph` against its target's ([`stage_scratch_cap_for`]).
+pub fn scratch_over(code: &[u8], cap: usize) -> Option<usize> {
     let f = scratch_floor(code);
-    (f > STAGE_SCRATCH_CAP).then_some(f)
+    (f > cap).then_some(f)
 }
 
 /// The stable reply line for a program [`scratch_over`] refuses: what it is,
 /// the floor, and the arena.
-pub fn scratch_refused(out: &mut [u8], name: &[u8], what: &[u8], floor: usize) -> usize {
+pub fn scratch_refused(
+    out: &mut [u8],
+    name: &[u8],
+    what: &[u8],
+    floor: usize,
+    cap: usize,
+) -> usize {
     let mut p = append(out, 0, b"error: ");
     p = append(out, p, name);
     p = append(out, p, b": ");
@@ -1046,7 +1056,80 @@ pub fn scratch_refused(out: &mut [u8], name: &[u8], what: &[u8], floor: usize) -
         p,
         b" B of strings on any record; a stage's scratch arena (STAGE_SCRATCH_CAP) holds ",
     );
-    p = append_u32(out, p, STAGE_SCRATCH_CAP as u32);
+    p = append_u32(out, p, cap.min(u32::MAX as usize) as u32);
+    append(out, p, b" B\n")
+}
+
+/// The scratch floor of the flat checked IR `ir`, lowered into `code`, when it
+/// passes `cap`. A program that does not lower is the engine's to refuse at
+/// load, so it is not this check's.
+fn ir_floor_over(ir: &[u8], code: &mut [u8], cap: usize) -> Option<usize> {
+    let (n, _) = lower_flat(ir, code).ok()?;
+    scratch_over(code.get(..n)?, cap)
+}
+
+/// The first program of an aggregation IR container (`pack_agg_ir_def`) whose
+/// scratch floor passes its arena on a target of `class`: `(part, floor, cap)`,
+/// part 0 the key, 1 the event time, 2 the emit, and 3 on an operator's
+/// selector or filter. The key, time, selectors and filters share
+/// [`AGG_EVENT_SCRATCH`]; the emit has [`agg_emit_scratch_for`].
+fn agg_floor_over(agg_ir: &[u8], code: &mut [u8], class: u8) -> Option<(u8, usize, usize)> {
+    let prog = |at: usize| -> Option<(&[u8], usize)> {
+        let n = u16::from_le_bytes([*agg_ir.get(at)?, *agg_ir.get(at + 1)?]) as usize;
+        Some((agg_ir.get(at + 2..at + 2 + n)?, at + 2 + n))
+    };
+    let check = |ir: &[u8], code: &mut [u8], cap: usize| {
+        if ir.is_empty() {
+            None
+        } else {
+            ir_floor_over(ir, code, cap)
+        }
+    };
+    let mut at = 36usize;
+    for part in 0..3u8 {
+        let (ir, next) = prog(at)?;
+        let cap = if part == 2 {
+            agg_emit_scratch_for(class)
+        } else {
+            AGG_EVENT_SCRATCH
+        };
+        if let Some(f) = check(ir, code, cap) {
+            return Some((part, f, cap));
+        }
+        at = next;
+    }
+    let nops = *agg_ir.get(at)? as usize;
+    at += 1;
+    for _ in 0..nops {
+        at += 1 + def_op_param_len(*agg_ir.get(at)?);
+        for _ in 0..2 {
+            let (ir, next) = prog(at)?;
+            if let Some(f) = check(ir, code, AGG_EVENT_SCRATCH) {
+                return Some((3, f, AGG_EVENT_SCRATCH));
+            }
+            at = next;
+        }
+    }
+    None
+}
+
+/// The stable reply line for an aggregation program whose literals alone
+/// pass its arena.
+fn agg_scratch_refused(out: &mut [u8], name: &[u8], part: u8, floor: usize, cap: usize) -> usize {
+    let what: &[u8] = match part {
+        0 => b"the key",
+        1 => b"the event_time",
+        2 => b"the emit",
+        _ => b"an operator",
+    };
+    let mut p = append(out, 0, b"error: ");
+    p = append(out, p, name);
+    p = append(out, p, b": ");
+    p = append(out, p, what);
+    p = append(out, p, b" builds at least ");
+    p = append_u32(out, p, floor.min(u32::MAX as usize) as u32);
+    p = append(out, p, b" B of strings on any record; its arena holds ");
+    p = append_u32(out, p, cap.min(u32::MAX as usize) as u32);
     append(out, p, b" B\n")
 }
 
@@ -1304,6 +1387,65 @@ fn raw_body_field(
     let f = fields.next()?;
     let text = matches!(f.ty.of(src), b"string" | b"bytes");
     (text && fields.next().is_none()).then_some(f.number)
+}
+
+/// The first declaration whose parameter is not a message the document
+/// declares. A record is a message, and every body reads one: a parameter of
+/// another type would seal a body no stage can run. `author` and `graph` both
+/// check it.
+fn parameters_refused(
+    out: &mut [u8],
+    arena: &PlanArena,
+    doc: &Doc,
+    src: &[u8],
+) -> Option<(usize, i32)> {
+    let declared =
+        |ty: Span| (0..doc.n_messages).any(|i| arena.messages[i].name.of(src) == ty.of(src));
+    let refuse = |out: &mut [u8], what: &[u8], name: Span, ty: Span| {
+        let mut p = append(out, 0, b"error: ");
+        p = append(out, p, what);
+        p = append(out, p, b" '");
+        p = append(out, p, name.of(src));
+        p = append(out, p, b"' reads ");
+        p = append(out, p, ty.of(src));
+        p = append(
+            out,
+            p,
+            b"; a parameter is a message the document declares\n",
+        );
+        Some((p, 1))
+    };
+    for f in (0..doc.n_expressions).map(|i| arena.expressions[i]) {
+        if !declared(f.param_type) {
+            return refuse(out, b"expression", f.name, f.param_type);
+        }
+    }
+    for f in (0..doc.n_transformations).map(|i| arena.transformations[i]) {
+        if !declared(f.param_type) {
+            return refuse(out, b"transformation", f.name, f.param_type);
+        }
+    }
+    for d in (0..doc.n_decisions).map(|i| arena.decisions[i]) {
+        if !declared(d.input_type) {
+            return refuse(out, b"decision", d.name, d.input_type);
+        }
+    }
+    for a in (0..doc.n_aggregations).map(|i| arena.aggregations[i]) {
+        if !declared(a.input_type) {
+            return refuse(out, b"aggregation", a.name, a.input_type);
+        }
+    }
+    for m in (0..doc.n_maps).map(|i| arena.maps[i]) {
+        if !declared(m.param_type) {
+            return refuse(out, b"map", m.name, m.param_type);
+        }
+    }
+    for pl in (0..doc.n_pipelines).map(|i| arena.pipelines[i]) {
+        if !declared(pl.input_type) {
+            return refuse(out, b"pipeline", pl.name, pl.input_type);
+        }
+    }
+    None
 }
 
 /// The first contract of the document that cannot be sealed: more operations
@@ -2287,6 +2429,9 @@ fn author_with_refs(
         }
     };
 
+    if let Some(refusal) = parameters_refused(&mut *st_out, &*arena, &doc, src) {
+        return refusal;
+    }
     let Ok(slen) = plan_schema_text(src, &doc, arena, &mut *st_prog) else {
         return (append(&mut *st_out, 0, b"error: schema too large\n"), 1);
     };
@@ -2376,9 +2521,15 @@ fn author_with_refs(
                 )
             }
         };
-        if let Some(f) = scratch_over(&code[..clen]) {
+        if let Some(f) = scratch_over(&code[..clen], STAGE_SCRATCH_HOST) {
             return (
-                scratch_refused(&mut *st_out, d.name.of(src), b"the body", f),
+                scratch_refused(
+                    &mut *st_out,
+                    d.name.of(src),
+                    b"the body",
+                    f,
+                    STAGE_SCRATCH_HOST,
+                ),
                 1,
             );
         }
@@ -2525,6 +2676,18 @@ fn author_with_refs(
                 )
             }
         };
+        if let Some(f) = scratch_over(&code[..clen], STAGE_SCRATCH_HOST) {
+            return (
+                scratch_refused(
+                    &mut *st_out,
+                    d.name.of(src),
+                    b"the predicate",
+                    f,
+                    STAGE_SCRATCH_HOST,
+                ),
+                1,
+            );
+        }
         let header = HeaderSpec {
             package: pkg,
             symbol: d.name.of(src),
@@ -2606,13 +2769,19 @@ fn author_with_refs(
                     );
                 }
             }
-            if let Some(f) = scratch_over(in_pool(pool, wcode[k])) {
+            if let Some(f) = scratch_over(in_pool(pool, wcode[k]), STAGE_SCRATCH_HOST) {
                 let mut what = [0u8; 24];
                 let q = append(&mut what, 0, b"rule ");
                 let q = append_u32(&mut what, q, k as u32);
                 let q = append(&mut what, q, b" when");
                 return (
-                    scratch_refused(&mut *st_out, d.name.of(src), &what[..q], f),
+                    scratch_refused(
+                        &mut *st_out,
+                        d.name.of(src),
+                        &what[..q],
+                        f,
+                        STAGE_SCRATCH_HOST,
+                    ),
                     1,
                 );
             }
@@ -2639,13 +2808,19 @@ fn author_with_refs(
                     );
                 }
             }
-            if let Some(f) = scratch_over(in_pool(pool, ocode[k])) {
+            if let Some(f) = scratch_over(in_pool(pool, ocode[k]), STAGE_SCRATCH_HOST) {
                 let mut what = [0u8; 24];
                 let q = append(&mut what, 0, b"rule ");
                 let q = append_u32(&mut what, q, k as u32);
                 let q = append(&mut what, q, b" result");
                 return (
-                    scratch_refused(&mut *st_out, d.name.of(src), &what[..q], f),
+                    scratch_refused(
+                        &mut *st_out,
+                        d.name.of(src),
+                        &what[..q],
+                        f,
+                        STAGE_SCRATCH_HOST,
+                    ),
                     1,
                 );
             }
@@ -2674,9 +2849,15 @@ fn author_with_refs(
             }
         };
         let dcode = in_pool(pool, (used, dlen));
-        if let Some(f) = scratch_over(dcode) {
+        if let Some(f) = scratch_over(dcode, STAGE_SCRATCH_HOST) {
             return (
-                scratch_refused(&mut *st_out, d.name.of(src), b"the default", f),
+                scratch_refused(
+                    &mut *st_out,
+                    d.name.of(src),
+                    b"the default",
+                    f,
+                    STAGE_SCRATCH_HOST,
+                ),
                 1,
             );
         }
@@ -3039,6 +3220,33 @@ fn author_with_refs(
             }
         };
 
+        // A program whose literals alone pass its arena can never finish:
+        // the key, time, selectors and filters share `AGG_EVENT_SCRATCH` on
+        // every target, and the emit has the largest target's answer arena.
+        let event_progs = [kcode, tcode]
+            .into_iter()
+            .chain(scode.into_iter().take(ag.n_ops as usize))
+            .chain(fcode.into_iter().take(ag.n_ops as usize));
+        for (i, span) in event_progs.enumerate() {
+            if let Some(f) = scratch_over(in_pool(pool, span), AGG_EVENT_SCRATCH) {
+                let part = match i {
+                    0 => 0,
+                    1 => 1,
+                    _ => 3,
+                };
+                let name = ag.name.of(src);
+                return (
+                    agg_scratch_refused(&mut *st_out, name, part, f, AGG_EVENT_SCRATCH),
+                    1,
+                );
+            }
+        }
+        let emit_cap = agg_emit_scratch_for(CLASS_HOST);
+        if let Some(f) = scratch_over(in_pool(pool, (used, eclen)), emit_cap) {
+            let name = ag.name.of(src);
+            return (agg_scratch_refused(&mut *st_out, name, 2, f, emit_cap), 1);
+        }
+
         let mut ops = [OperatorSpec {
             name: b"",
             kind: OP_COUNT,
@@ -3386,6 +3594,9 @@ pub fn plan_graph_stages<'a>(
         return Err((p, 1));
     };
 
+    if let Some(refusal) = parameters_refused(&mut *st_out, &*arena, &doc, src) {
+        return Err(refusal);
+    }
     if let Some(refusal) = contracts_refused(&mut *st_out, &*arena, &doc, src) {
         return Err(refusal);
     }
@@ -3656,11 +3867,18 @@ pub fn plan_graph_stages<'a>(
                 d.default.of(src),
                 &mut st_cont[used..],
                 &mut *st_code,
+                stage_scratch_cap_for(target_class_of(target)),
             ) {
                 Ok(v) => v,
                 Err(RegError::Scratch(f)) => {
                     return Err((
-                        scratch_refused(&mut *st_out, target_name, b"a branch", f),
+                        scratch_refused(
+                            &mut *st_out,
+                            target_name,
+                            b"a branch",
+                            f,
+                            stage_scratch_cap_for(target_class_of(target)),
+                        ),
                         1,
                     ));
                 }
@@ -3784,6 +4002,35 @@ pub fn plan_graph_stages<'a>(
             *r = begins[t] as u8;
         }
     }
+    // Each program against its arena on this target, not on the machine
+    // compiling it: one that cannot finish there would be refused at load. A
+    // decision was checked as it compiled.
+    let class = target_class_of(target);
+    let cap = stage_scratch_cap_for(class);
+    for i in 0..n_stages {
+        let (off, len) = spans[i];
+        let bytes = &st_cont[off..off + len];
+        let name = arena.stages[pipe.first_stage as usize + owner[i]]
+            .name
+            .of(src);
+        let over = match kinds[i] {
+            STAGE_KIND_COMPUTE | STAGE_KIND_GUARD => ir_floor_over(bytes, &mut *st_code, cap),
+            STAGE_KIND_MAP => bytes
+                .get(MAP_HEADER + 6..)
+                .and_then(|code| scratch_over(code, cap)),
+            AGGREGATION => {
+                if let Some((part, f, c)) = agg_floor_over(bytes, &mut *st_code, class) {
+                    return Err((agg_scratch_refused(&mut *st_out, name, part, f, c), 1));
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(f) = over {
+            return Err((scratch_refused(&mut *st_out, name, b"a program", f, cap), 1));
+        }
+    }
+
     let cont: &'a [u8] = st_cont;
     for i in 0..n_stages {
         let (off, len) = spans[i];
@@ -3819,8 +4066,9 @@ pub fn plan_graph_stages<'a>(
 }
 
 /// Build a deployment GRAPH from a `.plan`: parse it, resolve the named pipeline
-/// to its graph stages, and emit the graph. Flat over caller buffers so the host
-/// harness drives it directly.
+/// to its graph stages, and emit the graph for `profile`: its programs checked
+/// against `profile.target`, its shape as `profile` says. Flat over caller
+/// buffers so the host harness drives it directly.
 #[allow(
     clippy::too_many_arguments,
     reason = "the CLI State buffers, passed explicitly so the core stays a flat function (`graph_document`)"
@@ -3834,7 +4082,7 @@ pub fn graph_document(
     st_scratch: &mut [u8],
     st_out: &mut [u8],
     pipeline: &[u8],
-    target: &[u8],
+    profile: &TargetProfile,
     bindings: &[ResourceBinding],
     plan: Option<&[u8; 32]>,
 ) -> (usize, i32) {
@@ -3848,21 +4096,16 @@ pub fn graph_document(
         &mut *st_scratch,
         &mut *st_out,
         pipeline,
-        target,
+        profile.target,
         Some(bindings),
         &mut low,
     ) {
         return refusal;
     }
-    let profile = if target == b"linux" {
-        TargetProfile::host()
-    } else {
-        TargetProfile::embedded(target)
-    };
     match lower_pipeline_with(
         &low.stages[..low.n],
         &low.routes[..low.n],
-        &profile,
+        profile,
         1000,
         plan,
         &mut *st_out,
@@ -3892,7 +4135,7 @@ pub fn graph_document_sealed(
     st_pool: &mut CodePool,
     st_out: &mut [u8],
     pipeline: &[u8],
-    target: &[u8],
+    profile: &TargetProfile,
     bindings: &[ResourceBinding],
 ) -> (usize, i32) {
     // `graph` holds what it prints to `BIN_BUF`.
@@ -3906,7 +4149,7 @@ pub fn graph_document_sealed(
         st_scratch,
         st_out,
         pipeline,
-        target,
+        profile,
         bindings,
         None,
     );
@@ -3928,7 +4171,7 @@ pub fn graph_document_sealed(
         st_scratch,
         st_out,
         pipeline,
-        target,
+        profile,
         bindings,
         Some(&digest),
     )

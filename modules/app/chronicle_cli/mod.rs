@@ -190,6 +190,7 @@ use tc::{
     SlotVerifier,
     Stage,
     StageSource,
+    TargetProfile,
     TransformationSpec,
     Value,
     VerifyError,
@@ -383,8 +384,9 @@ fn cmd_help(out: &mut [u8]) -> usize {
           \x20 chronicle digest <hex>                 sha256 content digest (version identity)\n\
           \x20 chronicle author <plan_hex>            compile a .plan document to sealed artefacts\n\
           \x20 chronicle parse <plan_hex>             parse a .plan document\n\
-          \x20 chronicle graph <plan_hex> <pipeline> [target] [bindings]\n\
-          \x20                                        lower a pipeline to runnable graph YAML\n\
+          \x20 chronicle graph <plan_hex> <pipeline> <target> [bindings] [--stdio]\n\
+          \x20                                        lower a pipeline to graph YAML; --stdio wires\n\
+          \x20                                        its ends to standard input and output\n\
           \x20 chronicle compile-source <schema> <param> <type> <source>\n\
           \x20                                        type-check source at runtime -> ir hex\n\
           \x20 chronicle compile-stages <schema> <param> <type> <source>...\n\
@@ -496,11 +498,14 @@ fn cmd_decision(s: &mut Work, arec: &[u8], argv: &[(usize, usize)], argc: usize)
             p = append(&mut s.out, p, b" is not valid IR hex or failed to lower\n");
             return (p, 1);
         };
-        if let Some(f) = scratch_over(&s.code[..clen]) {
+        if let Some(f) = scratch_over(&s.code[..clen], STAGE_SCRATCH_CAP) {
             let mut what = [0u8; 16];
             let q = append(&mut what, 0, b"program ");
             let q = append_u32(&mut what, q, k as u32);
-            return (scratch_refused(&mut s.out, b"decision", &what[..q], f), 1);
+            return (
+                scratch_refused(&mut s.out, b"decision", &what[..q], f, STAGE_SCRATCH_CAP),
+                1,
+            );
         }
         if !put_prog(&mut s.cont, &mut w, &s.code[..clen], cost) {
             return (append(&mut s.out, 0, b"error: container too large\n"), 1);
@@ -1230,16 +1235,17 @@ fn cmd_compile_stages(
     }
 }
 
-/// `graph <plan_hex> <pipeline> [target]`: lower a document's pipeline all the
-/// way to the fluxor graph YAML a runtime boots.
+/// `graph <plan_hex> <pipeline> <target> [bindings] [--stdio]`: lower a
+/// document's pipeline all the way to the fluxor graph YAML a runtime boots.
 ///
 /// This is the last hop of authoring: parse the document, compile each stage's
 /// body against the document's own schema, pack the results into the params a
 /// module loads, and emit the graph.
 ///
-/// `target` defaults to the EMBEDDED profile, because a node authoring a graph is
-/// almost always authoring it for a node — the host-`cli` bracketing would make
-/// the result un-embeddable. Pass `linux` for the host profile.
+/// `target` is the fluxor target the graph runs on, and the one its programs
+/// are checked against. The graph's shape is separate: its chain's ends are
+/// left open for a surrounding graph to wire, or with `stdio` wired to the
+/// platform's standard input and output.
 ///
 /// An `Effect` stage is resolved from the deployment's `bindings` argument: a
 /// connector binding names an endpoint and credentials that exist nowhere in
@@ -1251,6 +1257,7 @@ fn cmd_graph(
     pipeline: &[u8],
     target: &[u8],
     bindings_spec: &[u8],
+    stdio: bool,
 ) -> (usize, i32) {
     let Some(n) = hex_decode(hex, &mut s.ir) else {
         return (append(&mut s.out, 0, b"error: not valid hex\n"), 1);
@@ -1286,7 +1293,7 @@ fn cmd_graph(
         &mut s.u_codepool,
         &mut s.out,
         pipeline,
-        target,
+        &TargetProfile::new(target, stdio),
         &binds[..nb],
     )
 }
@@ -2474,32 +2481,38 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                     } else if sub == b"compile-stages" {
                         cmd_compile_stages(s, arec, &argv, argc)
                     } else if sub == b"graph" {
-                        if argc >= 3 {
-                            let (a, b) = argv[1];
-                            let (c, d) = argv[2];
-                            // Target is optional; embedded `bcm2712` is the default,
-                            // since a node authoring a graph authors it for a node.
-                            let target = if argc >= 4 {
-                                let (e, f) = argv[3];
-                                &arec[e..f]
-                            } else {
-                                b"bcm2712".as_slice()
-                            };
-                            // argv[4]: the deployment's bindings, optional — a
-                            // document with no `effect` needs none.
-                            let bindings = if argc >= 5 {
-                                let (g, h) = argv[4];
+                        // `--stdio` may stand anywhere after the command; the
+                        // rest are positional: plan, pipeline, target, and the
+                        // deployment's bindings, which a document with no
+                        // `effect` does not need.
+                        let mut stdio = false;
+                        let mut pos = [(0usize, 0usize); 4];
+                        let mut np = 0;
+                        for &(a, b) in argv.iter().take(argc).skip(1) {
+                            if &arec[a..b] == b"--stdio" {
+                                stdio = true;
+                            } else if np < pos.len() {
+                                pos[np] = (a, b);
+                                np += 1;
+                            }
+                        }
+                        if np >= 3 {
+                            let (a, b) = pos[0];
+                            let (c, d) = pos[1];
+                            let (e, f) = pos[2];
+                            let bindings = if np >= 4 {
+                                let (g, h) = pos[3];
                                 &arec[g..h]
                             } else {
                                 b"".as_slice()
                             };
-                            cmd_graph(s, &arec[a..b], &arec[c..d], target, bindings)
+                            cmd_graph(s, &arec[a..b], &arec[c..d], &arec[e..f], bindings, stdio)
                         } else {
                             (
                                 append(
                                     &mut s.out,
                                     0,
-                                    b"error: graph needs <plan_hex> <pipeline> [target]\n",
+                                    b"error: graph needs <plan_hex> <pipeline> <target> [bindings] [--stdio]\n",
                                 ),
                                 1,
                             )

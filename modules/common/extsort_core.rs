@@ -62,7 +62,7 @@ pub const EXT_MAX_RUNS: usize = 64;
 /// Longest normalised key.
 pub const EXT_KEY_MAX: usize = 1024;
 
-// The relationships the gate checks (limit_register.md, Constraints).
+// The relationships the gate checks (limit-register.md, Constraints).
 const _: () = assert!(EXT_MAX_FANIN >= 2 && EXT_MAX_FANIN <= EXT_MAX_RUNS);
 const _: () = assert!(EXT_KEY_MAX <= u16::MAX as usize);
 

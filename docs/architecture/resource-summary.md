@@ -3,7 +3,7 @@
 Generated from the module manifests (`modules/app/*/manifest.toml`); do not edit
 it by hand. Compose-time admission reads these per-module declarations to decide
 whether a target can host a graph. The constants behind these capacities are
-in [`limit_register.md`](limit_register.md). Each engine emits the 14 baseline
+in [`limit-register.md`](limit-register.md). Each engine emits the 14 baseline
 accounting instruments plus its own, and the Instruments column counts both;
 `chronicle_cli` and `sensor_intake` declare themselves exempt from observability
 and leave it blank.
@@ -63,6 +63,7 @@ module does not declare that target.
 | pipeline | 279,936 | 145,664 | 29,760 |
 | sensor_intake | 320 | 256 | 256 |
 
-State arena for reference: rp2040 64 KiB, rp2350 240 KiB, bcm2712 960 MiB.
-A deployment may declare a lower capacity for itself, in which case the
-lower of the two binds at load.
+## Related documentation
+
+- [limit-register.md](limit-register.md): the constants behind these capacities, and what happens at each
+- [engines.md](engines.md): what each engine module does

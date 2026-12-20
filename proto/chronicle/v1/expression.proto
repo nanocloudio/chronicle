@@ -10,7 +10,7 @@
 //
 // The environment is fixed by the VM, not chosen per artefact: numbers are
 // integers, strings compare and index byte for byte, and the builtin surface is
-// the pinned one in docs/bytecode_policy.md. The header's capability
+// the pinned one in docs/architecture/bytecode.md. The header's capability
 // (`expression.cel.strict.v1`) names that environment.
 syntax = "proto3";
 

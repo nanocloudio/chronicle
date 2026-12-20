@@ -45,7 +45,7 @@ pub enum RegError {
     /// More stages or rules than the container's one-byte count allows.
     TooManyItems,
     /// A decision branch builds this many bytes of strings on any record
-    /// ([`scratch_floor`]), past [`STAGE_SCRATCH_CAP`]: it could never
+    /// ([`scratch_floor`]), past the target's stage arena: it could never
     /// complete in an engine, so it is refused when it is compiled.
     Scratch(usize),
 }
@@ -209,6 +209,10 @@ pub fn compile_pipeline_ir_param(
 /// The decision module runs bytecode rather than lowering IR at load, so each
 /// sub-program is lowered here. The cost bound comes from the lowerer, not from
 /// the caller — it is re-derived, never trusted.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "no allocator: the sources, the buffer and the target's arena are all explicit"
+)]
 fn compile_bytecode(
     schema: &[u8],
     source: &[u8],
@@ -217,6 +221,7 @@ fn compile_bytecode(
     want: Want,
     scratch: &mut [u8],
     used: &mut usize,
+    cap: usize,
 ) -> Result<(usize, usize, u64, CTy), RegError> {
     // The IR is built at the far end of the free space and lowered back into the
     // near end, so only the bytecode is retained.
@@ -241,7 +246,7 @@ fn compile_bytecode(
     let dst = lo.get_mut(*used..).ok_or(RegError::Capacity)?;
     let (bn, cost) = lower_flat(ir, dst).map_err(RegError::Lower)?;
     let floor = scratch_floor(dst.get(..bn).ok_or(RegError::Capacity)?);
-    if floor > STAGE_SCRATCH_CAP {
+    if floor > cap {
         return Err(RegError::Scratch(floor));
     }
     let off = *used;
@@ -268,6 +273,7 @@ pub fn compile_decision(
     default: &[u8],
     out: &mut [u8],
     scratch: &mut [u8],
+    cap: usize,
 ) -> Result<usize, RegError> {
     if rules.len() > MAX_ITEMS {
         return Err(RegError::TooManyItems);
@@ -278,7 +284,7 @@ pub fn compile_decision(
 
     let mut compile = |source: &[u8], want: Want, item: usize| {
         compile_bytecode(
-            schema, source, param_name, input_type, want, scratch, &mut used,
+            schema, source, param_name, input_type, want, scratch, &mut used, cap,
         )
         .map_err(|e| e.at_item(item))
     };
@@ -347,6 +353,7 @@ pub fn compile_decision_param(
         default,
         container,
         scratch,
+        STAGE_SCRATCH_CAP,
     )?;
     hex_encode(container.get(..n).ok_or(RegError::Capacity)?, out).ok_or(RegError::Capacity)
 }

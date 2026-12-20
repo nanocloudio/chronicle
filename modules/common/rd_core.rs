@@ -5,7 +5,7 @@
 // values; the message-construction opcodes (SET_FIELD / FINISH_MSG from
 // vm_core.rs) assemble a record. It frames messages; it does not speak
 // protocols — handshakes and reply-dependent state are out of scope (see
-// docs/guides/wire-codec.md).
+// docs/guides/codecs.md).
 
 /// Byte-read opcodes (0x70+, disjoint from the value/message/serialize opcodes).
 pub mod rd {

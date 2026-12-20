@@ -162,6 +162,15 @@ pub const AGG_KEY_CAP: usize = 48;
 /// Bytes of strings an aggregation's key, event time, or an operator's selector
 /// or filter may build for one event.
 pub const AGG_EVENT_SCRATCH: usize = 128;
+/// The strings an aggregation's `emit` may build on `class`: what its engine
+/// declares as `EMIT_SCRATCH` there.
+pub const fn agg_emit_scratch_for(class: u8) -> usize {
+    if class == CLASS_HOST {
+        2 * agg_frame_max_for(class)
+    } else {
+        agg_frame_max_for(class)
+    }
+}
 /// Buckets of an aggregation's refusal record.
 pub const AGG_REFUSED_BUCKETS: usize = 8;
 /// The largest checkpoint an instance takes or resumes from. One record, and
@@ -177,10 +186,10 @@ pub const AGG_CKPT_GLOBAL_BYTES: usize = 3 + 8 + 8 + 7 * 4 + 8 * AGG_REFUSED_BUC
 /// count.
 pub const AGG_CKPT_LANE_BYTES: usize = 1 + 1 + 2 + AGG_KEY_CAP + 8 + 1;
 /// One pane's, with `accs` accumulators and `values` collection values in use:
-/// whether it is final, its start, the accumulator count, the events since it
-/// last emitted, and the value count.
+/// its slot, whether it is final, its start, the accumulator count, the events
+/// since it last emitted, and the value count.
 pub const fn agg_ckpt_pane_bytes(accs: usize, values: usize) -> usize {
-    1 + 8 + 1 + 4 + 1 + 16 * accs + 8 * values
+    1 + 1 + 8 + 1 + 4 + 1 + 16 * accs + 8 * values
 }
 
 /// The most bytes one lane of a tumbling or sliding window checkpoints: every
@@ -254,7 +263,7 @@ pub const STAGE_KIND_DECISION: u8 = 1;
 /// The stage's `code` is a MAP container: a predicate applied to every
 /// element of a repeated field, bounded by a declared maximum, the verdicts
 /// counted into the record. The iteration is the driver's and declarative;
-/// the per-element logic is ordinary expression bytecode (bytecode_policy.md,
+/// the per-element logic is ordinary expression bytecode (docs/architecture/bytecode.md,
 /// "constrained artefact kinds").
 pub const STAGE_KIND_MAP: u8 = 2;
 /// The stage's `code` is a GUARD: a bool program over the record. True passes
@@ -517,6 +526,33 @@ pub fn frame_len(data: &[u8]) -> Option<usize> {
     }
 }
 
+/// `frame` without any field numbered `number`, written to `out`: the other
+/// fields' bytes in their order, under a count that matches. `None` when the
+/// frame is truncated or `out` is too small. A requester sends a record this
+/// way so its carry never reaches the provider.
+pub fn frame_without(frame: &[u8], number: u8, out: &mut [u8]) -> Option<usize> {
+    frame_len(frame)?;
+    if out.is_empty() {
+        return None;
+    }
+    let mut kept = 0u8;
+    let mut w = 1usize;
+    let mut off = 1usize;
+    for _ in 0..frame[0] {
+        let len = u16::from_le_bytes([frame[off + 2], frame[off + 3]]) as usize;
+        let next = off + 4 + len;
+        if frame[off] != number {
+            let dst = out.get_mut(w..w + (next - off))?;
+            dst.copy_from_slice(frame.get(off..next)?);
+            w += next - off;
+            kept += 1;
+        }
+        off = next;
+    }
+    out[0] = kept;
+    Some(w)
+}
+
 /// The reserved field a record's CARRIED CONTEXT rides in: a nested message
 /// (its own frame, as bytes) that comes back unchanged on the record made from
 /// an effect's answer, so a request built before an effect and the answer
@@ -643,10 +679,25 @@ pub fn encode_frame_scratch(
 /// gives a module at least 64 KiB of stack, an isolated 32-bit RP core 2 KiB,
 /// where 512 B is what fits beside the field tables.
 pub const STAGE_SCRATCH_CAP: usize = if cfg!(target_pointer_width = "64") {
-    12288
+    STAGE_SCRATCH_HOST
 } else {
-    512
+    STAGE_SCRATCH_RP
 };
+/// [`STAGE_SCRATCH_CAP`] on a 64-bit core (every host-class target).
+pub const STAGE_SCRATCH_HOST: usize = 12288;
+/// [`STAGE_SCRATCH_CAP`] on a 32-bit RP core (the tiny and small classes).
+pub const STAGE_SCRATCH_RP: usize = 512;
+
+/// The stage scratch arena of a target of `class`: what an engine built for
+/// it declares as [`STAGE_SCRATCH_CAP`]. A compile for a target checks against
+/// this, not against the arena of the machine doing the compiling.
+pub const fn stage_scratch_cap_for(class: u8) -> usize {
+    if class == CLASS_HOST {
+        STAGE_SCRATCH_HOST
+    } else {
+        STAGE_SCRATCH_RP
+    }
+}
 
 /// [`scan_code`] plus the scratch floor: a program that builds at least
 /// [`STAGE_SCRATCH_CAP`] bytes whatever its record holds (literals, and what

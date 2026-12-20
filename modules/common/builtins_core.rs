@@ -5,7 +5,7 @@
 // THE SURFACE IS PINNED, NOT INVENTED. Functions are the ASCII/byte-scoped
 // subset of CEL's standard library and its versioned extension libraries
 // (`cel-go/ext`): `strings` (ext version 3), `math` (integer subset),
-// `encoders`. `docs/bytecode_policy.md` carries the pinned table including
+// `encoders`. `docs/architecture/bytecode.md` carries the pinned table including
 // every deviation; the load-bearing ones, stated once here:
 //
 //   * indices and sizes are BYTE offsets, not code points — identical to CEL

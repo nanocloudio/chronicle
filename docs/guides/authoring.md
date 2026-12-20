@@ -71,12 +71,15 @@ plan commerce.process_order {
 ```
 
 A pipeline names no retry, timeout, compensation or commit point. Those belong
-to the provider that owns each effect (see
-[where retries belong](../architecture/model.md#where-retries-belong)): an effect is done when its
-provider answers it. A provider that accepts records declares
+to the provider that owns each effect (see [where retries
+belong](../architecture/model.md#where-retries-belong)): an effect is done when
+its provider answers it. A provider that accepts records declares
 `stream.ordered_ack.sink`, and its `ack` fact says whether its acknowledgement
-means the record is durable or only handed on. Delivery to an effect is at least once (a requester re-sends what was
-open when its provider's link drops), so make effects idempotent or keyed.
+means the record is durable or only handed on. Delivery to an effect is at least
+once (a requester re-sends what was open when its provider's link drops), so
+make effects idempotent or keyed.
+
+Source: `modules/common/plan_core.rs`, `modules/common/author_core.rs`.
 
 ## Grammar
 
@@ -134,9 +137,9 @@ The grammar does not show how often a clause may appear. The parser requires:
 
 `author` and `graph` then refuse two shapes the grammar admits: a `call` with
 more than one argument (`a call takes exactly one argument`), and a `call` to an
-`expression`, since a stage calls a transformation, map, decision or aggregation.
-An `effect` names a resource the document declares (`effect 's' names resource
-'r', which the document does not declare` otherwise).
+`expression`, since a stage calls a transformation, map, decision or
+aggregation. An `effect` names a resource the document declares (`effect 's'
+names resource 'r', which the document does not declare` otherwise).
 
 A pipeline is a straight line. The first stage reads the pipeline's parameter,
 each later stage reads the stage before it, and `return` names the last one,
@@ -149,8 +152,8 @@ shape, and check the types along the line:
 - a stage is handed the type it reads, its target's input type or the request
   type of an effect's operation (`stage 'o' reads a t.Other, and 'd' is a
   t.In`);
-- the last stage yields the pipeline's result type (`pipeline 'process' yields
-  a t.In, and returns 'n', a t.Other`).
+- the last stage yields the pipeline's result type (`pipeline 'process' yields a
+  t.In, and returns 'n', a t.Other`).
 
 A stage yields its target's output type, and an effect its operation's response
 type. A value a later stage needs travels in the records between: give the
@@ -164,27 +167,28 @@ matters.
 An effect's `@name` is a plain identifier, so give a resource that a pipeline
 asks a name without dots. A dotted one can only be declared.
 
-An operation's second word is
-the exchange method it asks: `PUBLISH`, an HTTP method that asks a call
-(`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` or `OPTIONS`; `CONNECT` opens
-a session and is refused), or `CALL`, a call that names no method, which is
-what a database client takes. An import's digest
-is 64 lowercase hex digits (`expected `sha256:` and 64 lowercase hex digits`
+An operation's second word is the exchange method it asks: `PUBLISH`, an HTTP
+method that asks a call (`GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE` or
+`OPTIONS`; `CONNECT` opens a session and is refused), or `CALL`, a call that
+names no method, which is what a database client takes. An import's digest is 64
+lowercase hex digits (`expected `sha256:` and 64 lowercase hex digits`
 otherwise).
 
 A sliding window's step is at most its size, so no instant lies outside every
-window (`a sliding window's step is at most its size`). How many steps a
-window may span is the pane budget below, checked for the target.
+window (`a sliding window's step is at most its size`). How many steps a window
+may span is the pane budget below, checked for the target.
 
 A missing clause is `a required clause is missing`. The types `double` and
 `float` are refused (`unsupported type (no double/float scalar)`), and a
 declaration the grammar does not name is `unknown declaration` at its line and
 column.
 
+Source: `modules/common/plan_core.rs`.
+
 ## Types
 
-A body is checked against the types its document declares, and one that does
-not fit is refused with its place (`it is string where int is wanted for field
+A body is checked against the types its document declares, and one that does not
+fit is refused with its place (`it is string where int is wanted for field
 'total' at line 12 column 20`):
 
 - a field takes a value of its declared type, and an `expression` or a
@@ -199,22 +203,28 @@ not fit is refused with its place (`it is string where int is wanted for field
 A `uint` past the largest `int` cannot cross a record, whose integers are
 signed.
 
+Source: `modules/common/celc_core.rs`.
+
 ## Decisions
 
 A decision's rules take precedence in declaration order: the first whose `when`
-holds wins.
+holds wins, and the default answers when none does. A `when` that is unknown or
+faults stops the decision, as the next section describes. A result with no
+fields is no output, so a rule drops a record by constructing nothing.
+[Semantics](../architecture/semantics.md#65-decision) gives every outcome and
+the counter it is counted in.
 
 ## Absence, faults and `&&` / `||`
 
 An expression meets two kinds of trouble at run time, and `&&` / `||` resolve
 both the way CEL does: commutatively, whichever side it is on.
 
-- Absence. A field the record does not carry is *unknown*, and so is
-  anything computed from it (a comparison, arithmetic, a builtin). `has(x)`
-  asks about presence without being undone by it.
+- Absence. A field the record does not carry is *unknown*, and so is anything
+  computed from it (a comparison, arithmetic, a builtin). `has(x)` asks about
+  presence without being undone by it.
 - Faults. Integer division or remainder by zero, a result outside `int`
-  (overflow), a value of the wrong type, selecting into something that is not
-  a message.
+  (overflow), a value of the wrong type, selecting into something that is not a
+  message.
 
 `false && e` is `false` and `true || e` is `true` whatever `e` is (unknown or
 faulted), and so are `e && false` and `e || true`. So a guard protects what it
@@ -228,45 +238,47 @@ b.rate == 0 || b.used / b.rate < 5
 
 When the other side does not decide, the result is unknown if either side is
 unknown (unknowns take precedence over faults), otherwise the fault (the left
-operand's when both fault). A decision whose `when` ends unknown or faulted decides
-nothing: it fails closed, with its reason (an absent field, or the fault), and no
-later rule and no default fires. A fault anywhere else (under an arithmetic or comparison
-operator with no `&&` / `||` above it, in a constructed field, in a `cel.bind`
-value) is raised where it happens, unchanged.
+operand's when both fault). A decision whose `when` ends unknown or faulted
+decides nothing: it fails closed, with its reason (an absent field, or the
+fault), and no later rule and no default fires. A fault anywhere else (under an
+arithmetic or comparison operator with no `&&` / `||` above it, in a constructed
+field, in a `cel.bind` value) is raised where it happens, unchanged.
 
 Both operands are evaluated: there is no branching in the VM, so a guarded side
-still costs its instructions (within the program's derived cost bound); it
-just cannot fail the expression. The VM carries a fault on the stack slot it would have filled until an `&&` /
-`||` absorbs it or it reaches the result.
+still costs its instructions (within the program's derived cost bound); it just
+cannot fail the expression.
+[Semantics](../architecture/semantics.md#45----and-has) gives the full tables.
+
+Source: `modules/common/vm_core.rs`.
 
 ## Strings a decision builds
 
 A string a program reads (a field, a literal, a `substring`, a `trim`) is
-borrowed where it lies. A string it *builds* is written into the stage's
-scratch arena: `+`, `lowerAscii` / `upperAscii`, `replace`, `reverse`,
-`base64`, and every nested message a construction packs (`ctx: Ctx{ … }`
-becomes one frame field, so it copies what it packs). The arena is
-`STAGE_SCRATCH_CAP`: 12288 B on a 64-bit core (three 4096-byte records), and
-512 B on a 32-bit one, where it shares a 2 KiB stack. It is the same arena in
-the `decision` module, in a pipeline's decision stage, and in `chronicle decide`,
-so a dry run and the module agree on what fits.
+borrowed where it lies. A string it *builds* is written into the stage's scratch
+arena: `+`, `lowerAscii` / `upperAscii`, `replace`, `reverse`, `base64`, and
+every nested message a construction packs (`ctx: Ctx{ … }` becomes one frame
+field, so it copies what it packs). The arena is `STAGE_SCRATCH_CAP`: 12288 B on
+a host target (three 4096-byte records), and 512 B on a small or tiny one, where
+it shares a 2 KiB stack. It is the same arena in the `decision` module, in a
+pipeline's decision stage, and in `chronicle decide`, so a dry run and the
+module agree on what fits.
 
 What a run spends:
 
-- A chain of `+` costs its result once. `"{\"items\":[" + doc + "]}"`
-  writes the opening, the document and the close once each: every `+` whose
-  left side is the string the previous `+` built extends it in place. A `+`
-  whose left side is something else (a field, a literal, an older built
-  string) copies that side.
-- A predicate's strings are handed back once it has answered. Every arm's
-  `when` up to the one that matches is evaluated, and none of what they built
-  stays under the result, so concatenating in many conditions costs only the
-  largest of them.
-- A nested message copies its fields once more. A kilobyte document inside
-  a context message costs about two kilobytes; inside a context inside a
-  context, three.
+- A chain of `+` costs its result once. `"{\"items\":[" + doc + "]}"` writes the
+  opening, the document and the close once each: every `+` whose left side is
+  the string the previous `+` built extends it in place. A `+` whose left side
+  is something else (a field, a literal, an older built string) copies that
+  side.
+- A predicate's strings are handed back once it has answered. Every arm's `when`
+  up to the one that matches is evaluated, and none of what they built stays
+  under the result, so concatenating in many conditions costs only the largest
+  of them.
+- A nested message copies its fields once more. A kilobyte document inside a
+  context message costs about two kilobytes; inside a context inside a context,
+  three.
 
-So a result the size of a record (4096 B above `TINY`, the most a
+So a result the size of a record (4096 B above the tiny class, the most a
 `decision` module emits) fits with two levels of nesting around its strings.
 
 Running out is a named fault, never a clipped string:
@@ -276,20 +288,30 @@ Running out is a named fault, never a clipped string:
   <i>: scratch arena overflow: the strings this branch builds pass
   STAGE_SCRATCH_CAP`; `chronicle decide <decision_hex> <record_hex>` prints
   `error: decision failed at rule <i>: scratch arena overflow: …` for the same
-  record, and `chronicle eval` names a compute stage's overflow the same way.
-  A result that builds within the arena but encodes past one record is a
-  different bound, named as such: `error: result frame larger than a decision
-  instance's record (REC_BUF 4096 B)` (the module counts it in `errors_encode`).
-- Before any record, a branch whose literals alone pass the arena,
-  whatever the record holds and with every field taken as empty, can never
-  complete, so it is refused where it is written. `chronicle author` and
-  `chronicle graph` print `error: <decision>: rule <i> result builds at least
-  <N> B of strings on any record; a stage's scratch arena (STAGE_SCRATCH_CAP)
-  holds 12288 B` (`a branch` from `graph`, `program <k>` from `decision`), and
-  an engine handed such a container refuses it at load: `[decision] FAULT: a
-  branch builds more strings than STAGE_SCRATCH_CAP on any record`. This is a
-  floor, not an estimate of the record-dependent part: what a branch builds
-  from its fields is bounded by the record, and only a run can measure it.
+  record, and `chronicle eval` names a compute stage's overflow the same way. A
+  result that builds within the arena but encodes past one record is a different
+  bound, named as such: `error: result frame larger than a decision instance's
+  record (REC_BUF 4096 B)` (the module counts it in `errors_encode`). - Before
+  any record, a branch whose literals alone pass the arena, whatever the record
+  holds and with every field taken as empty, can never complete, so it is
+  refused where it is written. `chronicle author` and `chronicle graph` print
+  `error: <decision>: rule <i> result builds at least <N> B of strings on any
+  record; a stage's scratch arena (STAGE_SCRATCH_CAP) holds 12288 B` (`a branch`
+  from `graph`, `program <k>` from `decision`), and an engine handed such a
+  container refuses it at load: `[decision] FAULT: a branch builds more strings
+  than STAGE_SCRATCH_CAP on any record`. This is a floor, not an estimate of the
+  record-dependent part: what a branch builds from its fields is bounded by the
+  record, and only a run can measure it. - `author` holds every body to the
+  largest arena, since what it seals runs on any target. `graph` and the
+  `@plan_compiler` step hold each program to the arena of the target they
+  compile for, 512 B on a small or tiny target, whatever machine runs them:
+  `error: <stage>: a program builds at least <N> B of strings on any record; a
+  stage's scratch arena (STAGE_SCRATCH_CAP) holds 512 B`. An aggregation's key,
+  time, selectors and filters have 128 B each on every target, and its `emit`
+  the answer arena (`its arena holds <M> B`).
+
+Source: `modules/common/vm_core.rs`, `modules/common/author_core.rs`
+(`scratch_refused`).
 
 ## Guarantees
 
@@ -321,12 +343,12 @@ pipeline process(o: t.Order) -> t.Order {
 }
 ```
 
-A stage fails when its program faults, when a map stage meets more elements
-than its maximum, or when a guard does not hold. With an `else`, the pipeline
-continues at the stage it names, which is handed what the failed stage read,
-and runs on from there; without one, the record fails. A route is sealed with
-the pipeline (`Stage.on_failure`), and `author` and `graph` refuse one that
-cannot hold:
+A stage fails when its program faults, when a map stage meets more elements than
+its maximum, or when a guard does not hold. With an `else`, the pipeline
+continues at the stage it names, which is handed what the failed stage read, and
+runs on from there; without one, the record fails. A route is sealed with the
+pipeline (`Stage.on_failure`), and `author` and `graph` refuse one that cannot
+hold:
 
 - only a transformation or map stage takes one; a decision, an aggregation and
   an effect are each an instance of their own;
@@ -334,8 +356,8 @@ cannot hold:
 - no decision, aggregation or effect lies between the two, since a route is an
   index into one instance's stage table;
 - the stage routed to reads the type the failed stage read;
-- a transformation with `ensures` guards routes only where it yields the type
-  it reads, since a failing `ensures` hands the route what it read: the
+- a transformation with `ensures` guards routes only where it yields the type it
+  reads, since a failing `ensures` hands the route what it read: the
   transformation's output.
 
 `requires` and `ensures` name `expression`s of the same document that yield a
@@ -343,13 +365,16 @@ bool: each `requires` takes the transformation's input type, each `ensures` its
 output type. They are sealed as references to those Expressions, and lower to
 guard stages (kind `03`) before and after the transformation's stage, in its
 compute run. A guard that is false or unknown fails the call it guards, so it
-takes the call's route. examples/authoring/guarded_route.plan is the example
-above, and tools/e2e/guarded-route.sh runs it.
+takes the call's route. `examples/authoring/guarded_route.plan` holds the
+example above.
+
+Source: `modules/common/author_core.rs`, `modules/common/graph_lower_core.rs`.
 
 ## Resource contracts and imports
 
-A resource with a body is a contract: the operations an effect may ask of it, each with its exchange method and the
-types it carries. A body states at least one `operation`.
+A resource with a body is a contract: the operations an effect may ask of it,
+each with its exchange method and the types it carries. A body states at least
+one `operation`.
 
 ```
 import t.base @ sha256:5f0c7a3e1d2b4968a7c3e5f1d9b2a4c6e8f0a1b3c5d7e9f2a4b6c8d0e1f3a5b7;
@@ -364,22 +389,21 @@ pipeline process(o: t.Order) -> t.Order {
 }
 ```
 
-`author` seals the contract as a `ResourceContract` artefact, prints its
-digest beside the others, and the Plan references it. It refuses an effect that
-names no operation of the contract, an operation whose method is none of
-`PUBLISH`, `CALL` and an HTTP method asking a call, and an operation declared twice;
+`author` seals the contract as a `ResourceContract` artefact, prints its digest
+beside the others, and the Plan references it. It refuses an effect that names
+no operation of the contract, an operation whose method is none of `PUBLISH`,
+`CALL` and an HTTP method asking a call, and an operation declared twice;
 `graph` refuses the same. An effect needs a contract: on a resource declared
 without a body it is refused (`effect 's' asks resource 'store', which has no
 contract; declare its operations`).
 
 When `graph` binds the effect, a binding that leaves its method field empty
-takes the operation's method, and one that states a different method is
-refused.
+takes the operation's method, and one that states a different method is refused.
 
 An operation's request and response types are messages the document declares
 (`resource 'store' operation 'put' carries t.Nope, which the document does not
-declare` otherwise), and an effect hands its operation the request type (see
-the pipeline checks above).
+declare` otherwise), and an effect hands its operation the request type (see the
+pipeline checks above).
 
 ### Raw operations
 
@@ -398,8 +422,8 @@ whole answer becomes the response type's. Beside it a request type may declare
 only the carry (254), and a response type the carry and the status (253). Any
 other shape is refused (`resource 'orders_store' operation 'put' is raw, and
 commerce.Route does not declare exactly one string or bytes field as the body`).
-`graph` also refuses a raw operation for an rp2040, whose pipeline holds no
-program to read the answer with.
+`graph` also refuses a raw operation for a tiny-class target, whose pipeline
+holds no program to read the answer with.
 
 A plan that builds SQL takes care of three things:
 
@@ -413,22 +437,22 @@ A plan that builds SQL takes care of three things:
   same rows when it runs again. `INSERT OR REPLACE` is Lattice's form.
 
 `pg_client` answers the first column of each row, one row a line, so a query for
-several columns joins them in the SQL. tools/e2e/sql-store.sh runs
-examples/authoring/process_order.plan against Lattice's store.
+several columns joins them in the SQL. `examples/authoring/process_order.plan`
+is the example at the top of this guide.
 
-An `import` pins another plan by digest. The Plan records it in
-`dependencies`, and activation refuses the plan on a node that does not hold
-the plan it pins.
-examples/authoring/contract_store.plan is the example above, and
-tools/e2e/resource-contract.sh runs it.
+An `import` pins another plan by digest. The Plan records it in `dependencies`,
+and activation refuses the plan on a node that does not hold the plan it pins.
+`examples/authoring/contract_store.plan` holds the example above.
+
+Source: `modules/common/author_core.rs`, `modules/common/activation_core.rs`.
 
 ## Aggregation
 
 The Aggregation artefact (deterministic event-time state) is authored via an
 `aggregation { … }` block. `author` seals it as an Aggregation artefact
-(`artefact_core.rs::encode_aggregation`); a pipeline stage that calls it
-(`call t = customer_totals(order);`) becomes an `aggregation` instance in the
-graph `graph` lowers, carrying the IR container the module loads
+(`artefact_core.rs::encode_aggregation`); a pipeline stage that calls it (`call
+t = customer_totals(order);`) becomes an `aggregation` instance in the graph
+`graph` lowers, carrying the IR container the module loads
 (`author_core.rs::agg_ir_container`):
 
 ```
@@ -443,7 +467,7 @@ aggregation customer_totals(order: commerce.Order) -> commerce.CustomerTotal {
                                 // already has an event there, and the window
                                 // emits a correction
   lanes 16;                     // keys held at once, at most the target's
-                                // (128; 16 on rp2350, 4 on rp2040); a key
+                                // (128; 16 small, 4 tiny); a key
                                 // that finds every lane held is answered
                                 // absent
   trigger count 10;             // also emit the running partial every 10th
@@ -459,31 +483,32 @@ aggregation customer_totals(order: commerce.Order) -> commerce.CustomerTotal {
 }
 ```
 
-`key`, `event_time`, and operator selectors are checked over the input parameter.
-The `emit` construction is checked over a synthesised emit context, `ctx`:
-`ctx.key` (the partition key), `ctx.state.<operator>` (each operator's output, in
-declaration order), `ctx.window.start` / `ctx.window.end`, `ctx.window.phase`
-and `ctx.event`.
+`key`, `event_time`, and operator selectors are checked over the input
+parameter. The `emit` construction is checked over a synthesised emit context,
+`ctx`: `ctx.key` (the partition key), `ctx.state.<operator>` (each operator's
+output, in declaration order), `ctx.window.start` / `ctx.window.end`,
+`ctx.window.phase` and `ctx.event`.
 
 `ctx.window.phase` says what the answer is: `"partial"` (the window is still
 open and may answer again), `"final"` (the watermark closed it) or
 `"correction"` (a late event changed an answer already given). `ctx.event` is
-the input event the answer is for, so an answer can carry the event's own
-fields (`payment_id: ctx.event.payment_id`). A close and a periodic flush
-(`trigger events N`) answer no one event: there `ctx.event` is absent, and so
-is every field read from it.
+the input event the answer is for, so an answer can carry the event's own fields
+(`payment_id: ctx.event.payment_id`). A close and a periodic flush (`trigger
+events N`) answer no one event: there `ctx.event` is absent, and so is every
+field read from it.
 
-Operator kinds:
-`count` (no selector), `sum`/`avg`/`min`/`max`/`distinct` `(<selector>)`, and
-`topk`/`quantile` `(<n>, <selector>)`: `topk`'s `n` is the number of largest
-values summed, 1..=65535; `quantile`'s is a permille, 0..=1000. An aggregation
-takes at most one of `distinct`, `topk` and `quantile`: each window pane holds
-a single collection cell.
+Operator kinds: `count` (no selector), `sum`/`avg`/`min`/`max`/`distinct`
+`(<selector>)`, and `topk`/`quantile` `(<n>, <selector>)`: `topk`'s `n` is the
+number of largest values summed, 1..=65535; `quantile`'s is a permille,
+0..=1000. An aggregation takes at most one of `distinct`, `topk` and `quantile`:
+each window pane holds a single collection cell.
 
 An operator's `where` filter is a bool over the input parameter: the operator
-folds an event only when it is true. False and unknown (it read an absent
-field) skip that operator alone; the others still fold the event. A `min`,
-`max` or `avg` that took no event in a window is null in `ctx.state`.
+folds an event only when it is true. False and unknown (it read an absent field)
+skip that operator alone; the others still fold the event. A window answers once
+any event of its key arrives in it, even one every filter skips: there `count`,
+`sum`, `distinct` and `topk` are 0, and `min`, `max`, `avg` and `quantile` are
+null in `ctx.state`. A window no event of the key arrived in answers nothing.
 
 An event whose window has already closed corrects that window when it is within
 the `horizon` and its key already has an event there: every operator folds it,
@@ -495,16 +520,15 @@ closes every window before it.
 Types and sizes:
 
 - `key` is an `int`, `uint`, `string` or `bytes`, and `ctx.key` has that type. A
-  string or bytes key holds at most 48 bytes.
-- `event_time` and the selectors are integers. An event time is zero or more,
-  and a window's end after it must fit an `int`.
-- A key, time, selector or filter may each build up to 128 bytes of strings.
-- `distinct` and `quantile` hold up to 16 values a window (4 on rp2040); with
-  more, the operator is absent. `topk` is exact while `k` is within that number.
-- An answer holds at most 256 bytes (128 on rp2350 and rp2040). A larger one
-  goes out with its `ctx.state` absent, and one that is too large even then is
-  not delivered. A field whose value faults is left absent. All three are
-  counted in `emit_failures`.
+  string or bytes key holds at most 48 bytes. - `event_time` and the selectors
+  are integers. An event time is zero or more, and a window's end after it must
+  fit an `int`. - A key, time, selector or filter may each build up to 128 bytes
+  of strings. - `distinct` and `quantile` hold up to 16 values a window (4 on
+  the tiny class); with more, the operator is absent. `topk` is exact while `k`
+  is within that number. - An answer holds at most 256 bytes (128 on the small
+  and tiny classes). A larger one goes out with its `ctx.state` absent, and one
+  that is too large even then is not delivered. A field whose value faults is
+  left absent. All three are counted in `emit_failures`.
 
 An event whose key, time, selector or filter faults, or whose key, time or
 selector reads an absent field, is refused whole: no operator folds it, and it
@@ -512,30 +536,30 @@ is counted in `inputs_failed`. A selector runs only on the events its filter
 takes, so a field an event may lack is filtered on: `sum(o.tip) where
 has(o.tip)`.
 
-Each lane holds a fixed number of window panes (8; 4 on rp2040). A lane needs
-`ceil((size + lateness + horizon) / step)` of them at once (a tumbling
+Each lane holds a fixed number of window panes (8; 4 on the tiny class). A lane
+needs `ceil((size + lateness + horizon) / step)` of them at once (a tumbling
 window's step is its size): the windows an event falls in, those still open
 under the lateness allowance, and the closed ones kept for corrections. The
-example needs 6. A definition that needs more is refused: by `chronicle
-author` and `chronicle graph` for the target they compile for (`aggregation
-'totals' needs 9 window panes a key, (size + lateness + horizon) / step, and a
-lane holds at most 8`, or `on rp2040 holds 4`), and by the engine when it
-loads one. Within the budget no event is ever short of a pane.
+example needs 6. A definition that needs more is refused: by `chronicle author`
+and `chronicle graph` for the target they compile for (`aggregation 'totals'
+needs 9 window panes a key, (size + lateness + horizon) / step, and a lane holds
+at most 8`, or `a lane on <target> holds 4` for a tiny-class target), and by the
+engine when it loads one. Within the budget no event is ever short of a pane.
 
-A lane belongs to a key while any window holding one of the key's events is
-open or kept for corrections, and is released once they have all closed. A
-key that finds every lane held is counted in `lane_overflows` and answered all
-the same: each window its event falls in emits with every `ctx.state` field
-absent, so a consumer can tell an aggregate that was not kept from one that
-was. A lane the key takes later answers absent for every window that may hold
-an event it never folded. Read an aggregate with `has(...)` where a missing
-one must not pass, as in `when !has(w.n) -> …`.
+A lane belongs to a key while any window holding one of the key's events is open
+or kept for corrections, and is released once they have all closed. A key that
+finds every lane held is counted in `lane_overflows` and answered all the same:
+each window its event falls in that has not closed emits at once, as a partial,
+with every `ctx.state` field absent, so a consumer can tell an aggregate that
+was not kept from one that was. A lane the key takes later answers absent for
+every window that may hold an event it never folded. Read an aggregate with
+`has(...)` where a missing one must not pass, as in `when !has(w.n) -> …`.
 
-An instance's whole state is checkpointed as one record of at most 61,440
-bytes (40,960 on rp2350, 4,096 on rp2040). A definition whose lanes could hold
-more is refused the same way: 128 lanes of a tumbling window with no lateness
-or horizon always fit, and of a sliding window of 8 panes with two operators; more operators or a collection
-operator there means fewer lanes.
+An instance's whole state is checkpointed as one record of at most 61,440 bytes
+(40,960 on the small class, 4,096 on the tiny). A definition whose lanes could
+hold more is refused the same way: 128 lanes of a tumbling window with no
+lateness or horizon always fit, and of a sliding window of 8 panes with two
+operators; more operators or a collection operator there means fewer lanes.
 
 `window rolling <size> events <n>` answers each event once, over its key's
 events in `(t - size, t]`, where `t` is the event's time: exact to the
@@ -558,60 +582,49 @@ A lane keeps its key's latest `n` events. When a window may have held an event
 that was let go, the answer's `ctx.state` is absent; it is never a short count.
 Choose `n` above the most events a rule needs to see: a rule that rejects on
 more than three needs four or more, and a burst past `n` is answered absent,
-which `when !has(w.n)` catches. A lane has room for
-`256 / (2 + operators other than count)` events (48 in place of 256 on rp2040),
-and the checkpoint bound above covers `n` as well: 16 events of one sum fit 128
-lanes, 64 events fit 36.
+which `when !has(w.n)` catches. A lane has room for `256 / (2 + operators other
+than count)` events (48 in place of 256 on the tiny class), and the checkpoint
+bound above covers `n` as well: 16 events of one sum fit 128 lanes, 64 events
+fit 36.
 
 The answer is over the events that have arrived. An event up to `lateness`
 behind the latest one finds its key's history, and is answered over its own
-window; one further behind may be answered absent. Answers already given are
-not revised, so a rolling window takes no `horizon`, and no `trigger`. Its
-operators are `count`, `sum`, `avg`, `min` and `max`.
+window; one further behind may be answered absent. Answers already given are not
+revised, so a rolling window takes no `horizon`, and no `trigger`. Its operators
+are `count`, `sum`, `avg`, `min` and `max`.
 
 `trigger` adds early emissions to the close emission, which always fires:
-`continuous` emits the running partial of every window an event touches,
-`count N` a pane's partial once N events have folded into it since its last
-emission, and `events N` every live pane's partial on every Nth event the
-instance ingests. All three count events, never wall-clock time, so the
-emissions are the same on every replay.
+`continuous` emits the running partial of every window an event touches, `count
+N` a pane's partial once N events have folded into it since its last emission,
+and `events N` every live pane's partial on every Nth event the instance
+ingests. All three count events, never wall-clock time, so the emissions are the
+same on every replay.
 
-## Connector wire edges
+Source: `modules/common/author_core.rs` (`agg_ir_container`),
+`modules/common/agg_core.rs`.
 
-A dataplane's wire edges (the body of a request built from a record, the
-body of a response parsed back into one) are [encode and decode
-programs](wire-codec.md) supplied as a generic `pipeline` module's `encode` /
-`decode` / `response_decode` params. The rest of an exchange (its id, method,
-target, status and content type) maps to record fields by the pipeline's field
-map, so no program frames an exchange record.
+## Wire edges
 
-There is no `connector { … }` block in the language; writing one is a parse
-error.
-Wire edges are pipeline params rather than sealed canonical artefacts, which is
-also why they never appear in a Plan's artefact refs. `chronicle graph` writes
-none: an effect it lowers sends its record as one record frame, and a provider
-that takes other bytes needs the programs added to the requester in the graph
-(see [what a request's body is](../architecture/connectors.md#what-a-requests-body-is)).
-
-Protocol I/O itself is not a Chronicle concern at all: a connector is a
-provider module that another project owns, composed as a module instance and
-resolved from the Fluxor OCI store by pin; see
-[connectors.md](../architecture/connectors.md) and `graph_lower_core`'s
-`Connector`, which maps an effect to the provider that realises it.
+A plan has no declaration for the bytes at a pipeline's edges. The body of a
+request built from a record, and of a response parsed back into one, are [encode
+and decode programs](codecs.md) given as a `pipeline` instance's params, not
+sealed artefacts. `chronicle graph` writes them only for a [raw
+operation](#raw-operations); an effect on any other operation sends its record
+as one record frame (see [what a request's body
+is](../architecture/connectors.md#what-a-requests-body-is)).
 
 ## Authoring on device
 
 The whole chain runs inside Fluxor. `chronicle_cli` is a module, so a node needs
 no Rust toolchain and no Linux build host to take a document to a runnable
 graph. From a checkout, `fluxor run chronicle -- <command>` runs it; once
-installed, `fluxor exec chronicle -- <command>` does
-([running.md](running.md)).
+installed, `fluxor exec chronicle -- <command>` does ([running.md](running.md)).
 
 | command | what it does |
 | --- | --- |
 | `chronicle parse <plan_hex>` | parse a document and summarise its declarations |
 | `chronicle author <plan_hex>` | compile and seal every artefact, printing `<name> <digest>` for each, `SCHEMA <digest>` for the message layouts, and `PLAN <digest>` last |
-| `chronicle graph <plan_hex> <pipeline> [target] [bindings]` | lower a pipeline to bootable graph YAML, binding each effect's resource from `[bindings]` (see [connectors.md](../architecture/connectors.md)), and stamp each engine with the Plan's digest as its `plan` param |
+| `chronicle graph <plan_hex> <pipeline> <target> [bindings] [--stdio]` | lower a pipeline to graph YAML for a Fluxor target, binding each effect's resource from `[bindings]` (see [connectors.md](../architecture/connectors.md)), and stamp each engine with the Plan's digest as its `plan` param |
 | `chronicle schema <plan_hex>` | the message layouts the Plan seals, as `FileDescriptorSet` hex |
 | `chronicle compat <old_plan_hex> <new_plan_hex>` | whether the new plan can replace the old: `IDENTICAL`, `COMPATIBLE`, or `BREAKING` (an entry point gone, a capability newly required, or a message or field removed, renumbered or retyped) |
 | `chronicle compile-source <schema> <param> <type> <source>` | type-check source handed over at runtime → `ir` hex |
@@ -620,29 +633,30 @@ installed, `fluxor exec chronicle -- <command>` does
 | `chronicle release-ctl add\|default\|remove <tag> [hex]` | hot-reload control message for a live instance |
 | `chronicle slot-verify <image_digest_hex> [abi_hex]` | stream-check a stored OTA slot image |
 
-`graph` defaults to the embedded profile for `bcm2712`: a node authoring a graph
-is normally authoring it for a node, and wiring the chain to a host's standard
-input and output would make the result impossible to embed. Pass `linux` for
-the host profile.
+`graph` checks each program against the target's class and leaves the chain's
+ends open for a larger graph to wire. `--stdio` wires them to standard input and
+output instead, to run the pipeline on its own.
 
-Two things it refuses rather than guesses. An `effect` stage names a
-resource whose endpoint and credentials appear nowhere in the document, so
-without a binding for it `graph` reports it instead of inventing one that would
-produce a graph pointing at nothing. And `compile-stages` rejects a stage that does not construct
-a message: the executor hands one stage's output frame to the next, so a scalar
-has nothing to pass on: it would pack into a well-formed container and fail
-inside the VM at runtime.
+Two things it refuses rather than guesses. An `effect` stage names a resource
+whose endpoint and credentials appear nowhere in the document, so without a
+binding for it `graph` reports it instead of inventing one that would produce a
+graph pointing at nothing. And `compile-stages` rejects a stage that does not
+construct a message: the executor hands one stage's output frame to the next, so
+a scalar has nothing to pass on: it would pack into a well-formed container and
+fail inside the VM at runtime.
 
 `compile-source` is the dynamic path, for source handed over at run time rather
-than a document. A node holds a schema and type-checks source it has
-never seen, emitting the same shippable checked IR the modules lower at load. The
-target then proves it can run the result by lowering it.
+than a document. A node holds a schema and type-checks source it has never seen,
+emitting the same shippable checked IR the modules lower at load. The target
+then proves it can run the result by lowering it.
+
+Source: `modules/app/chronicle_cli/mod.rs`.
 
 ## Programs built from a plan
 
-A graph written by hand, or by another project, gives an engine its program
-by building it from the plan when the graph is built, rather than pasting
-hex that `graph` printed:
+A graph written by hand, or by another project, gives an engine its program by
+building it from the plan when the graph is built, rather than pasting hex that
+`graph` printed:
 
 ```yaml
 modules:
@@ -654,50 +668,55 @@ modules:
         params: { pipeline: renew, stage: decide }
 ```
 
-This is Fluxor's build step on a blob param (Fluxor's
-`docs/architecture/stacks.md`, "Bytes in a blob param"). `@plan_compiler` is
-a name the project binds to Chronicle's `chronicle_compile` stack:
+This is Fluxor's build step on a blob param. `@plan_compiler` is a name the
+project binds to Chronicle's `chronicle_compile` stack:
 
 ```toml
 [uses.stacks]
 plan_compiler = "chronicle_compile"
 ```
 
-The step reads the plan, compiles the pipeline with every check `graph`
-applies, and gives one program, the bytes `graph` writes into that param. Its
-params:
+The step reads the plan, compiles the pipeline with every check `graph` applies,
+and gives one program, the bytes `graph` writes into that param. Its params:
 
 | param | meaning |
 | --- | --- |
 | `pipeline` | the pipeline, by name |
 | `stage` | the stage, by its name in the pipeline (`call decide = …`). Left out, it is the one stage that carries `param`; when several do, the build is refused, naming them |
 | `param` | which program: `program` (a decision), `ir` (an aggregation, or a compute run), `stage_kinds` (a compute run), `encode` or `response_decode` (an effect on a [raw operation](#raw-operations)), or `plan`, the 32-byte Plan digest `graph` stamps on every engine, for which `stage` plays no part. Left out, it is the stage's own program |
-| `target` | the target the program is checked against, as `graph` checks it: linux, bcm2712, rp2350 or rp2040; left out, the graph's own runtime |
+| `target` | the target the program is checked against, as `graph` checks it; left out, the graph's own target |
 
 A transformation, a map and a guard share their compute run's `pipeline`
-instance, so each of their stages names the run's `ir` and `stage_kinds`.
-Give both from the same plan and pipeline. A run of transformations alone has
-an all-compute `stage_kinds`, which `graph` leaves out, and the step gives as
+instance, so each of their stages names the run's `ir` and `stage_kinds`. Give
+both from the same plan and pipeline. A run of transformations alone has an
+all-compute `stage_kinds`, which `graph` leaves out, and the step gives as
 zeros; the engine reads the two alike. An effect needs no binding here, since
 none changes a program: the deployment still binds the provider in its graph.
 
 A plan that does not compile fails the build, naming the plan and the reason.
-Fluxor keeps each built program by the plan's bytes and the step's params, so
-an unchanged plan is not compiled again, and `fluxor ci` runs every step again
-and refuses one whose bytes differ. `examples/map_stage/linux.yaml` gives its
+Fluxor keeps each built program by the plan's bytes and the step's params, so an
+unchanged plan is not compiled again. `examples/map_stage/linux.yaml` gives its
 pipeline both programs and its `plan` stamp this way.
+
+Source: `modules/app/chronicle_compile/mod.rs`,
+`packaging/stack/chronicle_compile.yaml`.
 
 ## Scope
 
-The language covers the artefact kinds with a builder (Expression, Transformation,
-Decision, Aggregation, Pipeline with its map stages), resource contracts, and
-the Plan that wraps them. A document's message types are checked inline and not sealed as a
-Schema artefact. Connector wire edges are pipeline params, not declarations
-(see above).
+The language covers the artefact kinds with a builder (Expression,
+Transformation, Decision, Aggregation, Pipeline with its map stages), resource
+contracts, and the Plan that wraps them, with the document's message types
+sealed as its Schema. Wire edges are pipeline params, not declarations (see
+[above](#wire-edges)). [semantics.md](../architecture/semantics.md) defines what
+each of them means.
 
 ## Related documentation
 
 - [running.md](running.md): from a plan to a running graph
-- [../architecture/model.md](../architecture/model.md): the artefact model and identity
-- [../architecture/dataplane.md](../architecture/dataplane.md): how authored artefacts run on a device
-- [wire-codec.md](wire-codec.md): encode and decode programs
+- [../architecture/model.md](../architecture/model.md): the artefact model and
+  identity
+- [../architecture/engines.md](../architecture/engines.md): how authored
+  artefacts run on a device
+- [../architecture/semantics.md](../architecture/semantics.md): what a plan
+  means
+- [codecs.md](codecs.md): encode and decode programs

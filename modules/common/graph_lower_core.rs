@@ -16,7 +16,7 @@
 //     pipeline runtime can run one as a stage — but because a stage table is
 //     bounded by PROG_BUF and MAX_INSTANCE_STAGES while a decision container is
 //     not, and the decision module reports an audit a stage does not
-//     (docs/bytecode_policy.md, rule 4);
+//     (docs/architecture/bytecode.md, rule 4);
 //   * an AGGREGATION becomes its own `aggregation` instance, carrying its
 //     definition as an `ir` container: it holds state across records and emits
 //     when its windows fire, so it cannot be a stage of a run;
@@ -174,12 +174,14 @@ pub enum GraphStage<'a> {
     Effect(Connector<'a>),
 }
 
-/// What the graph is being lowered FOR: the fluxor target, the connector
-/// transport, and whether the chain is `cli`-bracketed.
+/// What the graph is being lowered FOR: the fluxor target, the transport
+/// instance the connectors reach the network through, and the graph's shape.
 ///
-/// The instance policy is profile-independent — the profile only decides the target,
-/// the transport instance the connectors reach the network through, and whether the
-/// chain's ends are wired to a CLI or left open for a surrounding graph.
+/// The instance policy is profile-independent. The target names the platform
+/// the graph runs on and so the network transport; the shape is chosen apart
+/// from it: with `host_cli` the chain's ends are wired to the platform's `cli`
+/// (standard input and output), and without it they are left open for a
+/// surrounding graph to wire, on any target.
 #[derive(Clone, Copy)]
 pub struct TargetProfile<'a> {
     pub target: &'a [u8],
@@ -188,22 +190,16 @@ pub struct TargetProfile<'a> {
 }
 
 impl<'a> TargetProfile<'a> {
-    /// The host profile: `linux` target, `linux_net` transport, `cli`-bracketed.
-    pub fn host() -> TargetProfile<'a> {
-        TargetProfile {
-            target: b"linux",
-            transport: b"linux_net",
-            host_cli: true,
-        }
-    }
-
-    /// An embedded profile: the chain's ends are left open for the surrounding
-    /// graph to wire, so no `cli` edges and no `cli` platform capability.
-    pub fn embedded(target: &'a [u8]) -> TargetProfile<'a> {
+    /// The profile for `target`, its chain wired to the `cli` when `stdio`.
+    pub fn new(target: &'a [u8], stdio: bool) -> TargetProfile<'a> {
         TargetProfile {
             target,
-            transport: b"ip",
-            host_cli: false,
+            transport: if target == b"linux" {
+                b"linux_net"
+            } else {
+                b"ip"
+            },
+            host_cli: stdio,
         }
     }
 }
@@ -337,7 +333,8 @@ fn emit_wire(
     gput(out, p, b"\n")
 }
 
-/// Lower `stages` into fluxor graph YAML for the host profile.
+/// Lower `stages` into fluxor graph YAML for `target`, its chain wired to the
+/// `cli`.
 pub fn lower_pipeline(
     stages: &[GraphStage],
     target: &[u8],
@@ -345,8 +342,7 @@ pub fn lower_pipeline(
     out: &mut [u8],
     scratch: &mut [u8],
 ) -> Result<usize, GraphError> {
-    let mut profile = TargetProfile::host();
-    profile.target = target;
+    let profile = TargetProfile::new(target, true);
     lower_pipeline_with(stages, &[], &profile, tick_us, None, out, scratch)
 }
 
@@ -680,7 +676,7 @@ fn write_chain(
 
     // An EMPTY section is an explicit empty collection, never a bare key. A bare
     // `platform:` parses as null ("must be a mapping") and `wiring` is required
-    // outright — an embedded compute-only graph has both empty, and fluxor
+    // outright — an open compute-only graph has both empty, and fluxor
     // refuses either as a bare key.
     if !profile.host_cli && !c.needs_net {
         p = gput(out, p, b"\nplatform: {}\n")?;

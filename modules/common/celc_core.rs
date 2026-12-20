@@ -94,6 +94,12 @@ pub enum CelcErr {
         want: u8,
         got: u8,
     },
+    /// A construction that names a field it has already given a value: the
+    /// second name's span in src.
+    DuplicateField {
+        field_s: u16,
+        field_e: u16,
+    },
     /// The whole source came to another type than it was asked for.
     ResultType {
         want: u8,
@@ -138,7 +144,9 @@ impl CelcFault {
             | CelcErr::UnknownParam(s, _)
             | CelcErr::UnknownFunction(s, _)
             | CelcErr::BadCallArgs(s, _) => s,
-            CelcErr::UnknownField { field_s, .. } | CelcErr::FieldType { field_s, .. } => field_s,
+            CelcErr::UnknownField { field_s, .. }
+            | CelcErr::FieldType { field_s, .. }
+            | CelcErr::DuplicateField { field_s, .. } => field_s,
             CelcErr::UnknownMessageType {
                 buf: BUF_SRC, s, ..
             } => s,
@@ -1144,6 +1152,9 @@ impl Celc<'_> {
         let nested = self.in_field > 0;
         let mut nums = [0u8; 32];
         let mut n = 0usize;
+        // The field numbers given so far: a record reads the first occurrence
+        // of a number, so a second value for one would be silently lost.
+        let mut given = [0u8; 32];
         if !self.eat(b"}") {
             loop {
                 let fname = self.ident().ok_or(CelcErr::Parse(self.pos as u16))?;
@@ -1174,6 +1185,16 @@ impl Celc<'_> {
                         want: cty_scalar_code(&fty),
                         got: cty_scalar_code(&vty),
                     });
+                }
+                if number <= u8::MAX as u32 {
+                    let (byte, bit) = ((number / 8) as usize, 1u8 << (number % 8));
+                    if given[byte] & bit != 0 {
+                        return Err(CelcErr::DuplicateField {
+                            field_s: fname.s,
+                            field_e: fname.e,
+                        });
+                    }
+                    given[byte] |= bit;
                 }
                 if nested {
                     // A frame numbers its fields in one byte.

@@ -57,7 +57,7 @@ include!("../../common/telemetry_core.rs");
 /// sit on one channel family carrying the same typed records, so a `decision`
 /// holding less than the instance feeding it would drop exactly the records that instance
 /// had gone to the trouble of carrying. That is a GRAPH-wide constraint, not a
-/// per-module choice — `limit_register.md` records it and the gate holds the three
+/// per-module choice — `limit-register.md` records it and the gate holds the three
 /// to one derivation.
 ///
 /// DERIVED from the state arena the target has, not from a die name. Where the

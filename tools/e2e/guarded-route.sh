@@ -14,7 +14,7 @@ hex_of() { python3 -c 'import sys;print(open(sys.argv[1],"rb").read().hex())' "$
 DOC=$(hex_of examples/authoring/guarded_route.plan)
 yaml=$E2E_GEN/guarded-route-$E2E_RUN.yaml
 mkdir -p "$E2E_GEN"
-run_text "" 10 -- graph "$DOC" process linux > "$yaml" 2>/dev/null
+run_text "" 10 -- graph "$DOC" process linux --stdio > "$yaml" 2>/dev/null
 grep -q '^target:' "$yaml" || { no guarded-route "the plan did not lower: $(head -1 "$yaml")"; finish; exit; }
 grep -q 'stage_kinds: {hex: "030000"}' "$yaml" \
   && ok "the guard lowers to a guard stage before the call, in one instance" \

@@ -67,7 +67,7 @@ include!("../../common/telemetry_core.rs");
 /// The same bound `decision` and `pipeline` carry, and it has to be: the three sit
 /// on one channel family carrying the same typed records, so an `expression` that
 /// admitted more than the `decision` downstream would pass records that instance must
-/// then refuse. `limit_register.md` records the coupling and the gate holds the
+/// then refuse. `limit-register.md` records the coupling and the gate holds the
 /// three to one derivation.
 const TINY: bool = abi::config::TARGET_CLASS == abi::config::target_class::TINY;
 const REC_BUF: usize = if TINY { 512 } else { 4096 };

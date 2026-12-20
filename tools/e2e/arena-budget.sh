@@ -2,7 +2,7 @@
 # ARENA ADMISSION — a graph whose state does not fit its arena is refused, to
 # the byte, before anything runs.
 #
-# `limit_register.md` says of the state arena: "Exhaustion is refused at module
+# `limit-register.md` says of the state arena: "Exhaustion is refused at module
 # load, not at the allocation that overruns." The build holds the graph to the
 # same carve rule the loader applies, so a graph over its packaging-time
 # `capacity:` envelope is refused when its node image is built and never

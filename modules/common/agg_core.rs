@@ -155,7 +155,7 @@ impl AggOp {
 /// the header and must match, as must the definition (`AggState::bind`); a
 /// class with the same ones resumes it if its keys fit that class's lanes. A
 /// checkpoint with bytes past its end is refused, not partly read.
-pub const CKPT_VER: u8 = 6;
+pub const CKPT_VER: u8 = 7;
 
 /// Buckets of the refusal record: a key refused a lane marks its bucket with
 /// the event's time, so a lane the key takes later knows which of its windows
@@ -527,20 +527,29 @@ impl AggSpec<'_> {
 
     /// A fingerprint of what the state is made of: the window, the lateness,
     /// the key and time programs, and each operator with its selector and
-    /// filter. A checkpoint carries it, so state built by one definition is
-    /// never read as another's. The lateness is part of it because it says
-    /// which windows have closed: under a longer one, a window already
-    /// reclaimed would open again without the events it had. What the answers
-    /// do not depend on (`emit`, lanes, horizon, an early trigger) is not.
+    /// filter, the correction horizon and the trigger. A checkpoint carries
+    /// it, so state built by one definition is never read as another's, and a
+    /// resumed instance answers as the uninterrupted one would. The lateness
+    /// says which windows have closed, the horizon which closed panes are
+    /// kept, and the trigger what a pane's count since its last answer means.
+    /// `emit` and the lane ceiling are not part of it: `emit` reads the state
+    /// without changing it, and `bind` checks the lanes held against the
+    /// ceiling.
     pub fn fingerprint(&self) -> u64 {
         let mut h = Fnv::new();
         h.int(self.window_size);
         h.int(self.step());
         h.int(self.lateness);
-        h.int(match self.emit_trigger {
-            EmitTrigger::Rolling(n) => i64::from(n),
-            _ => 0,
-        });
+        h.int(self.correction_horizon);
+        let (trigger, count) = match self.emit_trigger {
+            EmitTrigger::OnClose => (0, 0),
+            EmitTrigger::Continuous => (1, 0),
+            EmitTrigger::OnCount(n) => (2, n),
+            EmitTrigger::OnProcessing(n) => (3, n),
+            EmitTrigger::Rolling(n) => (4, n),
+        };
+        h.int(trigger);
+        h.int(i64::from(count));
         h.program(self.key_code);
         h.program(self.time_code);
         for op in self.ops {
@@ -1129,7 +1138,9 @@ impl AggState {
             while pi < MAX_PANES {
                 let pane = &lane.panes[pi];
                 if pane.used {
-                    ckpt_put(out, &mut p, &[pane.finalized as u8])?;
+                    // Its slot, so a resumed lane lays its panes out as this
+                    // one does: a flush answers panes in slot order.
+                    ckpt_put(out, &mut p, &[pi as u8, pane.finalized as u8])?;
                     ckpt_put(out, &mut p, &pane.window_start.to_le_bytes())?;
                     let mut naccs = MAX_OPS;
                     while naccs > 0 && pane.accs[naccs - 1].a == 0 && pane.accs[naccs - 1].b == 0 {
@@ -1237,8 +1248,12 @@ impl AggState {
             if npanes > MAX_PANES {
                 return None;
             }
-            let mut pi = 0;
-            while pi < npanes {
+            let mut n_read = 0;
+            while n_read < npanes {
+                let pi = ckpt_get(bytes, &mut p, 1)?[0] as usize;
+                if pi >= MAX_PANES || lane.panes[pi].used {
+                    return None;
+                }
                 let mut pane = Pane::empty();
                 pane.used = true;
                 pane.finalized = ckpt_get(bytes, &mut p, 1)?[0] != 0;
@@ -1257,8 +1272,7 @@ impl AggState {
                     k += 1;
                 }
                 pane.since_emit = u32::from_le_bytes(ckpt_get(bytes, &mut p, 4)?.try_into().ok()?);
-                // The pane's collection cell rides with it, so a restored pane
-                // lands its values back under its (packed) slot.
+                // The pane's collection cell rides with it, under the same slot.
                 let craw = ckpt_get(bytes, &mut p, 1)?[0];
                 let clen = (craw & !COLL_SATURATED) as usize;
                 if clen > COLL_CAP {
@@ -1274,7 +1288,7 @@ impl AggState {
                 cell.len = clen as u8;
                 st.colls[li * MAX_PANES + pi] = cell;
                 lane.panes[pi] = pane;
-                pi += 1;
+                n_read += 1;
             }
             st.lanes[li] = lane;
             if li >= st.lane_count {

@@ -22,7 +22,7 @@
 # BUILD, over by 1 B, so it never reaches the loader.
 #
 # The build applies the loader's carve rule, so this is where the claim
-# limit_register.md makes about the state arena, "exhaustion is refused at
+# limit-register.md makes about the state arena, "exhaustion is refused at
 # module load, not at the allocation that overruns", is checked.
 #
 # This arm is sized at exactly what the four carves need.

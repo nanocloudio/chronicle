@@ -9,7 +9,7 @@
 // machinery (LOAD_PARAM / GET_FIELD / PUSH_* / arithmetic) is shared with
 // `vm_core.rs`; these opcodes append bytes to an output buffer and frame
 // regions. It frames messages; it does not speak protocols — handshakes and
-// reply-dependent state are out of scope (see docs/guides/wire-codec.md).
+// reply-dependent state are out of scope (see docs/guides/codecs.md).
 //
 // Region model: emitting always appends at the tail, which is the innermost open
 // region. Closing a region prepends its frame (len / varint / crc) by shifting

@@ -51,7 +51,7 @@ message Stage {
   MapSpec map = 6;
 }
 
-// The bounded iteration of a map stage (docs/bytecode_policy.md, "constrained
+// The bounded iteration of a map stage (docs/architecture/bytecode.md, "constrained
 // artefact kinds"): field names in the stage's input message.
 message MapSpec {
   string over = 1;           // the repeated field whose elements are mapped

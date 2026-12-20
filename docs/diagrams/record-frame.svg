@@ -1,76 +1,127 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="388" viewBox="0 0 920 388" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="392" viewBox="0 0 920 392"
+     role="img" aria-labelledby="t d"
+     font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif">
   <title id="t">The typed record frame</title>
-  <desc id="d">A frame is one count byte followed by that many fields. Each field is a field number (u8), a type (u8), a payload length (u16, little-endian) and the payload. Type 0 is a byte string, type 1 a 64-bit integer stored as 8 little-endian bytes, type 2 a nested message whose payload is itself a frame. Any other type is refused. Field numbers 1 to 239 are data; 253 is the exchange status, 254 the carry and 255 the version selector.</desc>
-
+  <desc id="d">A frame is one count byte followed by that many fields. Each field is a field number (u8), a type (u8), a payload length (u16, little-endian) and the payload. Type 0 is a byte string, type 1 a 64-bit integer stored as 8 little-endian bytes, type 2 a nested message whose payload is itself a frame. Any other type is refused. Field numbers 1 to 239 are data; 253 is the exchange status, 254 the carry and 255 the version selector; 240 to 252 are refused.</desc>
   <style>
-    .band  { fill: #7d8590; font-size: 11px; letter-spacing: 2.2px; text-anchor: middle; }
-    .lab   { fill: #7d8590; font-size: 11px; letter-spacing: 2.2px; text-anchor: start; }
-    .name  { fill: #77808b; font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
-    .sub   { fill: #7d8590; font-size: 11.5px; text-anchor: middle; }
-    .note  { fill: #7d8590; font-size: 12px; text-anchor: middle; }
-    .tag   { fill: #7d8590; font-size: 11px; text-anchor: middle; }
-    .tagl  { fill: #7d8590; font-size: 11px; text-anchor: start; }
-    .box   { fill: #8b949e; fill-opacity: .10; stroke: #8b949e; stroke-opacity: .5; }
-    .plat  { fill: none; stroke: #8b949e; stroke-opacity: .55; stroke-dasharray: 4 3; }
-    .wire  { stroke: #8b949e; stroke-opacity: .65; fill: none; stroke-width: 1.4; }
-    .live  { stroke: #5b8def; stroke-opacity: .75; fill: none; stroke-width: 1.4; stroke-dasharray: 5 4; }
-    .fail  { stroke: #8b949e; stroke-opacity: .65; fill: none; stroke-width: 1.4; stroke-dasharray: 5 4; }
-    .rule  { stroke: #8b949e; stroke-opacity: .28; }
-    .core  { fill: #5b8def; fill-opacity: .12; stroke: #5b8def; stroke-opacity: .55; }
-    .corename { fill: #4a7fc1; font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
-    .mono  { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .head  { fill: #77808b; font-size: 12.5px; font-weight: 600; text-anchor: middle; }
-    .cell  { fill: #7d8590; font-size: 12.5px; text-anchor: middle; }
-    .key   { fill: #7d8590; font-size: 12px; text-anchor: start; }
+    /* Diagram palette. The canvas is transparent, so a diagram sits on the page it is shown on,
+       light or dark. Boxes are opaque, and text inside one is one neutral ink. Captions, labels,
+       frames and lines on the page itself use mid tones that hold at least 3.5:1 against white
+       and against a dark page (#0d1117). Each box's border is a deeper shade of its own fill;
+       colour otherwise lives in fills, lines and marks. */
+
+    /* Text: ink inside a box; a mid tone for captions and labels on the page */
+    .name, .corename, .head, .headl, .headr, .sub, .cell, .key, .keyr, .chip, .btn, .btnl,
+    .targets { fill: #1f2328; }
+    .band, .lab, .labr, .note, .tag, .tagl { fill: #737b85; }
+    .band, .lab, .labr { font-size: 11px; letter-spacing: 2.2px; }
+    .band  { text-anchor: middle; }
+    .lab   { text-anchor: start; }
+    .labr  { text-anchor: end; }
+    .name, .corename { font-size: 14px; font-weight: 600; letter-spacing: .5px; text-anchor: middle; }
+    .head, .headl, .headr { font-size: 12.5px; font-weight: 600; }
+    .head  { text-anchor: middle; }
+    .headl { text-anchor: start; }
+    .headr { text-anchor: end; font-weight: 400; }
+    .sub   { font-size: 11.5px; text-anchor: middle; }
+    .note  { font-size: 12px; text-anchor: middle; }
+    .cell  { font-size: 12.5px; text-anchor: middle; }
+    .key, .keyr { font-size: 12px; }
+    .key   { text-anchor: start; }
+    .keyr  { text-anchor: end; }
+    .tag, .tagl { font-size: 11px; }
+    .tag   { text-anchor: middle; }
+    .tagl  { text-anchor: start; }
+    .chip  { font-size: 10.5px; font-weight: 600; letter-spacing: 1px; text-anchor: middle; }
+    .btn, .btnl { font-size: 12.5px; font-weight: 600; text-anchor: middle; }
+    .targets { font-size: 12px; text-anchor: middle; }
+    .mono, .targets { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+
+    /* Primary: neutrals and the accent */
+    .box   { fill: #ffffff; stroke: #8c959f; }
+    .core  { fill: #b6e3ff; stroke: #0969da; }
+    .frame { fill: none; stroke: #737b85; stroke-width: 1.4; }
+    .plat  { fill: none; stroke: #737b85; stroke-dasharray: 4 3; }
+    .wire  { fill: none; stroke: #6e7781; stroke-width: 1.4; }
+    .live  { fill: none; stroke: #1f6feb; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .fail  { fill: none; stroke: #6e7781; stroke-width: 1.4; stroke-dasharray: 5 4; }
+    .rule  { fill: none; stroke: #afb8c1; }
+    .lead  { fill: none; stroke: #afb8c1; }
+    .gut   { fill: #8c959f; }
+    .add   { fill: #eaeef2; }
+    .dot   { fill: #8c959f; }
+    .dotl  { fill: #1f6feb; }
+    .ring  { fill: none; stroke: #6e7781; stroke-width: 1.2; }
+    .arrow { fill: #6e7781; }
+    .arrowl { fill: #1f6feb; }
+
+    /* Secondary: hues for colour-coding categories. -box is a tinted fill with a matching edge;
+       -soft is a paler box that nests inside its -box; -line is a stroke, combined with .wire,
+       .live or .frame; -mark fills dots, gutters and arrowheads. */
+    .teal-box   { fill: #d3f0e9; stroke: #4ac2ae; } .teal-soft   { fill: #f3fbf9; stroke: #4ac2ae; } .teal-line   { stroke: #13897b; } .teal-mark   { fill: #13897b; }
+    .green-box  { fill: #d7f2de; stroke: #4ac26b; } .green-soft  { fill: #f4fbf6; stroke: #4ac26b; } .green-line  { stroke: #1a7f37; } .green-mark  { fill: #1a7f37; }
+    .amber-box  { fill: #fbefc0; stroke: #d4a72c; } .amber-soft  { fill: #fefbec; stroke: #d4a72c; } .amber-line  { stroke: #9a6700; } .amber-mark  { fill: #9a6700; }
+    .orange-box { fill: #fbe4d2; stroke: #fb8f44; } .orange-soft { fill: #fef8f2; stroke: #fb8f44; } .orange-line { stroke: #bc4c00; } .orange-mark { fill: #bc4c00; }
+    .red-box    { fill: #fbdcda; stroke: #ff8182; } .red-soft    { fill: #fef6f5; stroke: #ff8182; } .red-line    { stroke: #cf222e; } .red-mark    { fill: #cf222e; }
+    .pink-box   { fill: #f9dcec; stroke: #ff80c8; } .pink-soft   { fill: #fef6fa; stroke: #ff80c8; } .pink-line   { stroke: #bf3989; } .pink-mark   { fill: #bf3989; }
+    .purple-box { fill: #e9e0fb; stroke: #c297ff; } .purple-soft { fill: #f9f6fe; stroke: #c297ff; } .purple-line { stroke: #8250df; } .purple-mark { fill: #8250df; }
+
+    /* High contrast: darker ink and box edges; fills, and everything on the page, unchanged. */
+    @media (prefers-contrast: more) {
+      .name, .corename, .head, .headl, .headr, .sub, .cell, .key, .keyr, .chip, .btn, .btnl,
+      .targets { fill: #000000; }
+      .box, .core,
+      .teal-box, .green-box, .amber-box, .orange-box, .red-box, .pink-box, .purple-box,
+      .teal-soft, .green-soft, .amber-soft, .orange-soft, .red-soft, .pink-soft, .purple-soft { stroke: #24292f; }
+    }
   </style>
   <defs>
-    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 1 L9 5 L0 9 z" fill="#8b949e" fill-opacity=".8"/></marker>
-    <marker id="as" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L9 5 L0 9 z" fill="#8b949e" fill-opacity=".8"/></marker>
-    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 1 L9 5 L0 9 z" fill="#5b8def" fill-opacity=".85"/></marker>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="as" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="arrow" d="M0 1 L9 5 L0 9 z"/></marker>
+    <marker id="al" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path class="arrowl" d="M0 1 L9 5 L0 9 z"/></marker>
   </defs>
-
-  <text class="lab" x="40" y="38">ONE FRAME</text>
-  <rect class="core" x="40" y="56" width="92" height="52"/>
+  <text class="lab" x="40" y="40">ONE FRAME</text>
+  <rect class="core" x="40" y="56" width="92" height="52" rx="0"/>
   <text class="head" x="86" y="78">count</text>
   <text class="cell mono" x="86" y="96">u8</text>
-  <rect class="box" x="132" y="56" width="92" height="52"/>
+  <rect class="box" x="132" y="56" width="92" height="52" rx="0"/>
   <text class="head" x="178" y="78">number</text>
   <text class="cell mono" x="178" y="96">u8</text>
-  <rect class="box" x="224" y="56" width="92" height="52"/>
+  <rect class="box" x="224" y="56" width="92" height="52" rx="0"/>
   <text class="head" x="270" y="78">type</text>
   <text class="cell mono" x="270" y="96">u8</text>
-  <rect class="box" x="316" y="56" width="132" height="52"/>
+  <rect class="box" x="316" y="56" width="132" height="52" rx="0"/>
   <text class="head" x="382" y="78">len</text>
   <text class="cell mono" x="382" y="96">u16 LE</text>
-  <rect class="box" x="448" y="56" width="300" height="52"/>
+  <rect class="box" x="448" y="56" width="300" height="52" rx="0"/>
   <text class="head" x="598" y="78">payload</text>
   <text class="cell mono" x="598" y="96">len bytes</text>
-  <rect class="plat" x="760" y="56" width="120" height="52"/>
-  <text class="cell" x="820" y="87">next field …</text>
-  <path class="rule" d="M132 118 L132 126 L880 126 L880 118" style="fill:none;stroke-opacity:.6"/>
+  <rect class="plat" x="760" y="56" width="120" height="52" rx="0"/>
+  <text class="tag" x="820" y="87">next field …</text>
+  <path class="rule" d="M132 118 L132 126 L880 126 L880 118"/>
   <text class="note" x="506" y="146">one field, repeated count times; an absent field is left out, never written as null</text>
-  <text class="lab" x="40" y="190">TYPE</text>
-  <rect class="box" x="40" y="208" width="44" height="30" rx="4"/>
+  <text class="lab" x="40" y="192">TYPE</text>
+  <rect class="box" x="40" y="208" width="44" height="30" rx="5"/>
   <text class="cell mono" x="62" y="228">0</text>
-  <text class="key" x="98" y="228">byte string</text>
-  <text class="key" x="200" y="228">string and bytes fields; the payload is the bytes</text>
-  <rect class="box" x="40" y="246" width="44" height="30" rx="4"/>
+  <text class="tagl" x="100" y="228">byte string</text>
+  <text class="tagl" x="200" y="228">string and bytes fields; the payload is the bytes</text>
+  <rect class="box" x="40" y="246" width="44" height="30" rx="5"/>
   <text class="cell mono" x="62" y="266">1</text>
-  <text class="key" x="98" y="266">integer</text>
-  <text class="key" x="200" y="266">int, uint and bool; 8 bytes, little-endian</text>
-  <rect class="core" x="40" y="284" width="44" height="30" rx="4"/>
+  <text class="tagl" x="100" y="266">integer</text>
+  <text class="tagl" x="200" y="266">int, uint and bool; 8 bytes, little-endian</text>
+  <rect class="core" x="40" y="284" width="44" height="30" rx="5"/>
   <text class="cell mono" x="62" y="304">2</text>
-  <text class="key" x="98" y="304">message</text>
-  <text class="key" x="200" y="304">a nested message; the payload is itself a frame</text>
-  <text class="lab" x="40" y="336">FIELD NUMBERS</text>
-  <text class="key mono" x="40" y="358">1–239</text>
-  <text class="key" x="104" y="358">data</text>
-  <text class="key mono" x="190" y="358">253</text>
-  <text class="key" x="224" y="358">exchange status</text>
-  <text class="key mono" x="380" y="358">254</text>
-  <text class="key" x="414" y="358">carry</text>
-  <text class="key mono" x="510" y="358">255</text>
-  <text class="key" x="544" y="358">version selector</text>
-  <text class="key mono" x="700" y="358">240–252</text>
-  <text class="key" x="764" y="358">refused</text>
+  <text class="tagl" x="100" y="304">message</text>
+  <text class="tagl" x="200" y="304">a nested message; the payload is itself a frame</text>
+  <text class="lab" x="40" y="338">FIELD NUMBERS</text>
+  <text class="tagl mono" x="40" y="362">1–239</text>
+  <text class="tagl" x="104" y="362">data</text>
+  <text class="tagl mono" x="190" y="362">253</text>
+  <text class="tagl" x="224" y="362">exchange status</text>
+  <text class="tagl mono" x="380" y="362">254</text>
+  <text class="tagl" x="414" y="362">carry</text>
+  <text class="tagl mono" x="510" y="362">255</text>
+  <text class="tagl" x="544" y="362">version selector</text>
+  <text class="tagl mono" x="700" y="362">240–252</text>
+  <text class="tagl" x="764" y="362">refused</text>
 </svg>

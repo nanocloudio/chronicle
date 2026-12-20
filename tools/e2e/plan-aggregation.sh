@@ -23,7 +23,7 @@ lower() {
   local yaml=$E2E_GEN/plan-agg-$1-$E2E_RUN.yaml
   build_graph packaging/applet/chronicle/linux.yaml || { no plan-aggregation "cli build"; return 1; }
   printf '%s' "$2" > "$yaml.plan"
-  run_text "" 10 -- graph "$(hex_of "$yaml.plan")" "${3:-totals}" linux > "$yaml" 2>/dev/null
+  run_text "" 10 -- graph "$(hex_of "$yaml.plan")" "${3:-totals}" linux --stdio > "$yaml" 2>/dev/null
   grep -q '^target:' "$yaml" || { no plan-aggregation "$1 did not lower: $(head -1 "$yaml")"; return 1; }
   build_graph "$yaml" || { no plan-aggregation "$1 graph build"; return 1; }
 }

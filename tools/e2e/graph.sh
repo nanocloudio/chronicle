@@ -21,7 +21,7 @@ hex_of() { python3 -c 'import sys;print(open(sys.argv[1],"rb").read().hex())' "$
 DOC=$(hex_of examples/authoring/compute_only.plan)
 
 # The whole point: source to a bootable graph, no host in the loop.
-got=$(cli graph "$DOC" process 2>/dev/null)
+got=$(cli graph "$DOC" process linux 2>/dev/null)
 case "$got" in
   target:*) ok "device lowers a document's pipeline to graph YAML" ;;
   *) no graph "expected a graph document, got: '$(printf '%s' "$got" | head -1)'" ;;
@@ -41,28 +41,28 @@ printf '%s\n' "$got" | grep -q 'ir: {hex: "[0-9a-f][0-9a-f]*"}' \
 
 # Deterministic: a graph is content-addressed like the bytecode it carries, so
 # the same document must lower to the same bytes.
-again=$(cli graph "$DOC" process 2>/dev/null)
+again=$(cli graph "$DOC" process linux 2>/dev/null)
 [ "$again" = "$got" ] && ok "lowering the same document twice is deterministic" \
   || no graph "second lowering differed"
 
-# The default profile is EMBEDDED — a node authoring a graph authors it for a
-# node, and host `cli` bracketing would make the result un-embeddable.
+# The shape is chosen apart from the target: without --stdio the chain's ends
+# are left open for a surrounding graph, even on linux.
 printf '%s\n' "$got" | grep -q 'cli_in' \
-  && no graph "the default profile should not bracket with cli" \
-  || ok "the default profile leaves the chain ends open for embedding"
+  && no graph "a graph without --stdio should not bracket with cli" \
+  || ok "a graph without --stdio leaves the chain ends open"
 
-# ...and the host profile is available when the graph really is for a host.
-host=$(cli graph "$DOC" process linux 2>/dev/null)
+# ...and --stdio wires them to the platform's standard input and output.
+host=$(cli graph "$DOC" process linux --stdio 2>/dev/null)
 printf '%s\n' "$host" | grep -q 'cli_in.stdin_out' \
-  && ok "the linux profile brackets the chain with cli" \
-  || no graph "linux profile did not emit cli edges"
+  && ok "--stdio brackets the chain with cli" \
+  || no graph "--stdio did not emit cli edges"
 
 # Fail-closed, not fail-plausible: a document declares WHAT it needs
 # (`resource orders_store required`) and never what serves it, so a binding
 # cannot be invented. Emitting a graph that points at nothing would be worse
 # than refusing.
 eff=$(hex_of examples/authoring/process_order.plan)
-out=$(cli graph "$eff" process 2>/dev/null)
+out=$(cli graph "$eff" process linux 2>/dev/null)
 case "$out" in
   *"has no binding"*)
     ok "an unbound resource is refused rather than guessed" ;;
@@ -106,7 +106,7 @@ esac
 # would look for a module named `pipeline2` and refuse the graph.
 SPLIT=$(hex_of examples/authoring/split_pipeline.plan)
 split_yaml=$E2E_GEN/split-$E2E_RUN.yaml
-cli graph "$SPLIT" process linux > "$split_yaml" 2>/dev/null
+cli graph "$SPLIT" process linux --stdio > "$split_yaml" 2>/dev/null
 
 grep -q '^  - name: pipeline2$' "$split_yaml" \
   && ok "a decision splits the compute run into two pipeline instances" \
@@ -152,7 +152,7 @@ grep -q '^wiring: \[\]$' "$emb_yaml" \
   || no graph "empty wiring is not 'wiring: []'"
 
 # A pipeline the document does not declare is a structured error.
-out=$(cli graph "$DOC" nosuch 2>/dev/null)
+out=$(cli graph "$DOC" nosuch linux 2>/dev/null)
 case "$out" in
   *"no pipeline named 'nosuch'"*) ok "an unknown pipeline is a structured error" ;;
   *) no graph "expected an unknown-pipeline error, got: '$(printf '%s' "$out" | head -1)'" ;;

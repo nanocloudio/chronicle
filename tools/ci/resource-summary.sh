@@ -3,13 +3,13 @@
 # Compose-time admission needs a per-module resource summary: the record
 # capacities, channel buffers, instrument count and declared hardware target of
 # every shipping module, in one place, kept in lockstep with the manifests. This
-# GENERATES docs/architecture/resource_summary.md from the manifests and, in CI
+# GENERATES docs/architecture/resource-summary.md from the manifests and, in CI
 # (`--check`), fails if the committed doc is stale — so the summary a deployment
 # reads is always the one the modules actually declare.
 set -u
 here="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$here" || exit 1
-DOC="docs/architecture/resource_summary.md"
+DOC="docs/architecture/resource-summary.md"
 mode="${1:---check}"
 
 gen() {
@@ -19,7 +19,7 @@ gen() {
 Generated from the module manifests (`modules/app/*/manifest.toml`); do not edit
 it by hand. Compose-time admission reads these per-module declarations to decide
 whether a target can host a graph. The constants behind these capacities are
-in [`limit_register.md`](limit_register.md). Each engine emits the 14 baseline
+in [`limit-register.md`](limit-register.md). Each engine emits the 14 baseline
 accounting instruments plus its own, and the Instruments column counts both;
 `chronicle_cli` and `sensor_intake` declare themselves exempt from observability
 and leave it blank.
@@ -107,9 +107,10 @@ SHDR
     echo "$row"
   done
   echo ""
-  echo "State arena for reference: rp2040 64 KiB, rp2350 240 KiB, bcm2712 960 MiB."
-  echo "A deployment may declare a lower capacity for itself, in which case the"
-  echo "lower of the two binds at load."
+  echo "## Related documentation"
+  echo ""
+  echo "- [limit-register.md](limit-register.md): the constants behind these capacities, and what happens at each"
+  echo "- [engines.md](engines.md): what each engine module does"
 }
 
 if [ "$mode" = "--check" ]; then

@@ -1,23 +1,24 @@
-# Multi-Version Pipelines
+# Multi-version pipelines
 
-## Overview
+This document describes how a pipeline runs several versions of its program at
+once, how a version is named and loaded, and how a release reaches a fleet.
 
 A single pipeline instance can hold several versions of its program at once and
 choose one per record: the default, or the version the record's selector names.
 A version is a tag bound to a content digest (an 8-byte sha256 prefix of its
-program), and a tag is bound once, so the
-same tag runs the same bytecode on every instance in a fleet. A fleet can run
-mixed versions during a rollout without a separate deployment per version. A
-record that names a version is never served under another. One that names none
-runs its instance's default, which can differ between instances mid-rollout.
+program), and a tag is bound once, so the same tag runs the same bytecode on
+every instance in a fleet. A fleet can run mixed versions during a rollout
+without a separate deployment per version. A record that names a version is
+never served under another. One that names none runs its instance's default,
+which can differ between instances mid-rollout.
 
 ## Version selection
 
-Each record carries its version selector in field `255` of the
-[record frame](dataplane.md#the-typed-record-frame). Whatever produces the
-record sets it; an HTTP front end, for example, would fill it from a request
-header. For each record, the pipeline resolves the selector against its loaded
-[version table](../../modules/common/version_core.rs):
+Each record carries its version selector in field `255` of the [record
+frame](engines.md#the-typed-record-frame). Whatever produces the record sets it;
+an HTTP front end, for example, would fill it from a request header. For each
+record, the pipeline resolves the selector against its loaded [version
+table](../../modules/common/version_core.rs):
 
 - an empty selector takes the default version;
 - a tag takes the version bound to that tag;
@@ -28,27 +29,28 @@ header. For each record, the pipeline resolves the selector against its loaded
   exchange contract's BUSY outcome: the request may be repeated, here once the
   version arrives or at another instance.
 
-Selection is per pipeline instance: each instance reads field 255 of the record it is
-given and resolves it against its own table.
+Selection is per pipeline instance: each instance reads field 255 of the record
+it is given and resolves it against its own table.
+
+Source: `modules/common/version_core.rs`.
 
 ## Tags are immutable
 
 A tag names one program for good, so a pinned tag means the same thing on every
 instance. Two checks hold it:
 
-- On the device, an add that names a tag already held with a different digest
-  is refused (`TagRebound`) and the table is left untouched. The same tag with
-  the same digest changes nothing, the default included.
+- On the device, an add that names a tag already held with a different digest is
+  refused (`TagRebound`) and the table is left untouched. The same tag with the
+  same digest changes nothing, the default included.
 - The platform that commits a release calls `ManifestRef::validate_successor`
   first, which refuses a manifest that rebinds a tag its predecessor bound, and
-  the `Reconciler`
-  refuses a manifest that rebinds a tag the instance holds, before it writes any
-  control message.
+  the `Reconciler` refuses a manifest that rebinds a tag the instance holds,
+  before it writes any control message.
 
 Changed code ships under a new tag. The table holds `MAX_VERSIONS` (8) entries,
 and the reconciler only adds, so drained versions are removed explicitly. It is
-bounded in bytes too: 8192 for every version's programs together (3072 on
-rp2040), and 4096 for one control message. `validate()` checks neither; the
+bounded in bytes too: `VBIN_BUF` for every version's programs together, and
+4096 for one control message. `validate()` checks neither; the
 device refuses what does not fit and keeps the table it has.
 
 The device does not recompute a version's digest: the digest is computed by the
@@ -56,6 +58,8 @@ control plane and carried in the add message. A tag dropped from a release and
 later reintroduced with new content is caught on every instance that still holds
 it; keeping a write-once record of every tag ever bound is the replicated
 store's job.
+
+Source: `modules/common/version_core.rs`, `modules/common/release_core.rs`.
 
 ## Hot reload
 
@@ -67,13 +71,16 @@ The version table changes at run time through the module's `control` port (a
   keeps the version it already resolved. A held tag must arrive with the digest
   it holds.
 - `SET_DEFAULT` repoints the default: a blue-green flip.
-- `REMOVE_VERSION` drops a drained version and frees its table entry. The default is
-  never removed (`RemovesDefault`); flip it first.
+- `REMOVE_VERSION` drops a drained version and frees its table entry. The
+  default is never removed (`RemovesDefault`); flip it first.
 
 None of these needs a restart or drops a request. `ADD_VERSION` followed by
 `SET_DEFAULT` is a cutover, and a later `SET_DEFAULT` back is a rollback. A
 control message the table refuses is counted in `rejected` and never touches the
 active table.
+
+Source: `modules/common/version_core.rs` (`vctl`),
+`modules/common/pipeline_reload_core.rs`.
 
 ## Release manifests
 
@@ -81,8 +88,8 @@ The control-plane unit is a release manifest
 ([`release_core.rs`](../../modules/common/release_core.rs) `ManifestRef`): the
 set of versions and which tag is the default.
 
-- `validate()` checks that the manifest can be represented before it is used:
-  a bounded count, tag and program lengths, digest width, unique tags, and a
+- `validate()` checks that the manifest can be represented before it is used: a
+  bounded count, tag and program lengths, digest width, unique tags, and a
   default that names a version. A bad manifest can never produce a param that
   serves the wrong version.
 - `validate_successor()` checks it against the release before it: no tag
@@ -98,6 +105,8 @@ set of versions and which tag is the default.
 The version-table byte layout has one writer,
 `version_core::write_version_entry`, shared by the param builder and the
 device's in-place reload.
+
+Source: `modules/common/release_core.rs`.
 
 ## Fleet propagation
 
@@ -119,9 +128,9 @@ default flip. A revision no newer than the last one applied changes nothing, so
 a late or repeated snapshot cannot undo a newer one.
 
 The reconciler counts a revision as applied once it has written the messages. It
-does not hear whether the pipeline took them: a pipeline that refuses one (a full
-table) counts it in its `rejected` instrument and stays behind until a newer
-revision. The platform watches that count.
+does not hear whether the pipeline took them: a pipeline that refuses one (a
+full table) counts it in its `rejected` instrument and stays behind until a
+newer revision. The platform watches that count.
 
 ## Consistency during a rollout
 
@@ -136,12 +145,12 @@ sets of loaded versions, but:
   caught up;
 - a default flips only after the versions it needs are added.
 
-A request that names a version gets that version or a `503`. A request that names
-none may get the old default from one instance and the new one from another until
-the rollout ends; pin the version where that matters.
+A request that names a version gets that version or a `503`. A request that
+names none may get the old default from one instance and the new one from
+another until the rollout ends; pin the version where that matters.
 
 ## Related documentation
 
-- [dataplane.md](dataplane.md): the pipeline module that runs the version table
+- [engines.md](engines.md): the pipeline module that runs the version table
 - [model.md](model.md): content-digest identity
 - [../guides/running.md](../guides/running.md): the toolchain applet

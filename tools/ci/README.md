@@ -23,7 +23,7 @@ gate that fails the build when the prose goes stale.**
 ## Shape 1: a hand-written register, parsed against source
 
 Used by `fluxor ci`'s `limit-register` phase, against
-`docs/architecture/limit_register.md`. Not a script here: every project carrying
+`docs/architecture/limit-register.md`. Not a script here: every project carrying
 a register is subject to the same gate, so it lives in the tool rather than being
 reimplemented per project.
 
@@ -72,7 +72,7 @@ Design rules that make this work:
 
 ## Shape 2: a generated document with a freshness diff
 
-Used by `resource-summary.sh` (`docs/architecture/resource_summary.md`) and
+Used by `resource-summary.sh` (`docs/architecture/resource-summary.md`) and
 `hop-count.sh` (`tools/ci/hop_register.md`).
 
 Where a register is written by hand and checked against source, this shape

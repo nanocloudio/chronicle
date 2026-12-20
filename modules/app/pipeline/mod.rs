@@ -720,16 +720,16 @@ fn run_decision_stage(
 
 use pipe::{
     admit_frame, decode_frame, drain_all, encode_frame, encode_frame_scratch, eval_bytes,
-    eval_decode_scratch, frame_len, is_data_field, lower_stages_kinded, parse_version_table,
-    pipeline_reload_kinded, rd_frame, record_id, request_fields, request_head, response_fields,
-    response_head, run_decision_metered, run_guard_stage, run_map_stage, run_stage_metered,
-    run_stages_with, scan_decision_container, scan_map_container, scan_stage_code,
-    scan_version_table, stage_at, stage_count, version_selector_from_frame, Accounting, Admit,
-    Answer, BlobIn, Builder, EvalError, Field, FieldMap, Inflight, Message, Mode, Pending,
-    PipeError, PlanStamp, RdFrame, Scratch, Stage, StageEval, Staged, Stamp, SysChan, Value,
-    ACCT_IS_GAUGE, ACCT_METRIC_COUNT, CARRY_FIELD, EXCHANGE_STATUS_FIELD, MAX_INSTANCE_STAGES,
-    MAX_PIPE_FIELDS, PLAN_LOG_CAP, STAGE_KIND_COMPUTE, STAGE_KIND_DECISION, STAGE_KIND_GUARD,
-    STAGE_KIND_MAP, STAGE_SCRATCH_CAP,
+    eval_decode_scratch, frame_len, frame_without, is_data_field, lower_stages_kinded,
+    parse_version_table, pipeline_reload_kinded, rd_frame, record_id, request_fields, request_head,
+    response_fields, response_head, run_decision_metered, run_guard_stage, run_map_stage,
+    run_stage_metered, run_stages_with, scan_decision_container, scan_map_container,
+    scan_stage_code, scan_version_table, stage_at, stage_count, version_selector_from_frame,
+    Accounting, Admit, Answer, BlobIn, Builder, EvalError, Field, FieldMap, Inflight, Message,
+    Mode, Pending, PipeError, PlanStamp, RdFrame, Scratch, Stage, StageEval, Staged, Stamp,
+    SysChan, Value, ACCT_IS_GAUGE, ACCT_METRIC_COUNT, CARRY_FIELD, EXCHANGE_STATUS_FIELD,
+    MAX_INSTANCE_STAGES, MAX_PIPE_FIELDS, PLAN_LOG_CAP, STAGE_KIND_COMPUTE, STAGE_KIND_DECISION,
+    STAGE_KIND_GUARD, STAGE_KIND_MAP, STAGE_SCRATCH_CAP,
 };
 
 // Telemetry emit helpers — crate root, after the SDK runtime so its primitives are in scope.
@@ -771,7 +771,7 @@ const ENC_BUF: usize = REC_BUF;
 ///
 /// `expression` and `decision` carry the same bound, and must: the three sit on
 /// one channel family, so an instance that admitted more than its downstream would
-/// pass records that instance must then refuse. `limit_register.md` records the
+/// pass records that instance must then refuse. `limit-register.md` records the
 /// coupling and the gate holds the three to one derivation.
 const TINY: bool = abi::config::TARGET_CLASS == abi::config::target_class::TINY;
 const REC_BUF: usize = if TINY { 512 } else { 4096 };
@@ -1785,7 +1785,16 @@ unsafe fn emit_request(s: &mut ModuleState, sys: &SyscallTable, out_len: usize, 
             }
         }
     } else {
-        frame
+        // The record without its carry: the carry stays here, beside the
+        // open exchange, and comes back on the response record.
+        match frame_without(frame, CARRY_FIELD as u8, &mut s.enc_out) {
+            Some(m) => core::slice::from_raw_parts(s.enc_out.as_ptr(), m),
+            None => {
+                s.inflight.cancel(slot);
+                record_failed(s, sys);
+                return;
+            }
+        }
     };
     let resp_credit = XBODY as u32;
     let method = s.method;

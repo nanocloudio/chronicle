@@ -1,8 +1,8 @@
 # Running Chronicle
 
-This guide takes a plan from source to a running graph on the `linux` target: write a
-`.plan` document, compile and seal it with the toolchain applet, lower one of
-its pipelines to a Fluxor graph, and send the graph a record.
+This guide takes a plan from source to a running graph on the `linux` target:
+write a `.plan` document, compile and seal it with the toolchain applet, lower
+one of its pipelines to a Fluxor graph, and send the graph a record.
 
 Run every command from the root of a Chronicle checkout. The `fluxor` command
 finds the project's modules and the Linux target from there.
@@ -50,16 +50,18 @@ The applet takes a document as hex, so `PLAN` holds the file's bytes in hex.
 
 `fluxor run chronicle` runs the toolchain applet from this checkout; arguments
 after `--` go to the applet. `author` compiles every body in the document, seals
-each artefact and the Plan that bundles them, and prints their digests:
+each artefact and the Plan that bundles them, and prints their digests, the
+message types' Schema first and the Plan last:
 
 ```bash
 fluxor run chronicle -- author "$PLAN" 2>/dev/null
 ```
 
 ```text
-charge f4fef83f38b27594113079d0e72ccf3d24fb46eb68088ae961232e0862f19e39
-process 8a0e4b6c6a7c2eaf3231b87b784dd48165351e47e4eac8c933fd8f981af4d727
-PLAN 08a3844010143bfcaf775684e6a9f58aba21c715b0b2d787b847221fc6047e47
+SCHEMA cfa56c0f062c3fdcd608cecab6192f291054d5e7d2d1aa8932bde411b9f6e8c1
+charge dc41e0d0b88e2992f6759cfbb5f5b290951ebd65189a6f00a96bc49731f03f9e
+process babe2a03cc4f00ebaaff091621aaf502e6a3cd0b531335d21bba410c79c341ef
+PLAN 6f906c9efcd55e0612711bb31a59463a2aaa2506f29a22552925e0077ef396dc
 ```
 
 The digests are a function of the document alone: the same source seals to the
@@ -69,11 +71,10 @@ same digests on any machine. Fluxor's log goes to standard error, which
 ## Lower a pipeline to a graph
 
 `graph` compiles the named pipeline and writes the Fluxor graph that runs it.
-The `linux` profile wires the pipeline between standard input and standard
-output:
+`--stdio` wires the pipeline between standard input and standard output:
 
 ```bash
-fluxor run chronicle -- graph "$PLAN" process linux 2>/dev/null > /tmp/chronicle-run/orders.yaml
+fluxor run chronicle -- graph "$PLAN" process linux --stdio 2>/dev/null > /tmp/chronicle-run/orders.yaml
 cat /tmp/chronicle-run/orders.yaml
 ```
 
@@ -88,6 +89,7 @@ modules:
   - name: pipeline
     params:
       ir: {hex: "01ff27000500010100000012010000000500020300000001000000010a000000000000000f120200000013"}
+      plan: {hex: "6f906c9efcd55e0612711bb31a59463a2aaa2506f29a22552925e0077ef396dc"}
 
 wiring:
   - from: cli_in.stdin_out
@@ -96,10 +98,10 @@ wiring:
     to: cli_out.bytes_in
 ```
 
-The `ir` param is the compiled pipeline. The `pipeline` module is the
-same binary for every pipeline; only this param changes. Without a profile,
-`graph` writes an embedded graph for `bcm2712`, with the chain's ends left open
-for a larger graph to wire.
+The `ir` param is the compiled pipeline, and `plan` is the digest of the Plan it
+came from, which the engine logs when it loads. The `pipeline` module is the
+same binary for every pipeline; only its params change. Without `--stdio`, the
+chain's ends are left open for a larger graph to wire.
 
 ## Send it a record
 
@@ -130,9 +132,9 @@ its input ends; `timeout` stops it, as Ctrl-C does when you run it by hand.
 
 ## Check a record without a graph
 
-`eval` runs a record through an `ir` container inside the applet, with
-no graph. It takes the container and the record as hex, and prints the result
-frame as hex:
+`eval` runs a record through an `ir` container inside the applet, with no graph.
+It takes the container and the record as hex, and prints the result frame as
+hex:
 
 ```bash
 fluxor run chronicle -- eval \
@@ -157,11 +159,13 @@ fluxor install chronicle
 fluxor exec chronicle -- author "$PLAN"
 ```
 
-`fluxor exec chronicle -- help` prints every command the applet takes. [Writing a plan](authoring.md#authoring-on-device) describes the
-authoring commands.
+`fluxor exec chronicle -- help` prints every command the applet takes. [Writing
+a plan](authoring.md#authoring-on-device) describes the authoring commands.
 
-## Next
+## Related documentation
 
 - [authoring.md](authoring.md): the whole `.plan` language
-- [../architecture/dataplane.md](../architecture/dataplane.md): what the engines do with a record
-- [../architecture/connectors.md](../architecture/connectors.md): binding a pipeline's effects to databases, brokers and HTTP
+- [../architecture/engines.md](../architecture/engines.md): what the engines do
+  with a record
+- [../architecture/connectors.md](../architecture/connectors.md): binding a
+  pipeline's effects to databases, brokers and HTTP

@@ -17,7 +17,7 @@ PG_PORT=$(free_port)
 DOC=$(xxd -p examples/authoring/process_order.plan | tr -d '\n')
 APP=$E2E_GEN/orders.yaml
 run_text "" 10 -- graph "$DOC" process linux \
-  "orders_store,pg,pg_client,0.0.1,,authority=127.0.0.1:$PG_PORT;user=app;database=orders" >"$APP"
+  "orders_store,pg,pg_client,0.0.1,,authority=127.0.0.1:$PG_PORT;user=app;database=orders" --stdio >"$APP"
 
 STORE=$(mktemp -d)
 store_log=$E2E_GEN/store.log

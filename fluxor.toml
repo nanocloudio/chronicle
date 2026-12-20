@@ -45,7 +45,7 @@ plan_compiler = "chronicle_compile"
 # authoring tool whose state is ~470 KiB, which no MCU arena holds.
 #
 # The RP shelves are not optional. Chronicle ships modules for them, so CI has to
-# build them or the per-target figures in docs/architecture/resource_summary.md go
+# build them or the per-target figures in docs/architecture/resource-summary.md go
 # stale without anyone noticing — and those figures are what compose-time admission
 # charges a graph against.
 targets = ["bcm2712", "rp2350", "rp2040"]
@@ -60,6 +60,10 @@ targets = ["bcm2712", "rp2350", "rp2040"]
 # live `assert!` condition, and that no ceiling-shaped const in a register-named
 # file is unregistered.
 limit_register_coverage = "fail"
+
+# The register's path. Fluxor's default is docs/architecture/limit_register.md;
+# the docs name files with hyphens.
+limit_register = "docs/architecture/limit-register.md"
 
 # No [ci.cargo]: this project has no cargo crate. Every unit test lives in the
 # host harness under `tests/harness/`, which `fluxor ci`'s `cargo-test (harness)`

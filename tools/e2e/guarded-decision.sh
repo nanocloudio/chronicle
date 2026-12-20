@@ -16,7 +16,7 @@ hex_of() { python3 -c 'import sys;print(open(sys.argv[1],"rb").read().hex())' "$
 DOC=$(hex_of examples/authoring/guarded_decision.plan)
 yaml=$E2E_GEN/guarded-$E2E_RUN.yaml
 mkdir -p "$E2E_GEN"
-run_text "" 10 -- graph "$DOC" process linux > "$yaml" 2>/dev/null
+run_text "" 10 -- graph "$DOC" process linux --stdio > "$yaml" 2>/dev/null
 grep -q '^target:' "$yaml" || { no guarded "the plan did not lower: $(head -1 "$yaml")"; finish; exit; }
 build_graph "$yaml" || { no guarded "guarded graph build"; finish; exit; }
 
