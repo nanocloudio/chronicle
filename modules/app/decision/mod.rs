@@ -89,14 +89,14 @@ const REC_BUF: usize = if TINY { 512 } else { 4096 };
 /// TAKEN from `pipeline_core` rather than restated, and keyed on the target class like
 /// `REC_BUF` above. A bound chosen here independently of the authoring path
 /// drifts from it in one of two directions, and both are wrong: too large, and
-/// the buffer holds a container no author can produce; too small — the RP2040
-/// floor applied everywhere — and it refuses tables this target has the arena to
+/// the buffer holds a container no author can produce; too small — the tiny
+/// class's floor applied everywhere — and it refuses tables this target has the arena to
 /// hold, at LOAD, where the only evidence is a policy that decides something else.
 ///
 /// On a full-arena target the bound is `author_core::BIN_BUF`, so the engine
 /// loads anything the authoring path can assemble. The buffer lives in module
 /// STATE, so it costs state and not a PIC frame: 16 KiB an instance above
-/// `TINY` — negligible against a 960 MiB (bcm2712) arena.
+/// `TINY` — negligible against a host's arena.
 const CONT_BUF: usize = dec::decision_cont_buf_for(abi::config::TARGET_CLASS);
 const _: () = assert!(
     abi::config::target_class::TINY == dec::CLASS_TINY

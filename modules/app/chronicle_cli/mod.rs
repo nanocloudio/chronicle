@@ -237,7 +237,7 @@ const ARGV_BUF: usize = 2 * PLAN_BUF;
 /// since a dispatch-only document still needs a decision per junction —
 /// authorize, redeem, token, refresh, revoke, introspect, userinfo, logout,
 /// consent. The cost is module state in this applet alone, which runs only
-/// where there is plenty (`hardware_targets = ["bcm2712", "linux"]`); the
+/// where there is plenty (host targets only, as its manifest declares); the
 /// engines it authors for carry the compiled programs, never the document.
 ///
 /// The sizing case is one request path carrying discovery, authn, mTLS,
@@ -2111,7 +2111,7 @@ fluxor_rt::module_facts! { state: State, stack: tc::CELC_MAX_DEPTH * 1024 + 16 *
 // Its stack depth. The build's call-graph walk measures every path except the
 // compiler's recursive descent (`Celc::expr` -> ... -> `Celc::expr`), which it
 // cannot bound, so the figure is derived by hand from the same walk over the
-// bcm2712 object (frame = the prologue's `sp` decrements, per function):
+// aarch64 object (frame = the prologue's `sp` decrements, per function):
 //
 //   * deepest acyclic path: module_step > cmd_graph > lower_pipeline_with
 //     = 25.3 KiB;

@@ -15,7 +15,8 @@ timer_class      = "agnostic"
 #              that carries `param`
 #   param      program | ir | stage_kinds | encode | response_decode; empty for
 #              the stage's own program
-#   target     the target the program is checked against (default linux)
+#   target     the target the program is checked against; the stack fills in
+#              the graph's own
 #
 # It runs the same include!'d cores as the applet (modules/common/), so there is
 # one compiler.

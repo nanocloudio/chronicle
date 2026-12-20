@@ -27,7 +27,7 @@
 # the whole document seals (as `chronicle author` prints it), for an engine's
 # `plan` param; `stage` plays no part in it. A transformation, a map and a
 # guard share their compute run's instance, and with it its `ir` and
-# `stage_kinds`. `target` is the target class the program is checked against,
+# `stage_kinds`. `target` is the target the program is checked against,
 # as `chronicle graph` checks it; left out, it is the graph's own runtime.
 stack: chronicle_compile
 version: 0.1.0

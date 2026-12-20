@@ -36,7 +36,7 @@ pub const MAX_PIPE_FIELDS: usize = MAX_BUILD_FIELDS;
 /// On a target with arena to spare the bound IS `author_core::BIN_BUF`: the
 /// engine loads anything the authoring path can assemble, which is the strongest
 /// form of the agreement and the one that needs no estimate to be right. On an
-/// RP2040-class target the arena decides instead, and the honest consequence is
+/// tiny-class target the arena decides instead, and the honest consequence is
 /// that a rich table is not deployable there — a fact about that target, not a
 /// budget every other target should be held to.
 ///
@@ -46,7 +46,7 @@ pub const MAX_PIPE_FIELDS: usize = MAX_BUILD_FIELDS;
 /// cannot cross.
 pub const MAX_CONTAINER_BIN_FULL: usize = 16384;
 
-/// The same bound on a 64 KiB-arena target (RP2040 class).
+/// The same bound on a tiny-class target (a 64 KiB arena or less).
 pub const MAX_CONTAINER_BIN: usize = 6144;
 
 // ── Target classes ──────────────────────────────────────────────────────────
@@ -63,13 +63,34 @@ pub const CLASS_TINY: u8 = 0;
 pub const CLASS_SMALL: u8 = 1;
 pub const CLASS_HOST: u8 = 2;
 
-/// The class of the fluxor target named `target`: RP2040 is tiny, RP2350
-/// small, and every other target (bcm2712, linux, wasm) a host.
-pub fn target_class_of(target: &[u8]) -> u8 {
+/// What a compile for a target checks its programs against: the target's
+/// memory class, and whether its pointers are 64 bits wide, which the bounds
+/// held on a step's stack key on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TargetFacts {
+    pub class: u8,
+    pub wide: bool,
+}
+
+impl TargetFacts {
+    pub const fn new(class: u8, wide: bool) -> TargetFacts {
+        TargetFacts { class, wide }
+    }
+}
+
+/// The largest target, which `author` holds every program to.
+pub const TARGET_LARGEST: TargetFacts = TargetFacts::new(CLASS_HOST, true);
+
+/// Fluxor's facts for the target named `target`, as its SDK sets them for a
+/// module built there (`abi::config::TARGET_CLASS`, and the pointer width of
+/// the target's module ABI). Fluxor does not yet report them to a compile, so
+/// they are restated here, once; an empty name is the largest target.
+pub fn target_facts(target: &[u8]) -> TargetFacts {
     match target {
-        b"rp2040" => CLASS_TINY,
-        b"rp2350" => CLASS_SMALL,
-        _ => CLASS_HOST,
+        b"rp2040" => TargetFacts::new(CLASS_TINY, false),
+        b"rp2350" => TargetFacts::new(CLASS_SMALL, false),
+        b"wasm" => TargetFacts::new(CLASS_HOST, false),
+        _ => TARGET_LARGEST,
     }
 }
 
@@ -162,13 +183,13 @@ pub const AGG_KEY_CAP: usize = 48;
 /// Bytes of strings an aggregation's key, event time, or an operator's selector
 /// or filter may build for one event.
 pub const AGG_EVENT_SCRATCH: usize = 128;
-/// The strings an aggregation's `emit` may build on `class`: what its engine
-/// declares as `EMIT_SCRATCH` there.
-pub const fn agg_emit_scratch_for(class: u8) -> usize {
-    if class == CLASS_HOST {
-        2 * agg_frame_max_for(class)
+/// The strings an aggregation's `emit` may build on target `t`: what its
+/// engine declares as `EMIT_SCRATCH` there.
+pub const fn agg_emit_scratch_for(t: TargetFacts) -> usize {
+    if t.wide {
+        2 * agg_frame_max_for(t.class)
     } else {
-        agg_frame_max_for(class)
+        agg_frame_max_for(t.class)
     }
 }
 /// Buckets of an aggregation's refusal record.
@@ -676,26 +697,26 @@ pub fn encode_frame_scratch(
 /// Keyed on pointer width, as `MAX_BUILD_FIELDS` is, because the arena is on
 /// the step's STACK (every engine that runs a stage, and the CLI that dry-runs
 /// one, declares it the same way, so the two cannot disagree): a 64-bit core
-/// gives a module at least 64 KiB of stack, an isolated 32-bit RP core 2 KiB,
+/// gives a module at least 64 KiB of stack, a 32-bit core as little as 2 KiB,
 /// where 512 B is what fits beside the field tables.
 pub const STAGE_SCRATCH_CAP: usize = if cfg!(target_pointer_width = "64") {
-    STAGE_SCRATCH_HOST
+    STAGE_SCRATCH_64
 } else {
-    STAGE_SCRATCH_RP
+    STAGE_SCRATCH_32
 };
-/// [`STAGE_SCRATCH_CAP`] on a 64-bit core (every host-class target).
-pub const STAGE_SCRATCH_HOST: usize = 12288;
-/// [`STAGE_SCRATCH_CAP`] on a 32-bit RP core (the tiny and small classes).
-pub const STAGE_SCRATCH_RP: usize = 512;
+/// [`STAGE_SCRATCH_CAP`] on a 64-bit core.
+pub const STAGE_SCRATCH_64: usize = 12288;
+/// [`STAGE_SCRATCH_CAP`] on a 32-bit core.
+pub const STAGE_SCRATCH_32: usize = 512;
 
-/// The stage scratch arena of a target of `class`: what an engine built for
-/// it declares as [`STAGE_SCRATCH_CAP`]. A compile for a target checks against
+/// The stage scratch arena of target `t`: what an engine built for it
+/// declares as [`STAGE_SCRATCH_CAP`]. A compile for a target checks against
 /// this, not against the arena of the machine doing the compiling.
-pub const fn stage_scratch_cap_for(class: u8) -> usize {
-    if class == CLASS_HOST {
-        STAGE_SCRATCH_HOST
+pub const fn stage_scratch_cap_for(t: TargetFacts) -> usize {
+    if t.wide {
+        STAGE_SCRATCH_64
     } else {
-        STAGE_SCRATCH_RP
+        STAGE_SCRATCH_32
     }
 }
 

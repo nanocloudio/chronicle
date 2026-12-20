@@ -270,7 +270,7 @@ pub const SEAL_BUF: usize = 3 * MAX_CONTAINER_BIN_FULL;
 ///
 /// Held against `HOST`, which is the one a full-arena engine sizes to:
 /// equality there means such an engine loads anything assembled here. `TINY` is
-/// deliberately below this — an RP2040-class target admits less than the
+/// deliberately below this — a tiny-class target admits less than the
 /// CLI can produce, and that gap is a property of the target rather than a
 /// mistake, so it is not what this assert guards.
 const _: () = assert!(BIN_BUF >= MAX_CONTAINER_BIN_FULL);
@@ -1029,7 +1029,7 @@ pub fn rule_part(buf: &mut [u8; 24], k: usize, what: &[u8]) -> usize {
 /// on every record that lets it finish ([`scratch_floor`]): the program can
 /// never complete there, so it is refused when it is authored, with the
 /// numbers, rather than at load or per record. `author` checks against the
-/// largest arena ([`STAGE_SCRATCH_HOST`]), since what it seals runs on any
+/// largest arena ([`STAGE_SCRATCH_64`]), since what it seals runs on any
 /// target, and `graph` against its target's ([`stage_scratch_cap_for`]).
 pub fn scratch_over(code: &[u8], cap: usize) -> Option<usize> {
     let f = scratch_floor(code);
@@ -1073,7 +1073,7 @@ fn ir_floor_over(ir: &[u8], code: &mut [u8], cap: usize) -> Option<usize> {
 /// part 0 the key, 1 the event time, 2 the emit, and 3 on an operator's
 /// selector or filter. The key, time, selectors and filters share
 /// [`AGG_EVENT_SCRATCH`]; the emit has [`agg_emit_scratch_for`].
-fn agg_floor_over(agg_ir: &[u8], code: &mut [u8], class: u8) -> Option<(u8, usize, usize)> {
+fn agg_floor_over(agg_ir: &[u8], code: &mut [u8], t: TargetFacts) -> Option<(u8, usize, usize)> {
     let prog = |at: usize| -> Option<(&[u8], usize)> {
         let n = u16::from_le_bytes([*agg_ir.get(at)?, *agg_ir.get(at + 1)?]) as usize;
         Some((agg_ir.get(at + 2..at + 2 + n)?, at + 2 + n))
@@ -1089,7 +1089,7 @@ fn agg_floor_over(agg_ir: &[u8], code: &mut [u8], class: u8) -> Option<(u8, usiz
     for part in 0..3u8 {
         let (ir, next) = prog(at)?;
         let cap = if part == 2 {
-            agg_emit_scratch_for(class)
+            agg_emit_scratch_for(t)
         } else {
             AGG_EVENT_SCRATCH
         };
@@ -1670,11 +1670,7 @@ fn agg_fit_refused(
     arena: &PlanArena,
     target: &[u8],
 ) -> Option<(usize, i32)> {
-    let class = if target.is_empty() {
-        CLASS_HOST
-    } else {
-        target_class_of(target)
-    };
+    let class = target_facts(target).class;
     let step = if ag.window_step_ms > 0 {
         ag.window_step_ms
     } else {
@@ -2521,14 +2517,14 @@ fn author_with_refs(
                 )
             }
         };
-        if let Some(f) = scratch_over(&code[..clen], STAGE_SCRATCH_HOST) {
+        if let Some(f) = scratch_over(&code[..clen], STAGE_SCRATCH_64) {
             return (
                 scratch_refused(
                     &mut *st_out,
                     d.name.of(src),
                     b"the body",
                     f,
-                    STAGE_SCRATCH_HOST,
+                    STAGE_SCRATCH_64,
                 ),
                 1,
             );
@@ -2676,14 +2672,14 @@ fn author_with_refs(
                 )
             }
         };
-        if let Some(f) = scratch_over(&code[..clen], STAGE_SCRATCH_HOST) {
+        if let Some(f) = scratch_over(&code[..clen], STAGE_SCRATCH_64) {
             return (
                 scratch_refused(
                     &mut *st_out,
                     d.name.of(src),
                     b"the predicate",
                     f,
-                    STAGE_SCRATCH_HOST,
+                    STAGE_SCRATCH_64,
                 ),
                 1,
             );
@@ -2769,7 +2765,7 @@ fn author_with_refs(
                     );
                 }
             }
-            if let Some(f) = scratch_over(in_pool(pool, wcode[k]), STAGE_SCRATCH_HOST) {
+            if let Some(f) = scratch_over(in_pool(pool, wcode[k]), STAGE_SCRATCH_64) {
                 let mut what = [0u8; 24];
                 let q = append(&mut what, 0, b"rule ");
                 let q = append_u32(&mut what, q, k as u32);
@@ -2780,7 +2776,7 @@ fn author_with_refs(
                         d.name.of(src),
                         &what[..q],
                         f,
-                        STAGE_SCRATCH_HOST,
+                        STAGE_SCRATCH_64,
                     ),
                     1,
                 );
@@ -2808,7 +2804,7 @@ fn author_with_refs(
                     );
                 }
             }
-            if let Some(f) = scratch_over(in_pool(pool, ocode[k]), STAGE_SCRATCH_HOST) {
+            if let Some(f) = scratch_over(in_pool(pool, ocode[k]), STAGE_SCRATCH_64) {
                 let mut what = [0u8; 24];
                 let q = append(&mut what, 0, b"rule ");
                 let q = append_u32(&mut what, q, k as u32);
@@ -2819,7 +2815,7 @@ fn author_with_refs(
                         d.name.of(src),
                         &what[..q],
                         f,
-                        STAGE_SCRATCH_HOST,
+                        STAGE_SCRATCH_64,
                     ),
                     1,
                 );
@@ -2849,14 +2845,14 @@ fn author_with_refs(
             }
         };
         let dcode = in_pool(pool, (used, dlen));
-        if let Some(f) = scratch_over(dcode, STAGE_SCRATCH_HOST) {
+        if let Some(f) = scratch_over(dcode, STAGE_SCRATCH_64) {
             return (
                 scratch_refused(
                     &mut *st_out,
                     d.name.of(src),
                     b"the default",
                     f,
-                    STAGE_SCRATCH_HOST,
+                    STAGE_SCRATCH_64,
                 ),
                 1,
             );
@@ -3241,7 +3237,7 @@ fn author_with_refs(
                 );
             }
         }
-        let emit_cap = agg_emit_scratch_for(CLASS_HOST);
+        let emit_cap = agg_emit_scratch_for(TARGET_LARGEST);
         if let Some(f) = scratch_over(in_pool(pool, (used, eclen)), emit_cap) {
             let name = ag.name.of(src);
             return (agg_scratch_refused(&mut *st_out, name, 2, f, emit_cap), 1);
@@ -3719,7 +3715,7 @@ pub fn plan_graph_stages<'a>(
             if let Some(o) = operation.filter(|o| o.raw) {
                 // Its answer is read by a `response_decode`, which a tiny
                 // instance does not hold.
-                if target_class_of(target) == CLASS_TINY {
+                if target_facts(target).class == CLASS_TINY {
                     let mut p = append(&mut *st_out, 0, b"error: operation '");
                     p = append(&mut *st_out, p, st.operation.of(src));
                     p = append(&mut *st_out, p, b"' of '");
@@ -3867,7 +3863,7 @@ pub fn plan_graph_stages<'a>(
                 d.default.of(src),
                 &mut st_cont[used..],
                 &mut *st_code,
-                stage_scratch_cap_for(target_class_of(target)),
+                stage_scratch_cap_for(target_facts(target)),
             ) {
                 Ok(v) => v,
                 Err(RegError::Scratch(f)) => {
@@ -3877,7 +3873,7 @@ pub fn plan_graph_stages<'a>(
                             target_name,
                             b"a branch",
                             f,
-                            stage_scratch_cap_for(target_class_of(target)),
+                            stage_scratch_cap_for(target_facts(target)),
                         ),
                         1,
                     ));
@@ -3898,7 +3894,7 @@ pub fn plan_graph_stages<'a>(
                     ));
                 }
             };
-            let room = decision_cont_buf_for(target_class_of(target));
+            let room = decision_cont_buf_for(target_facts(target).class);
             if dn > room {
                 return Err((
                     too_large_for(&mut *st_out, b"decision '", target_name, dn, room, target),
@@ -3961,7 +3957,7 @@ pub fn plan_graph_stages<'a>(
             };
             // The `ir` param arrives in, and lowers into, buffers of the
             // target's size.
-            let room = agg_cont_buf_for(target_class_of(target));
+            let room = agg_cont_buf_for(target_facts(target).class);
             let lowered = lower_def(&st_cont[used..used + n], &mut *st_code).unwrap_or(usize::MAX);
             if n > room || lowered > room {
                 return Err((
@@ -4005,8 +4001,8 @@ pub fn plan_graph_stages<'a>(
     // Each program against its arena on this target, not on the machine
     // compiling it: one that cannot finish there would be refused at load. A
     // decision was checked as it compiled.
-    let class = target_class_of(target);
-    let cap = stage_scratch_cap_for(class);
+    let facts = target_facts(target);
+    let cap = stage_scratch_cap_for(facts);
     for i in 0..n_stages {
         let (off, len) = spans[i];
         let bytes = &st_cont[off..off + len];
@@ -4019,7 +4015,7 @@ pub fn plan_graph_stages<'a>(
                 .get(MAP_HEADER + 6..)
                 .and_then(|code| scratch_over(code, cap)),
             AGGREGATION => {
-                if let Some((part, f, c)) = agg_floor_over(bytes, &mut *st_code, class) {
+                if let Some((part, f, c)) = agg_floor_over(bytes, &mut *st_code, facts) {
                     return Err((agg_scratch_refused(&mut *st_out, name, part, f, c), 1));
                 }
                 None

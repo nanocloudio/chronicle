@@ -300,8 +300,8 @@ fn close(s: &mut State) {
 }
 
 fn step_compile(s: &mut State) {
-    // The stack fills it with the graph's runtime and holds it to the four
-    // target classes.
+    // The stack fills it with the graph's runtime and holds it to the targets
+    // Chronicle builds for.
     let target: &[u8] = &s.target[..s.target_len];
     let w = &mut s.w;
     let mut arena = w.tables.arena();

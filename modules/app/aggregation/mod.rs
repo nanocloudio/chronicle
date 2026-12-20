@@ -43,8 +43,8 @@ pub mod agg {
     // holds, not a packing trick. A graph needing more partitions on a 64 KiB die
     // partitions the keyspace across nodes, which is the answer the limit register
     // gives for every other capacity here. Overflow is counted and never silent at
-    // either size: `lane_overflows` and `pane_overflows` mean the same thing on an
-    // RP2040 as on a Pi 5.
+    // either size: `lane_overflows` and `pane_overflows` mean the same thing on a
+    // tiny target as on a host.
     //
     // What each class holds is defined once, in `pipeline_core`, where
     // `chronicle graph` reads it for the target it lowers for.
@@ -91,10 +91,11 @@ include!("../../common/telemetry_core.rs");
 ///
 /// Three classes rather than two, because this module's buffers span two orders of
 /// magnitude and the middle one carries its own answer: at the full capacities the
-/// engine asks more than RP2350's 245,760 B arena as well as RP2040's 65,536 B. A single MCU class would therefore have to be the smallest
-/// one, and an RP2350 would hold a fraction of what its arena can afford.
+/// engine asks more than a small target's arena as well as a tiny one's. A single
+/// MCU class would therefore have to be the smallest one, and a small target
+/// would hold a fraction of what its arena can afford.
 ///
-/// RP2040 class: the whole arena is 64 KiB.
+/// Tiny class: the whole arena is 64 KiB or less.
 const TINY: bool = abi::config::TARGET_CLASS == abi::config::target_class::TINY;
 /// This target's class, as `pipeline_core` numbers the classes it sizes by.
 const CLASS: u8 = abi::config::TARGET_CLASS;
@@ -103,7 +104,7 @@ const _: () = assert!(
         && abi::config::target_class::SMALL == agg::CLASS_SMALL
         && abi::config::target_class::HOST == agg::CLASS_HOST
 );
-/// RP2350 class: an MCU, but not that one (or the tiny one).
+/// Small class or below: an MCU of either size.
 const SMALL: bool = abi::config::TARGET_CLASS <= abi::config::target_class::SMALL;
 
 /// Pick a capacity for this target's class.
@@ -131,7 +132,7 @@ const REC_BUF: usize = by_arena(512, 1024, 4096);
 ///
 /// It is the dominant term in the emission queue, which holds a whole event's
 /// fan-out, so every byte here costs `EMIT_FRAMES_PER_EVENT` bytes of state — 256
-/// of them on RP2350 and 2,048 on a host. That leverage is why the MCU classes
+/// of them on a small target and 2,048 on a host. That leverage is why the MCU classes
 /// take 128 (`agg_frame_max_for`): an aggregation result is a key plus a handful
 /// of operator values.
 const EMIT_FRAME_MAX: usize = agg::EMIT_FRAME_CAP;

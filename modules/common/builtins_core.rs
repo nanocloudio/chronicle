@@ -271,8 +271,8 @@ fn is_ascii_ws(b: u8) -> bool {
 /// out-of-range rather than clamping).
 ///
 /// Range-checked as an `i64` before it becomes a `usize`. Converting first would
-/// truncate on a 32-bit core, so an index of 2^32 would read as 0 on an RP part
-/// and be out of range on a Pi 5 — one program, two answers.
+/// truncate on a 32-bit core, so an index of 2^32 would read as 0 on a 32-bit
+/// target and be out of range on a 64-bit one — one program, two answers.
 fn checked_index(i: i64, len: usize) -> Result<usize, EvalError> {
     match usize::try_from(i) {
         Ok(u) if u <= len => Ok(u),
@@ -353,7 +353,7 @@ fn b64_val(c: u8) -> Option<u8> {
 ///
 /// No builtin holds a buffer of its own on the stack. This body is inlined into
 /// the evaluator loop, so a local array here is paid by every evaluation — not
-/// only by the call that uses it — and on an RP part running under MPU isolation
+/// only by the call that uses it — and on a 32-bit core running under MPU isolation
 /// the whole of that loop runs on a 2 KiB process stack.
 pub fn call_builtin<'a>(
     id: u16,
