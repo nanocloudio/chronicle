@@ -17,6 +17,7 @@ cd "$here" || exit 1
 declare -A EXEMPT=(
   [syschan_core.rs]="the one production Chan impl over SyscallTable (one of five cores on the seam — see tools/ci/unsafe-seam.sh); host-driven via the ScriptChan fake, exercised live by every *_e2e graph"
   [telemetry_core.rs]="emit helpers over dev_telemetry_* syscalls; covered end to end by tools/e2e/telemetry.sh, which asserts emitted VALUES through a subscribed consumer"
+  [wake_core.rs]="arms the next wake over the dev_wake_* syscalls; every engine graph E2E stalls without it, since a module is stepped only when woken"
 )
 # (4) Cores that require provider-fake suites and that
 #     do not yet have them. Tracked debt, not silent — printed prominently.

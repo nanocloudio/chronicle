@@ -24,8 +24,10 @@ buffer behind it are one number on every target.
 | aggregation | bcm2712,rp2350,rp2040,linux | assigned_in | input | 64 | 256 | 27 |
 | aggregation | bcm2712,rp2350,rp2040,linux | leader_in | input | 64 | 256 | 27 |
 | chronicle_cli | bcm2712,linux | args | input |  | 131328 |  |
-| chronicle_cli | bcm2712,linux | stdout | output |  | 40960 |  |
-| chronicle_cli | bcm2712,linux | exit | output |  | 16 |  |
+| chronicle_cli | bcm2712,linux | stdout | output | 36864 | 40960 |  |
+| chronicle_cli | bcm2712,linux | exit | output | 4 | 16 |  |
+| chronicle_compile | process | output | output | 4096 | 4098 |  |
+| chronicle_compile | process | diagnostics | output | 4096 | 4098 |  |
 | decision | bcm2712,rp2040,rp2350,linux | record_in | input | 4096 (thumbv6m 512) | 4096 (thumbv6m 512) | 22 |
 | decision | bcm2712,rp2040,rp2350,linux | result_out | output | 4096 (thumbv6m 512) | 4098 (thumbv6m 514) | 22 |
 | expression | bcm2712,rp2040,rp2350,linux | record_in | input | 4096 (thumbv6m 512) | 4096 (thumbv6m 512) | 17 |
@@ -56,7 +58,7 @@ module does not declare that target.
 | Module | bcm2712 | rp2350 | rp2040 |
 |---|---:|---:|---:|
 | aggregation | 899,648 | 116,928 | 13,632 |
-| chronicle_cli | 484,224 | n/a | n/a |
+| chronicle_cli | 484,160 | n/a | n/a |
 | chronicle_compile | n/a | n/a | n/a |
 | decision | 24,832 | 24,832 | 7,424 |
 | expression | 9,408 | 9,408 | 2,240 |

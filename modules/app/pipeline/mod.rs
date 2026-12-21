@@ -138,10 +138,33 @@ unsafe fn resolve_request(s: &mut ModuleState, sys: &SyscallTable, refused: Opti
     s.in_slot = -1;
 }
 
+/// Place the `n`-byte record in `req_buf` on `request_out`, or hold it. One
+/// that can never land is recorded in `exchange_refused`, and nothing more is
+/// sent.
+unsafe fn send_req(s: &mut ModuleState, sys: &SyscallTable, n: usize) {
+    if s.exchange_refused != 0 {
+        return;
+    }
+    if let Err(rc) = s.req_box.send(sys, s.req_out_chan, &s.req_buf, n) {
+        s.exchange_refused = rc;
+    }
+}
+
+/// Place the `n`-byte record in `resp_buf` on `response_out`, or hold it; as
+/// [`send_req`].
+unsafe fn send_resp(s: &mut ModuleState, sys: &SyscallTable, n: usize) {
+    if s.exchange_refused != 0 {
+        return;
+    }
+    if let Err(rc) = s.resp_box.send(sys, s.resp_out_chan, &s.resp_buf, n) {
+        s.exchange_refused = rc;
+    }
+}
+
 /// Answer an exchange with a status and no body, on `response_out`.
 unsafe fn respond_status(s: &mut ModuleState, sys: &SyscallTable, id: &ExchangeId, code: u16) {
     if let Some(n) = exchange_http::write_response(id, code, b"", b"", &mut s.resp_buf) {
-        s.resp_box.send(sys, s.resp_out_chan, &s.resp_buf, n);
+        send_resp(s, sys, n);
     }
 }
 
@@ -187,6 +210,7 @@ unsafe fn read_record(s: &mut ModuleState, sys: &SyscallTable, ch: i32) -> usize
     if n <= 0 {
         0
     } else {
+        s.moved = true;
         n as usize
     }
 }
@@ -207,11 +231,13 @@ unsafe fn requester_step(s: &mut ModuleState, sys: &SyscallTable) {
         let outch = SysChan::new(sys, s.out_chan);
         match s.reply_pending.drain(&outch, &s.reply_buf) {
             Staged::Delivered => {
+                s.moved = true;
                 s.acct.output_drained(plen);
                 s.acct.input_succeeded();
             }
             Staged::Pending => {}
             Staged::Failed(_) => {
+                s.moved = true;
                 s.reply_pending = Pending { off: 0, len: 0 };
                 s.acct.output_failed_pending(plen);
                 s.acct.input_failed();
@@ -433,7 +459,7 @@ unsafe fn provider_intake(s: &mut ModuleState, sys: &SyscallTable) -> Option<usi
     }
     if let Some((id, bytes)) = s.collector.take_grant() {
         if let Some(m) = exchange::write_credit(&id, bytes, &mut s.resp_buf) {
-            s.resp_box.send(sys, s.resp_out_chan, &s.resp_buf, m);
+            send_resp(s, sys, m);
         }
     }
     let at = match done {
@@ -518,7 +544,7 @@ unsafe fn relay_intake(s: &mut ModuleState, sys: &SyscallTable) -> Option<usize>
         for (d, x) in s.req_buf.iter_mut().zip(rec.iter()) {
             *d = *x;
         }
-        s.req_box.send(sys, s.req_out_chan, &s.req_buf, n);
+        send_req(s, sys, n);
         return None;
     }
     s.acct.admit_input(n as u64);
@@ -576,7 +602,7 @@ unsafe fn relay_response(s: &mut ModuleState, sys: &SyscallTable) {
         *d = *x;
     }
     s.relayed = s.relayed.wrapping_add(1);
-    s.resp_box.send(sys, s.resp_out_chan, &s.resp_buf, n);
+    send_resp(s, sys, n);
 }
 
 /// Send the next request owed to the provider — lost to a LINK_DOWN or opened
@@ -594,7 +620,9 @@ unsafe fn replay_step(s: &mut ModuleState, sys: &SyscallTable) {
     }
     s.inflight.replayed(at);
     s.replayed = s.replayed.wrapping_add(1);
-    s.req_box.send(sys, s.req_out_chan, &s.req_buf, n);
+    // The next replay owed goes in the next pass.
+    s.moved = true;
+    send_req(s, sys, n);
 }
 // Evaluator + staged executor + container codec + hex codec — identical source
 // to the host harness (tests/harness), all in ONE module so cross-references resolve.
@@ -734,6 +762,8 @@ use pipe::{
 
 // Telemetry emit helpers — crate root, after the SDK runtime so its primitives are in scope.
 include!("../../common/telemetry_core.rs");
+// The step's next wake, armed once before it returns.
+include!("../../common/wake_core.rs");
 
 const PROG_BUF: usize = pipe::PIPE_PROG_BUF;
 /// The trailing encoder's output and the ingress decoder's frame: one record,
@@ -862,6 +892,10 @@ struct ModuleState {
     /// Response records written on `response_out`, held likewise.
     resp_buf: [u8; XREC],
     resp_box: ExchangeOutbox,
+    /// The answer a record either exchange port can never carry was refused
+    /// with; 0 when none was. Nothing more is sent once it is set, and the
+    /// step fails with it.
+    exchange_refused: i32,
     /// The relayed HEAD in flight: its exchange, whether it is still owed an
     /// outcome, its flags, method, response credit, and where its inline body
     /// sits in `xrec`.
@@ -960,6 +994,9 @@ struct ModuleState {
     mode: u8,
     /// Wall-clock ms of the last telemetry publish (throttle state).
     tlm_last_ms: u64,
+    /// This step read or delivered a record, so the next pass looks for the
+    /// next one: bytes left unread on an input do not step the module again.
+    moved: bool,
 }
 
 fluxor_rt::define_params! {
@@ -1130,6 +1167,7 @@ pub extern "C" fn module_new(
         s.link_up = true;
         s.req_box = ExchangeOutbox::new();
         s.resp_box = ExchangeOutbox::new();
+        s.exchange_refused = 0;
         s.relay_id = ExchangeId::NONE;
         s.relay_open = false;
         s.owed_id = ExchangeId::NONE;
@@ -1342,379 +1380,412 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
-        // A relay is on its exchanges' answer path too, so a request it cannot
-        // pass on is still answered; the provider's answers pass through it.
-        let relay_req = s.req_in_chan >= 0 && s.req_out_chan >= 0;
-        let requester = s.req_out_chan >= 0 && s.resp_in_chan >= 0 && !relay_req;
-        let relay_resp = s.resp_in_chan >= 0 && s.resp_out_chan >= 0 && !requester;
-        // An instance with no program is still configured when it plays an exchange
-        // role: a requester or a relay with no stages carries records as they
-        // are, and so does a provider.
-        let unconfigured = s.vbin_len == 0
-            && s.enc_len == 0
-            && s.dec_len == 0
-            && s.req_in_chan < 0
-            && s.req_out_chan < 0
-            && !s.answer;
-
-        s.mode = if s.faulted != 0 {
-            Mode::Faulted.as_u8()
-        } else if unconfigured {
-            Mode::AwaitingConfig.as_u8()
-        } else if !s.pending.is_empty()
-            || s.req_box.holding()
-            || s.resp_box.holding()
-            || (requester && !s.inflight.has_room())
-        {
-            // A full in-flight window or a held exchange record blocks exactly
-            // as a retained output does: backpressure by channel, never by
-            // dropping.
-            Mode::OutputBlocked.as_u8()
-        } else {
-            Mode::Ready.as_u8()
-        };
-        if let Some((midx, t)) = tlm_tick(sys, &mut s.tlm_last_ms) {
-            // ids 0..13: the baseline accounting block.
-            acct_emit(sys, midx, t, 0, &s.acct);
-            // ids 14..: pipeline's own instruments. module_mode, the init/reload
-            // fault flag, the two reload-CONTROL counters (control-plane counters,
-            // not record dispositions), and version-unavailable (a split of
-            // inputs_failed: records that named a version this instance does not
-            // hold, refused rather than run under another).
-            let b = ACCT_METRIC_COUNT as u16;
-            tlm_gauge(sys, midx, t, b, s.mode as u64);
-            tlm_gauge(sys, midx, t, b + 1, s.faulted as u64);
-            tlm_counter(sys, midx, t, b + 2, s.reloads as u64);
-            tlm_counter(sys, midx, t, b + 3, s.rejected as u64);
-            tlm_counter(sys, midx, t, b + 4, s.unavailable as u64);
-            // work units — VM instructions across every stage executed (incl. routes).
-            tlm_counter(sys, midx, t, b + 5, s.acct.work_units);
-            // Requester: the in-flight window, and what became of what left it.
-            tlm_gauge(sys, midx, t, b + 6, s.inflight.open_count() as u64);
-            tlm_counter(sys, midx, t, b + 7, s.refused as u64);
-            tlm_counter(sys, midx, t, b + 8, s.answers as u64);
-            tlm_counter(sys, midx, t, b + 9, s.answers_failed as u64);
-            tlm_counter(sys, midx, t, b + 10, s.replayed as u64);
-            tlm_counter(sys, midx, t, b + 11, s.link_downs as u64);
-            // Provider: requests answered as a sink, and requests refused.
-            tlm_counter(sys, midx, t, b + 12, s.answered as u64);
-            tlm_counter(sys, midx, t, b + 13, s.requests_refused as u64);
-            tlm_counter(sys, midx, t, b + 14, s.relayed as u64);
-            tlm_counter(sys, midx, t, b + 15, s.carry_refused as u64);
-            tlm_counter(sys, midx, t, b + 16, s.over_bound as u64);
-            tlm_counter(sys, midx, t, b + 17, s.resync_bytes as u64);
+        // Nothing wired in: no record, request, answer or reload can ever arrive.
+        if s.in_chan < 0 && s.req_in_chan < 0 && s.resp_in_chan < 0 && s.ctrl_chan < 0 {
+            return StepReturn::Done;
         }
+        let mut w = Wake::new(dev_millis(sys));
+        // One unit a step. A step that moved one (`moved`) looks for the next in
+        // the next pass; one that moved nothing waits for a write to an input or
+        // the drain of an output it found full.
+        s.moved = false;
+        let r = step(s, sys);
+        w.again_if(s.moved);
+        if let Some(at) = tlm_next_ms(sys, s.tlm_last_ms) {
+            w.at(at);
+        }
+        w.arm(sys);
+        // A record an exchange port can never carry: holding it would wait
+        // for a drain that cannot help.
+        if s.exchange_refused != 0 {
+            return StepReturn::error(s.exchange_refused);
+        }
+        r
+    }
+}
 
-        // 0. A held exchange record goes before anything else: every answer,
-        //    grant and request is delivered, never dropped, and in order.
-        if !s.req_box.flush(sys, s.req_out_chan, &s.req_buf)
-            || !s.resp_box.flush(sys, s.resp_out_chan, &s.resp_buf)
-        {
+unsafe fn step(s: &mut ModuleState, sys: &SyscallTable) -> StepReturn {
+    // A relay is on its exchanges' answer path too, so a request it cannot
+    // pass on is still answered; the provider's answers pass through it.
+    let relay_req = s.req_in_chan >= 0 && s.req_out_chan >= 0;
+    let requester = s.req_out_chan >= 0 && s.resp_in_chan >= 0 && !relay_req;
+    let relay_resp = s.resp_in_chan >= 0 && s.resp_out_chan >= 0 && !requester;
+    // An instance with no program is still configured when it plays an exchange
+    // role: a requester or a relay with no stages carries records as they
+    // are, and so does a provider.
+    let unconfigured = s.vbin_len == 0
+        && s.enc_len == 0
+        && s.dec_len == 0
+        && s.req_in_chan < 0
+        && s.req_out_chan < 0
+        && !s.answer;
+
+    s.mode = if s.faulted != 0 {
+        Mode::Faulted.as_u8()
+    } else if unconfigured {
+        Mode::AwaitingConfig.as_u8()
+    } else if !s.pending.is_empty()
+        || s.req_box.holding()
+        || s.resp_box.holding()
+        || (requester && !s.inflight.has_room())
+    {
+        // A full in-flight window or a held exchange record blocks exactly
+        // as a retained output does: backpressure by channel, never by
+        // dropping.
+        Mode::OutputBlocked.as_u8()
+    } else {
+        Mode::Ready.as_u8()
+    };
+    if let Some((midx, t)) = tlm_tick(sys, &mut s.tlm_last_ms) {
+        // ids 0..13: the baseline accounting block.
+        acct_emit(sys, midx, t, 0, &s.acct);
+        // ids 14..: pipeline's own instruments. module_mode, the init/reload
+        // fault flag, the two reload-CONTROL counters (control-plane counters,
+        // not record dispositions), and version-unavailable (a split of
+        // inputs_failed: records that named a version this instance does not
+        // hold, refused rather than run under another).
+        let b = ACCT_METRIC_COUNT as u16;
+        tlm_gauge(sys, midx, t, b, s.mode as u64);
+        tlm_gauge(sys, midx, t, b + 1, s.faulted as u64);
+        tlm_counter(sys, midx, t, b + 2, s.reloads as u64);
+        tlm_counter(sys, midx, t, b + 3, s.rejected as u64);
+        tlm_counter(sys, midx, t, b + 4, s.unavailable as u64);
+        // work units — VM instructions across every stage executed (incl. routes).
+        tlm_counter(sys, midx, t, b + 5, s.acct.work_units);
+        // Requester: the in-flight window, and what became of what left it.
+        tlm_gauge(sys, midx, t, b + 6, s.inflight.open_count() as u64);
+        tlm_counter(sys, midx, t, b + 7, s.refused as u64);
+        tlm_counter(sys, midx, t, b + 8, s.answers as u64);
+        tlm_counter(sys, midx, t, b + 9, s.answers_failed as u64);
+        tlm_counter(sys, midx, t, b + 10, s.replayed as u64);
+        tlm_counter(sys, midx, t, b + 11, s.link_downs as u64);
+        // Provider: requests answered as a sink, and requests refused.
+        tlm_counter(sys, midx, t, b + 12, s.answered as u64);
+        tlm_counter(sys, midx, t, b + 13, s.requests_refused as u64);
+        tlm_counter(sys, midx, t, b + 14, s.relayed as u64);
+        tlm_counter(sys, midx, t, b + 15, s.carry_refused as u64);
+        tlm_counter(sys, midx, t, b + 16, s.over_bound as u64);
+        tlm_counter(sys, midx, t, b + 17, s.resync_bytes as u64);
+    }
+
+    // 0. A held exchange record goes before anything else: every answer,
+    //    grant and request is delivered, never dropped, and in order.
+    let clear = match s.req_box.flush(sys, s.req_out_chan, &s.req_buf) {
+        Ok(true) => s.resp_box.flush(sys, s.resp_out_chan, &s.resp_buf),
+        other => other,
+    };
+    match clear {
+        Ok(true) => {}
+        Ok(false) => return StepReturn::Continue,
+        Err(rc) => return StepReturn::error(rc),
+    }
+
+    // 0b. The requester's answers, and the replays a LINK_DOWN owes.
+    if requester {
+        requester_step(s, sys);
+        replay_step(s, sys);
+        if s.req_box.holding() {
             return StepReturn::Continue;
         }
-
-        // 0b. The requester's answers, and the replays a LINK_DOWN owes.
-        if requester {
-            requester_step(s, sys);
-            replay_step(s, sys);
-            if s.req_box.holding() {
-                return StepReturn::Continue;
-            }
+    }
+    // 0c. Another instance's responses passing through to the requester.
+    if relay_resp {
+        relay_response(s, sys);
+        if s.resp_box.holding() {
+            return StepReturn::Continue;
         }
-        // 0c. Another instance's responses passing through to the requester.
-        if relay_resp {
-            relay_response(s, sys);
-            if s.resp_box.holding() {
-                return StepReturn::Continue;
-            }
-        }
+    }
 
-        // 1. Hot reload — TRANSACTIONAL. Apply the control op to the candidate
-        //    table, validate it, and copy it over the active table ONLY on success. A
-        //    rejected candidate leaves the active generation byte-identical, so it
-        //    cannot fault a healthy instance.
-        if s.ctrl_chan >= 0 {
-            let cp = (sys.channel_poll)(s.ctrl_chan, 0x01);
-            if cp > 0 && (cp as u32 & 0x01) != 0 {
-                let cn = (sys.channel_read)(s.ctrl_chan, s.ctrl_buf.as_mut_ptr(), s.ctrl_buf.len());
-                if cn > 0 {
-                    let vbin_len = s.vbin_len as usize;
-                    let active = core::slice::from_raw_parts(s.vbin.as_ptr(), vbin_len);
-                    let msg = core::slice::from_raw_parts(s.ctrl_buf.as_ptr(), cn as usize);
-                    // The candidate is lowered and validated with the stage
-                    // kinds the running table was loaded with, exactly as at
-                    // init: a decision or map body is neither lowered as
-                    // expression IR nor scanned as VM code.
-                    let kinds = &s.stage_kinds[..s.stage_kinds_len as usize];
-                    let reloaded = pipeline_reload_kinded(
-                        active,
-                        &mut s.vbin_cand,
-                        VBIN_BUF,
-                        msg,
-                        kinds,
-                        |t: &[u8]| {
-                            if kinds.is_empty() {
-                                scan_version_table(t).is_ok()
-                            } else {
-                                !scan_kinded_versions(t, kinds)
-                            }
-                        },
-                    );
-                    match reloaded {
-                        Ok(nu) => {
-                            // Element by element: a slice copy whose lengths
-                            // the compiler cannot prove equal carries a panic
-                            // path, and a module image links none.
-                            for (d, x) in s.vbin.iter_mut().zip(s.vbin_cand.iter()).take(nu) {
-                                *d = *x;
-                            }
-                            s.vbin_len = nu as u16;
-                            s.reloads = s.reloads.wrapping_add(1);
-                            dev_log(sys, 3, b"[pipeline] reload".as_ptr(), 17);
+    // 1. Hot reload — TRANSACTIONAL. Apply the control op to the candidate
+    //    table, validate it, and copy it over the active table ONLY on success. A
+    //    rejected candidate leaves the active generation byte-identical, so it
+    //    cannot fault a healthy instance.
+    if s.ctrl_chan >= 0 {
+        let cp = (sys.channel_poll)(s.ctrl_chan, 0x01);
+        if cp > 0 && (cp as u32 & 0x01) != 0 {
+            let cn = (sys.channel_read)(s.ctrl_chan, s.ctrl_buf.as_mut_ptr(), s.ctrl_buf.len());
+            if cn > 0 {
+                s.moved = true;
+                let vbin_len = s.vbin_len as usize;
+                let active = core::slice::from_raw_parts(s.vbin.as_ptr(), vbin_len);
+                let msg = core::slice::from_raw_parts(s.ctrl_buf.as_ptr(), cn as usize);
+                // The candidate is lowered and validated with the stage
+                // kinds the running table was loaded with, exactly as at
+                // init: a decision or map body is neither lowered as
+                // expression IR nor scanned as VM code.
+                let kinds = &s.stage_kinds[..s.stage_kinds_len as usize];
+                let reloaded = pipeline_reload_kinded(
+                    active,
+                    &mut s.vbin_cand,
+                    VBIN_BUF,
+                    msg,
+                    kinds,
+                    |t: &[u8]| {
+                        if kinds.is_empty() {
+                            scan_version_table(t).is_ok()
+                        } else {
+                            !scan_kinded_versions(t, kinds)
                         }
-                        // Active table untouched — a rejected reload cannot damage it.
-                        Err(_) => s.rejected = s.rejected.wrapping_add(1),
-                    }
-                }
-            }
-        }
-
-        if (s.in_chan < 0 && s.req_in_chan < 0) || s.faulted != 0 || unconfigured {
-            return StepReturn::Continue;
-        }
-        let outch = SysChan::new(sys, s.out_chan);
-
-        // 2. Deliver any retained output before admitting new input. One record
-        //    is in flight at a time, so a blocked write can never lose a mid-batch
-        //    frame.
-        if !s.pending.is_empty() {
-            let plen = s.pending.len as u32;
-            match s.pending.drain(&outch, &s.out_buf) {
-                // The retained frame is this in-flight record's one defined output;
-                // its delivery resolves the record.
-                Staged::Delivered => {
-                    s.acct.output_drained(plen);
-                    record_succeeded(s, sys);
-                }
-                Staged::Pending => return StepReturn::Continue,
-                Staged::Failed(_) => {
-                    s.pending = Pending { off: 0, len: 0 };
-                    s.acct.output_failed_pending(plen);
-                    record_failed(s, sys);
-                }
-            }
-            return StepReturn::Continue;
-        }
-
-        // A full in-flight window is backpressure: nothing is admitted until the
-        // provider answers, so this module never runs ahead of it.
-        if requester && !s.inflight.has_room() {
-            return StepReturn::Continue;
-        }
-
-        // 3. Admit ONE input unit: a whole collected request (provider), a
-        //    request HEAD to rewrite (relay), or a record on `record_in` —
-        //    mode (a) no decoder: a whole typed frame, peeked whole; mode (b)
-        //    decoder: the next record of a raw byte stream, framed by the
-        //    decoder or by `decode_len` (`raw_intake`).
-        let frame_ptr: *const u8;
-        let frame_bytes: usize;
-        if relay_req {
-            match relay_intake(s, sys) {
-                Some(n) => {
-                    frame_ptr = s.xframe.as_ptr();
-                    frame_bytes = n;
-                }
-                None => return StepReturn::Continue,
-            }
-        } else if s.req_in_chan >= 0 {
-            match provider_intake(s, sys) {
-                Some(n) => {
-                    frame_ptr = s.xframe.as_ptr();
-                    frame_bytes = n;
-                }
-                None => return StepReturn::Continue,
-            }
-        } else if s.dec_len > 0 {
-            match raw_intake(s, sys) {
-                Some(rl) => {
-                    frame_ptr = s.dec_out.as_ptr();
-                    frame_bytes = rl;
-                }
-                None => return StepReturn::Continue,
-            }
-        } else {
-            let inch = SysChan::new(sys, s.in_chan);
-            match admit_frame(&inch, &mut s.in_buf, frame_len) {
-                Admit::Complete(nn) => {
-                    s.acct.admit_input(nn as u64);
-                    frame_ptr = s.in_buf.as_ptr();
-                    frame_bytes = nn;
-                }
-                Admit::Empty | Admit::NeedMore => return StepReturn::Continue,
-                Admit::BoundaryLost => {
-                    // A frame beyond max_record: a complete-but-untrusted unit,
-                    // observed and rejected; nothing was read (no input bytes).
-                    let _ = drain_all(&inch, &mut s.in_buf);
-                    s.acct.reject_input(0);
-                    return StepReturn::Continue;
-                }
-                // A channel fault before a frame is framed is a dependency error,
-                // not a received record — it enters no input bucket.
-                Admit::ChanError(_) => return StepReturn::Continue,
-            }
-        }
-        let frame_in = core::slice::from_raw_parts(frame_ptr, frame_bytes);
-        // An answering pipeline's record names the exchange it answers. Should the
-        // record fail before its answer is written, that exchange is still
-        // owed one, and it is read here, before any stage can lose it.
-        if s.answer && s.in_slot < 0 && s.map.id != 0 {
-            if let Some(Ok(id)) =
-                frame_field_bytes(frame_in, s.map.id).map(<[u8; exchange::ID_LEN]>::try_from)
-            {
-                s.owed_id = ExchangeId(id);
-                s.owed_open = true;
-            }
-        }
-
-        // 4. Resolve the version for this record and thread it through that version's
-        //    stages, or fail it closed (`record_unavailable`).
-        // Read the version selector straight from the raw frame — `run_stages`
-        // decodes the frame again for stage 0, so a full pre-decode just to find
-        // field 255 is duplicate hot-path work.
-        let selector = version_selector_from_frame(frame_in);
-        let vbin = core::slice::from_raw_parts(s.vbin.as_ptr(), s.vbin_len as usize);
-        // No version table is an instance of codecs alone: zero stages, so the record
-        // passes through them unchanged. A record that names a version still
-        // fails closed, since this instance holds none.
-        let prog: Option<&[u8]> = if vbin.is_empty() {
-            selector.is_empty().then_some(&[0u8][..])
-        } else {
-            parse_version_table(vbin)
-                .and_then(|t| t.resolve(selector).and_then(|i| t.entry(i).map(|e| e.prog)))
-        };
-
-        let out_len = match prog {
-            Some(prog) => {
-                let ns = stage_count(prog);
-                if ns > MAX_INSTANCE_STAGES {
-                    // Reject an over-cap stage container rather than silently skipping
-                    // the trailing stages: a valid container that declares more
-                    // stages than this build runs is an error, not a truncation.
-                    record_failed(s, sys);
-                    0
-                } else {
-                    let mut stages = [Stage {
-                        code: &[],
-                        max_cost: 0,
-                        on_failure: None,
-                        kind: STAGE_KIND_COMPUTE,
-                    }; MAX_INSTANCE_STAGES];
-                    let mut ok = true;
-                    for (i, st) in stages.iter_mut().enumerate().take(ns) {
-                        match stage_at(prog, i) {
-                            Some(stage) => *st = stage,
-                            None => ok = false,
+                    },
+                );
+                match reloaded {
+                    Ok(nu) => {
+                        // Element by element: a slice copy whose lengths
+                        // the compiler cannot prove equal carries a panic
+                        // path, and a module image links none.
+                        for (d, x) in s.vbin.iter_mut().zip(s.vbin_cand.iter()).take(nu) {
+                            *d = *x;
                         }
+                        s.vbin_len = nu as u16;
+                        s.reloads = s.reloads.wrapping_add(1);
+                        dev_log(sys, 3, b"[pipeline] reload".as_ptr(), 17);
                     }
-                    // Kinds are declared alongside the container, not in it,
-                    // so an absent or short vector leaves stages COMPUTE.
-                    for (i, st) in stages.iter_mut().enumerate().take(ns) {
-                        if i < s.stage_kinds_len as usize {
-                            st.kind = s.stage_kinds[i];
-                        }
-                    }
-                    if !ok {
-                        record_failed(s, sys);
-                        0
-                    } else {
-                        {
-                            let mut spent = 0u64;
-                            let r = run_stages_with(
-                                &KindedEval,
-                                &stages[..ns],
-                                frame_in,
-                                &mut s.buf_a,
-                                &mut s.buf_b,
-                                &mut s.out_buf,
-                                &mut spent,
-                            );
-                            s.acct.add_work(spent);
-                            r.unwrap_or_else(|e| {
-                                if e.over_bound() {
-                                    s.over_bound = s.over_bound.wrapping_add(1);
-                                }
-                                record_failed(s, sys);
-                                0
-                            })
-                        }
-                    }
+                    // Active table untouched — a rejected reload cannot damage it.
+                    Err(_) => s.rejected = s.rejected.wrapping_add(1),
                 }
             }
-            None => {
-                // Fail closed: a record pinned to a version this instance does not
-                // hold is never run under another one. Its exchange, if any, is
-                // answered 503 so the requester can ask another instance.
-                record_unavailable(s, sys);
-                0
-            }
-        };
-        if out_len == 0 {
-            return StepReturn::Continue;
         }
+    }
 
-        // 5. The record's one defined output, by role: a request on
-        //    `request_out`, an answer on `response_out`, or a frame on
-        //    `result_out`. Immediate delivery resolves the record now; a
-        //    retained output leaves it in flight until it drains.
-        // A collected or relayed request whose stages named a status is
-        // answered here with it rather than passed on: a stage refuses by
-        // saying how.
-        if s.req_in_chan >= 0 && !s.answer && names_status(s, out_len) {
-            emit_answer(s, sys, out_len, false);
-            return StepReturn::Continue;
-        }
-        if s.req_out_chan >= 0 {
-            emit_request(s, sys, out_len, relay_req);
-            return StepReturn::Continue;
-        }
-        if s.answer {
-            emit_answer(s, sys, out_len, true);
-            return StepReturn::Continue;
-        }
+    if (s.in_chan < 0 && s.req_in_chan < 0) || s.faulted != 0 || unconfigured {
+        return StepReturn::Continue;
+    }
+    let outch = SysChan::new(sys, s.out_chan);
 
-        // Optional trailing encoder → a wire payload in `enc_out`, copied into
-        // `out_buf` so delivery always retries from one stable buffer.
-        let final_len = if s.enc_len > 0 {
-            match encode_body(s, out_len) {
-                Some(m) => {
-                    for (d, x) in s.out_buf.iter_mut().zip(s.enc_out.iter()).take(m) {
-                        *d = *x;
-                    }
-                    m
-                }
-                None => {
-                    record_failed(s, sys);
-                    return StepReturn::Continue;
-                }
-            }
-        } else {
-            out_len
-        };
-        match s.pending.stage(&outch, &s.out_buf, final_len) {
+    // 2. Deliver any retained output before admitting new input. One record
+    //    is in flight at a time, so a blocked write can never lose a mid-batch
+    //    frame.
+    if !s.pending.is_empty() {
+        let plen = s.pending.len as u32;
+        match s.pending.drain(&outch, &s.out_buf) {
+            // The retained frame is this in-flight record's one defined output;
+            // its delivery resolves the record.
             Staged::Delivered => {
-                s.acct.output_delivered_now(final_len as u32);
+                s.moved = true;
+                s.acct.output_drained(plen);
                 record_succeeded(s, sys);
             }
-            Staged::Pending => s.acct.output_staged(final_len as u32),
+            Staged::Pending => return StepReturn::Continue,
             Staged::Failed(_) => {
+                s.moved = true;
                 s.pending = Pending { off: 0, len: 0 };
-                s.acct.output_failed_now();
+                s.acct.output_failed_pending(plen);
                 record_failed(s, sys);
             }
         }
-        StepReturn::Continue
+        return StepReturn::Continue;
     }
+
+    // A full in-flight window is backpressure: nothing is admitted until the
+    // provider answers, so this module never runs ahead of it.
+    if requester && !s.inflight.has_room() {
+        return StepReturn::Continue;
+    }
+
+    // 3. Admit ONE input unit: a whole collected request (provider), a
+    //    request HEAD to rewrite (relay), or a record on `record_in` —
+    //    mode (a) no decoder: a whole typed frame, peeked whole; mode (b)
+    //    decoder: the next record of a raw byte stream, framed by the
+    //    decoder or by `decode_len` (`raw_intake`).
+    let frame_ptr: *const u8;
+    let frame_bytes: usize;
+    if relay_req {
+        match relay_intake(s, sys) {
+            Some(n) => {
+                frame_ptr = s.xframe.as_ptr();
+                frame_bytes = n;
+            }
+            None => return StepReturn::Continue,
+        }
+    } else if s.req_in_chan >= 0 {
+        match provider_intake(s, sys) {
+            Some(n) => {
+                frame_ptr = s.xframe.as_ptr();
+                frame_bytes = n;
+            }
+            None => return StepReturn::Continue,
+        }
+    } else if s.dec_len > 0 {
+        match raw_intake(s, sys) {
+            Some(rl) => {
+                frame_ptr = s.dec_out.as_ptr();
+                frame_bytes = rl;
+            }
+            None => return StepReturn::Continue,
+        }
+    } else {
+        let inch = SysChan::new(sys, s.in_chan);
+        match admit_frame(&inch, &mut s.in_buf, frame_len) {
+            Admit::Complete(nn) => {
+                s.moved = true;
+                s.acct.admit_input(nn as u64);
+                frame_ptr = s.in_buf.as_ptr();
+                frame_bytes = nn;
+            }
+            Admit::Empty | Admit::NeedMore => return StepReturn::Continue,
+            Admit::BoundaryLost => {
+                // A frame beyond max_record: a complete-but-untrusted unit,
+                // observed and rejected; nothing was read (no input bytes).
+                let _ = drain_all(&inch, &mut s.in_buf);
+                s.acct.reject_input(0);
+                s.moved = true;
+                return StepReturn::Continue;
+            }
+            // A channel fault before a frame is framed is a dependency error,
+            // not a received record — it enters no input bucket.
+            Admit::ChanError(_) => return StepReturn::Continue,
+        }
+    }
+    let frame_in = core::slice::from_raw_parts(frame_ptr, frame_bytes);
+    // An answering pipeline's record names the exchange it answers. Should the
+    // record fail before its answer is written, that exchange is still
+    // owed one, and it is read here, before any stage can lose it.
+    if s.answer && s.in_slot < 0 && s.map.id != 0 {
+        if let Some(Ok(id)) =
+            frame_field_bytes(frame_in, s.map.id).map(<[u8; exchange::ID_LEN]>::try_from)
+        {
+            s.owed_id = ExchangeId(id);
+            s.owed_open = true;
+        }
+    }
+
+    // 4. Resolve the version for this record and thread it through that version's
+    //    stages, or fail it closed (`record_unavailable`).
+    // Read the version selector straight from the raw frame — `run_stages`
+    // decodes the frame again for stage 0, so a full pre-decode just to find
+    // field 255 is duplicate hot-path work.
+    let selector = version_selector_from_frame(frame_in);
+    let vbin = core::slice::from_raw_parts(s.vbin.as_ptr(), s.vbin_len as usize);
+    // No version table is an instance of codecs alone: zero stages, so the record
+    // passes through them unchanged. A record that names a version still
+    // fails closed, since this instance holds none.
+    let prog: Option<&[u8]> = if vbin.is_empty() {
+        selector.is_empty().then_some(&[0u8][..])
+    } else {
+        parse_version_table(vbin)
+            .and_then(|t| t.resolve(selector).and_then(|i| t.entry(i).map(|e| e.prog)))
+    };
+
+    let out_len = match prog {
+        Some(prog) => {
+            let ns = stage_count(prog);
+            if ns > MAX_INSTANCE_STAGES {
+                // Reject an over-cap stage container rather than silently skipping
+                // the trailing stages: a valid container that declares more
+                // stages than this build runs is an error, not a truncation.
+                record_failed(s, sys);
+                0
+            } else {
+                let mut stages = [Stage {
+                    code: &[],
+                    max_cost: 0,
+                    on_failure: None,
+                    kind: STAGE_KIND_COMPUTE,
+                }; MAX_INSTANCE_STAGES];
+                let mut ok = true;
+                for (i, st) in stages.iter_mut().enumerate().take(ns) {
+                    match stage_at(prog, i) {
+                        Some(stage) => *st = stage,
+                        None => ok = false,
+                    }
+                }
+                // Kinds are declared alongside the container, not in it,
+                // so an absent or short vector leaves stages COMPUTE.
+                for (i, st) in stages.iter_mut().enumerate().take(ns) {
+                    if i < s.stage_kinds_len as usize {
+                        st.kind = s.stage_kinds[i];
+                    }
+                }
+                if !ok {
+                    record_failed(s, sys);
+                    0
+                } else {
+                    {
+                        let mut spent = 0u64;
+                        let r = run_stages_with(
+                            &KindedEval,
+                            &stages[..ns],
+                            frame_in,
+                            &mut s.buf_a,
+                            &mut s.buf_b,
+                            &mut s.out_buf,
+                            &mut spent,
+                        );
+                        s.acct.add_work(spent);
+                        r.unwrap_or_else(|e| {
+                            if e.over_bound() {
+                                s.over_bound = s.over_bound.wrapping_add(1);
+                            }
+                            record_failed(s, sys);
+                            0
+                        })
+                    }
+                }
+            }
+        }
+        None => {
+            // Fail closed: a record pinned to a version this instance does not
+            // hold is never run under another one. Its exchange, if any, is
+            // answered 503 so the requester can ask another instance.
+            record_unavailable(s, sys);
+            0
+        }
+    };
+    if out_len == 0 {
+        return StepReturn::Continue;
+    }
+
+    // 5. The record's one defined output, by role: a request on
+    //    `request_out`, an answer on `response_out`, or a frame on
+    //    `result_out`. Immediate delivery resolves the record now; a
+    //    retained output leaves it in flight until it drains.
+    // A collected or relayed request whose stages named a status is
+    // answered here with it rather than passed on: a stage refuses by
+    // saying how.
+    if s.req_in_chan >= 0 && !s.answer && names_status(s, out_len) {
+        emit_answer(s, sys, out_len, false);
+        return StepReturn::Continue;
+    }
+    if s.req_out_chan >= 0 {
+        emit_request(s, sys, out_len, relay_req);
+        return StepReturn::Continue;
+    }
+    if s.answer {
+        emit_answer(s, sys, out_len, true);
+        return StepReturn::Continue;
+    }
+
+    // Optional trailing encoder → a wire payload in `enc_out`, copied into
+    // `out_buf` so delivery always retries from one stable buffer.
+    let final_len = if s.enc_len > 0 {
+        match encode_body(s, out_len) {
+            Some(m) => {
+                for (d, x) in s.out_buf.iter_mut().zip(s.enc_out.iter()).take(m) {
+                    *d = *x;
+                }
+                m
+            }
+            None => {
+                record_failed(s, sys);
+                return StepReturn::Continue;
+            }
+        }
+    } else {
+        out_len
+    };
+    match s.pending.stage(&outch, &s.out_buf, final_len) {
+        Staged::Delivered => {
+            s.acct.output_delivered_now(final_len as u32);
+            record_succeeded(s, sys);
+        }
+        Staged::Pending => s.acct.output_staged(final_len as u32),
+        Staged::Failed(_) => {
+            s.pending = Pending { off: 0, len: 0 };
+            s.acct.output_failed_now();
+            record_failed(s, sys);
+        }
+    }
+    StepReturn::Continue
 }
 
 /// The result record in `out_buf` as a request on `request_out`.
@@ -1759,7 +1830,7 @@ unsafe fn emit_request(s: &mut ModuleState, sys: &SyscallTable, out_len: usize, 
             Ok(n) => {
                 s.relayed = s.relayed.wrapping_add(1);
                 s.acct.output_delivered_now(n as u32);
-                s.req_box.send(sys, s.req_out_chan, &s.req_buf, n);
+                send_req(s, sys, n);
                 record_succeeded(s, sys);
             }
             Err(_) => {
@@ -1832,7 +1903,7 @@ unsafe fn emit_request(s: &mut ModuleState, sys: &SyscallTable, out_len: usize, 
         *d = *x;
     }
     s.acct.output_delivered_now(n as u32);
-    s.req_box.send(sys, s.req_out_chan, &s.req_buf, n);
+    send_req(s, sys, n);
     record_succeeded(s, sys);
 }
 
@@ -1879,7 +1950,7 @@ unsafe fn emit_answer(s: &mut ModuleState, sys: &SyscallTable, out_len: usize, r
     match response_head(&map, fields, id, status::OK, ct, body, &mut s.resp_buf) {
         Ok(n) => {
             s.acct.output_delivered_now(n as u32);
-            s.resp_box.send(sys, s.resp_out_chan, &s.resp_buf, n);
+            send_resp(s, sys, n);
             s.in_answered = s.in_slot >= 0;
             record_succeeded(s, sys);
         }
@@ -1935,6 +2006,8 @@ unsafe fn raw_intake(s: &mut ModuleState, sys: &SyscallTable) -> Option<usize> {
         match framed {
             RdFrame::Record(n) => {
                 let frame = encode_frame(&b.message(), &mut s.dec_out);
+                // Held bytes may hold the next record already.
+                s.moved = true;
                 take_held(s, n);
                 s.hunting = false;
                 s.acct.admit_input(n as u64);
@@ -1950,6 +2023,7 @@ unsafe fn raw_intake(s: &mut ModuleState, sys: &SyscallTable) -> Option<usize> {
                 if e == EvalError::BuildOverflow {
                     s.over_bound = s.over_bound.wrapping_add(1);
                 }
+                s.moved = true;
                 take_held(s, n);
                 if s.dec_fixed > 0 {
                     s.acct.admit_input(n as u64);
@@ -1964,6 +2038,7 @@ unsafe fn raw_intake(s: &mut ModuleState, sys: &SyscallTable) -> Option<usize> {
             }
             RdFrame::Overflow => {
                 s.over_bound = s.over_bound.wrapping_add(1);
+                s.moved = true;
                 take_held(s, have);
                 resync_drop(s, have);
                 return None;
@@ -1978,6 +2053,7 @@ unsafe fn raw_intake(s: &mut ModuleState, sys: &SyscallTable) -> Option<usize> {
                 if n <= 0 {
                     return None;
                 }
+                s.moved = true;
                 s.in_have = (have + n as usize) as u16;
             }
         }

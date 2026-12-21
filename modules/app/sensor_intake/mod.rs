@@ -177,83 +177,110 @@ pub extern "C" fn module_new(
     }
 }
 
+/// Deliver the retained record. True when nothing is left owed; false while the
+/// consumer's ring is full, whose drain steps the module again.
+unsafe fn drain(s: &mut ModuleState, sys: &SyscallTable) -> bool {
+    if s.pending_len == 0 {
+        return true;
+    }
+    let off = s.pending_off as usize;
+    let len = s.pending_len as usize;
+    let n = (sys.channel_write)(s.out_chan, s.out_buf[off..].as_ptr(), len);
+    if n <= 0 {
+        s.stalls = s.stalls.wrapping_add(1);
+        return false;
+    }
+    let n = n as usize;
+    if n >= len {
+        s.pending_off = 0;
+        s.pending_len = 0;
+        s.acct.inputs_succeeded = s.acct.inputs_succeeded.wrapping_add(1);
+        true
+    } else {
+        s.pending_off = (off + n) as u16;
+        s.pending_len = (len - n) as u16;
+        false
+    }
+}
+
 #[no_mangle]
 #[link_section = ".text.module_step"]
 pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
-
-        // Drain a retained record first: a reading already translated is owed to
-        // the consumer before another is admitted, so the output order is the
-        // measurement order.
-        if s.pending_len > 0 {
-            let off = s.pending_off as usize;
-            let len = s.pending_len as usize;
-            let n = (sys.channel_write)(s.out_chan, s.out_buf[off..].as_ptr(), len);
-            if n > 0 {
-                let n = n as usize;
-                if n >= len {
-                    s.pending_off = 0;
-                    s.pending_len = 0;
-                    s.acct.inputs_succeeded = s.acct.inputs_succeeded.wrapping_add(1);
-                } else {
-                    s.pending_off = (off + n) as u16;
-                    s.pending_len = (len - n) as u16;
-                }
-            } else {
-                s.stalls = s.stalls.wrapping_add(1);
-            }
-            return StepReturn::Continue;
+        // Nothing wired in: no sample can ever arrive.
+        if s.in_chan < 0 {
+            return StepReturn::Done;
         }
-
-        // Admit one whole sample. A fixed-size record is read all-or-nothing:
-        // there is no length prefix to recover a partial one from.
-        let got = (sys.channel_read)(s.in_chan, s.in_buf.as_mut_ptr(), SAMPLE_SIZE);
-        if got <= 0 {
-            return StepReturn::Continue;
-        }
-        if (got as usize) < SAMPLE_SIZE {
-            s.errors_short = s.errors_short.wrapping_add(1);
-            s.acct.inputs_rejected = s.acct.inputs_rejected.wrapping_add(1);
-            return StepReturn::Continue;
-        }
-
-        let Some(sample) = abi::contracts::sensor::decode(&s.in_buf[..SAMPLE_SIZE]) else {
-            s.errors_short = s.errors_short.wrapping_add(1);
-            s.acct.inputs_rejected = s.acct.inputs_rejected.wrapping_add(1);
-            return StepReturn::Continue;
-        };
-
-        // Translate. Field numbers are the fixed layout in the module doc, so a
-        // CEL program written against one sensor reads every sensor.
-        s.out_buf[0] = N_FIELDS as u8;
-        let mut off = 1usize;
-        let mut ok = true;
-        for (number, v) in [
-            (1u8, sample.value),
-            (2, sample.scale as i64),
-            (3, sample.t_micros as i64),
-            (4, sample.seq as i64),
-            (5, sample.sensor_id as i64),
-            (6, sample.flags as i64),
-        ] {
-            match put_i64(&mut s.out_buf, off, number, v) {
-                Some(next) => off = next,
-                None => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            s.pending_off = 0;
-            s.pending_len = off as u16;
-        } else {
-            // Unreachable given the compile-time bound above, counted rather
-            // than asserted: a panic in a PIC module has no unwinder.
-            s.acct.inputs_failed = s.acct.inputs_failed.wrapping_add(1);
+        // One reading a step. A step that moved one looks for the next in the
+        // next pass; one that moved nothing waits for a sample to be written or
+        // for `record_out` to drain.
+        if translate(s, sys) {
+            dev_wake_self(sys);
         }
         StepReturn::Continue
     }
+}
+
+/// Move at most one reading: deliver a retained record, or admit one sample,
+/// translate it and deliver it in the same step. True when a record or sample
+/// moved.
+unsafe fn translate(s: &mut ModuleState, sys: &SyscallTable) -> bool {
+    // Drain a retained record first: a reading already translated is owed to
+    // the consumer before another is admitted, so the output order is the
+    // measurement order.
+    if s.pending_len > 0 {
+        return drain(s, sys);
+    }
+
+    // Admit one whole sample. A fixed-size record is read all-or-nothing:
+    // there is no length prefix to recover a partial one from.
+    let got = (sys.channel_read)(s.in_chan, s.in_buf.as_mut_ptr(), SAMPLE_SIZE);
+    if got <= 0 {
+        return false;
+    }
+    if (got as usize) < SAMPLE_SIZE {
+        s.errors_short = s.errors_short.wrapping_add(1);
+        s.acct.inputs_rejected = s.acct.inputs_rejected.wrapping_add(1);
+        return true;
+    }
+
+    let Some(sample) = abi::contracts::sensor::decode(&s.in_buf[..SAMPLE_SIZE]) else {
+        s.errors_short = s.errors_short.wrapping_add(1);
+        s.acct.inputs_rejected = s.acct.inputs_rejected.wrapping_add(1);
+        return true;
+    };
+
+    // Translate. Field numbers are the fixed layout in the module doc, so a
+    // CEL program written against one sensor reads every sensor.
+    s.out_buf[0] = N_FIELDS as u8;
+    let mut off = 1usize;
+    let mut ok = true;
+    for (number, v) in [
+        (1u8, sample.value),
+        (2, sample.scale as i64),
+        (3, sample.t_micros as i64),
+        (4, sample.seq as i64),
+        (5, sample.sensor_id as i64),
+        (6, sample.flags as i64),
+    ] {
+        match put_i64(&mut s.out_buf, off, number, v) {
+            Some(next) => off = next,
+            None => {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if ok {
+        s.pending_off = 0;
+        s.pending_len = off as u16;
+        drain(s, sys);
+    } else {
+        // Unreachable given the compile-time bound above, counted rather
+        // than asserted: a panic in a PIC module has no unwinder.
+        s.acct.inputs_failed = s.acct.inputs_failed.wrapping_add(1);
+    }
+    true
 }

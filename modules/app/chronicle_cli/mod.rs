@@ -270,13 +270,10 @@ const _: () = assert!(2 * REC_BUF + 64 <= OUT_BUF);
 const OUT_BUF: usize = 2 * tc::BIN_BUF + 4096;
 // `State::res_olen`/`out_off` count delivered stdout in a u16.
 const _: () = assert!(OUT_BUF <= u16::MAX as usize);
-/// Steps to wait for the argv record before defaulting to `help` (cli_in emits
-/// it early; an empty argv — no `--` — never arrives, so we fall through).
-const ARGV_WAIT: u32 = 2000;
 /// The exit code a command returns when a store read answered "not yet". Not
 /// an exit status: the command is HELD — its argv kept, its progress in `Work`
-/// — and asked again on the next step, so nothing is printed and nothing after
-/// the waiting read is written. No real exit status is negative.
+/// — and asked again when the store steps it, so nothing is printed and nothing
+/// after the waiting read is written. No real exit status is negative.
 const WAIT: i32 = i32::MIN;
 
 /// Module state: the step's delivery bookkeeping, the argv record, and the
@@ -291,7 +288,6 @@ struct State {
     out_chan: i32,
     /// exit-code channel (output port 1 → cli_out.exit_in).
     exit_chan: i32,
-    waited: u32,
     done: u8,
     /// 1 once the command has run and produced (`out`, exit code). The command is
     /// side-effecting (`put`/`get`, OCI writes), so it runs EXACTLY once; delivery
@@ -2154,7 +2150,6 @@ pub extern "C" fn module_new(
         s.args_chan = in_chan; // input port 0 ← cli_in.args_out
         s.out_chan = out_chan; // output port 0 → cli_out.bytes_in
         s.exit_chan = -1; // output port 1 → cli_out.exit_in (resolved lazily)
-        s.waited = 0;
         s.done = 0;
         s.result_ready = 0;
         s.res_olen = 0;
@@ -2195,11 +2190,18 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
         }
 
         if s.result_ready == 0 {
-            // Read the argv record (one NUL-separated record from cli_in). Retry a
-            // bounded number of steps; an empty argv (no `--`) never arrives, so we
-            // fall through to `help`.
+            // Read the argv record (one NUL-separated record from cli_in). cli_in
+            // ends the stream once it is sent, and sends none for an empty argv
+            // (no `--`): an ended stream with no record falls through to `help`,
+            // and until then a write or the end steps the module. The end is
+            // polled BEFORE the read, so a record written just ahead of it is
+            // read rather than missed.
             // A held command already has its argv record: ask it again
             // rather than read a new one.
+            let ended = s.args_chan < 0 || {
+                let p = (sys.channel_poll)(s.args_chan, POLL_HUP);
+                p > 0 && (p as u32 & POLL_HUP) != 0
+            };
             let an = if s.held != 0 {
                 s.held_alen as i32
             } else if s.args_chan >= 0 {
@@ -2207,11 +2209,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
             } else {
                 0
             };
-            if an <= 0 && s.held == 0 {
-                s.waited += 1;
-                if s.waited < ARGV_WAIT {
-                    return StepReturn::Continue; // keep waiting for argv
-                }
+            if an == abi::kernel_abi::answer::RETRY && s.held == 0 && !ended {
+                return StepReturn::Continue; // keep waiting for argv
             }
             let alen = if an > 0 { an as usize } else { 0 };
 
@@ -2585,8 +2584,9 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 // A store read answered "not yet", or a write found the
                 // store busy and was taken nothing of. The command decided
                 // nothing and wrote nothing after that call; it is asked
-                // again on the next step — never within this one, since a
-                // store frees room only between steps.
+                // again when the store steps it (its answer made this module
+                // the store's waiter) — never within this one, since a store
+                // frees room only between steps.
                 s.held = 1;
                 s.held_alen = alen as u32;
                 return StepReturn::Continue;
@@ -2621,6 +2621,8 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
                 return StepReturn::Done;
             }
             if s.out_off < s.res_olen {
+                // A short write: the rest goes in the next pass.
+                dev_wake_self(sys);
                 return StepReturn::Continue;
             }
         }

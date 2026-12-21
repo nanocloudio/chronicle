@@ -47,6 +47,8 @@ use expr::{
 // Telemetry emit helpers — crate root, after the SDK runtime, so the `dev_*`
 // telemetry primitives it wraps are in scope.
 include!("../../common/telemetry_core.rs");
+// The step's next wake, armed once before it returns.
+include!("../../common/wake_core.rs");
 
 /// Input and output record buffers, sized to the port `max_record` so a full
 /// typed frame fits and admission is never a partial acceptance.
@@ -238,58 +240,87 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
-
-        // Publish telemetry (throttled; zero-cost when no consumer is subscribed).
-        // Emitted BEFORE the early returns so a faulted / awaiting-config / idle
-        // module still reports its mode and counters.
-        s.mode = if s.faulted != 0 {
-            Mode::Faulted.as_u8()
-        } else if s.code_len == 0 {
-            Mode::AwaitingConfig.as_u8()
-        } else if !s.pending.is_empty() {
-            Mode::OutputBlocked.as_u8()
-        } else {
-            Mode::Ready.as_u8()
-        };
-        if let Some((midx, t)) = tlm_tick(sys, &mut s.tlm_last_ms) {
-            // ids 0..13: the baseline accounting block (canonical order).
-            acct_emit(sys, midx, t, 0, &s.acct);
-            // id 14: module_mode; id 15: the init/reload configuration-fault flag.
-            tlm_gauge(sys, midx, t, ACCT_METRIC_COUNT as u16, s.mode as u64);
-            tlm_gauge(sys, midx, t, ACCT_METRIC_COUNT as u16 + 1, s.faulted as u64);
-            // id 16: work units — VM instructions this module has executed.
-            tlm_counter(
-                sys,
-                midx,
-                t,
-                ACCT_METRIC_COUNT as u16 + 2,
-                s.acct.work_units,
-            );
+        // Nothing wired in: no record can ever arrive.
+        if s.in_chan < 0 {
+            return StepReturn::Done;
         }
-
-        if s.in_chan < 0 || s.code_len == 0 || s.faulted != 0 {
-            return StepReturn::Continue;
-        }
-        let inch = SysChan::new(sys, s.in_chan);
-        let outch = SysChan::new(sys, s.out_chan);
-        let code_len = s.code_len as usize;
-        let max_cost = s.max_cost;
-        // The whole record lifecycle lives in `expr_step` over the io_core seam; the
-        // shell only adapts the ABI and maps the disposition to counters. `in_buf`,
-        // `out_buf`, `pending` and `code` are disjoint fields, borrowed together.
-        // The step core records every disposition into `acct` at the one point that
-        // knows admit-bytes and drain-vs-fresh; the shell does not re-derive
-        // counts from `StepResult` (which cannot distinguish those).
-        let _ = expr_step(
-            &inch,
-            &outch,
-            &mut s.in_buf,
-            &mut s.out_buf,
-            &mut s.pending,
-            &s.code[..code_len],
-            max_cost,
-            &mut s.acct,
+        let mut w = Wake::new(dev_millis(sys));
+        // One record a step. A step that admitted or delivered one looks for the
+        // next in the next pass; one that moved nothing waits for a write to
+        // `record_in` or the drain of `result_out`.
+        let moved = (
+            s.acct.inputs_observed,
+            s.acct.outputs_delivered,
+            s.acct.outputs_failed,
         );
-        StepReturn::Continue
+        let r = step(s, sys);
+        w.again_if(
+            moved
+                != (
+                    s.acct.inputs_observed,
+                    s.acct.outputs_delivered,
+                    s.acct.outputs_failed,
+                ),
+        );
+        if let Some(at) = tlm_next_ms(sys, s.tlm_last_ms) {
+            w.at(at);
+        }
+        w.arm(sys);
+        r
     }
+}
+
+unsafe fn step(s: &mut ModuleState, sys: &SyscallTable) -> StepReturn {
+    // Publish telemetry (throttled; zero-cost when no consumer is subscribed).
+    // Emitted BEFORE the early returns so a faulted / awaiting-config / idle
+    // module still reports its mode and counters.
+    s.mode = if s.faulted != 0 {
+        Mode::Faulted.as_u8()
+    } else if s.code_len == 0 {
+        Mode::AwaitingConfig.as_u8()
+    } else if !s.pending.is_empty() {
+        Mode::OutputBlocked.as_u8()
+    } else {
+        Mode::Ready.as_u8()
+    };
+    if let Some((midx, t)) = tlm_tick(sys, &mut s.tlm_last_ms) {
+        // ids 0..13: the baseline accounting block (canonical order).
+        acct_emit(sys, midx, t, 0, &s.acct);
+        // id 14: module_mode; id 15: the init/reload configuration-fault flag.
+        tlm_gauge(sys, midx, t, ACCT_METRIC_COUNT as u16, s.mode as u64);
+        tlm_gauge(sys, midx, t, ACCT_METRIC_COUNT as u16 + 1, s.faulted as u64);
+        // id 16: work units — VM instructions this module has executed.
+        tlm_counter(
+            sys,
+            midx,
+            t,
+            ACCT_METRIC_COUNT as u16 + 2,
+            s.acct.work_units,
+        );
+    }
+
+    if s.in_chan < 0 || s.code_len == 0 || s.faulted != 0 {
+        return StepReturn::Continue;
+    }
+    let inch = SysChan::new(sys, s.in_chan);
+    let outch = SysChan::new(sys, s.out_chan);
+    let code_len = s.code_len as usize;
+    let max_cost = s.max_cost;
+    // The whole record lifecycle lives in `expr_step` over the io_core seam; the
+    // shell only adapts the ABI and maps the disposition to counters. `in_buf`,
+    // `out_buf`, `pending` and `code` are disjoint fields, borrowed together.
+    // The step core records every disposition into `acct` at the one point that
+    // knows admit-bytes and drain-vs-fresh; the shell does not re-derive
+    // counts from `StepResult` (which cannot distinguish those).
+    let _ = expr_step(
+        &inch,
+        &outch,
+        &mut s.in_buf,
+        &mut s.out_buf,
+        &mut s.pending,
+        &s.code[..code_len],
+        max_cost,
+        &mut s.acct,
+    );
+    StepReturn::Continue
 }

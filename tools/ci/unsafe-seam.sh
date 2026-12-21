@@ -29,6 +29,7 @@ declare -A SEAM=(
   [ckptstore_core.rs]="checkpoint save/load via the storage syscalls"
   [oci_core.rs]="registry push/pull and tag resolution via the store syscalls"
   [telemetry_core.rs]="counter/gauge emission into the kernel telemetry ring"
+  [wake_core.rs]="arms the module's next wake through the kernel wake primitives"
 )
 
 # Real `unsafe` — an unsafe block, fn, impl or trait — ignoring the word where it

@@ -43,6 +43,24 @@ unsafe fn tlm_tick(sys: &SyscallTable, last_ms: &mut u64) -> Option<(u16, u64)> 
     Some((me as u16, dev_micros(sys)))
 }
 
+/// When `tlm_tick` next publishes, on the `dev_millis` clock: `None` while no
+/// consumer collects telemetry, so an idle module is not stepped for a snapshot
+/// nobody reads. A module reports it to its `Wake`.
+///
+/// # Safety
+/// As `tlm_tick`.
+#[allow(
+    dead_code,
+    reason = "emit-side helper; used by instrumented modules (`tlm_next_ms`)"
+)]
+#[inline]
+unsafe fn tlm_next_ms(sys: &SyscallTable, last_ms: u64) -> Option<u64> {
+    if !dev_telemetry_enabled(sys) {
+        return None;
+    }
+    Some(last_ms.wrapping_add(TLM_INTERVAL_MS))
+}
+
 /// Emit a monotonic counter instrument `id` = `value`.
 ///
 /// # Safety

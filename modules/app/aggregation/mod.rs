@@ -82,6 +82,8 @@ use agg::{proposal_reply_action, ReplyAction};
 
 // Telemetry emit helpers — crate root, after the SDK runtime so its primitives are in scope.
 include!("../../common/telemetry_core.rs");
+// The step's next wake, armed once before it returns.
+include!("../../common/wake_core.rs");
 
 /// Capacity class, from the SDK's coarse memory class of the target rather than
 /// from a die name — the same derivation `decision` and `pipeline` use. The
@@ -553,11 +555,12 @@ pub extern "C" fn module_new(
 }
 
 /// Drain leader_state (in[3]): track the current raft term from MSG_LEADER_HINT,
-/// so that nothing is proposed before there is a leader to take it. Bounded /
+/// so that nothing is proposed before there is a leader to take it. One message
+/// a step; true when one was read, so the next pass reads the next. Bounded /
 /// panic-free.
-unsafe fn drain_leader(s: &mut ModuleState, sys: &SyscallTable) {
+unsafe fn drain_leader(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     if s.leader_chan < 0 {
-        return;
+        return false;
     }
     let (msg, got, _) = net_read_frame_sized(
         sys,
@@ -566,12 +569,13 @@ unsafe fn drain_leader(s: &mut ModuleState, sys: &SyscallTable) {
         s.barrier_buf.len(),
     );
     if msg == 0 {
-        return;
+        return false;
     }
     let buf = &s.barrier_buf[..3 + got];
     if let Some(term) = agg::decode_leader_term(buf) {
         s.current_term = s.current_term.max(term);
     }
+    true
 }
 
 /// Once a leader term is known, submit the current snapshot to raft_engine as a
@@ -617,8 +621,8 @@ unsafe fn try_propose(s: &mut ModuleState, sys: &SyscallTable) {
     let poll = (sys.channel_poll)(s.proposal_chan, 0x02);
     if poll > 0 && (poll as u32 & 0x02) != 0 {
         // Mark proposed ONLY on a fully-accepted write; a full ring leaves
-        // `proposed` false so the one-shot proposal retries next step rather than
-        // being silently lost.
+        // `proposed` false so the one-shot proposal is retried when the ring
+        // drains rather than being silently lost.
         let w = (sys.channel_write)(s.proposal_chan, pf.as_ptr(), total);
         if w == total as i32 {
             s.proposed = true;
@@ -645,10 +649,11 @@ unsafe fn try_propose(s: &mut ModuleState, sys: &SyscallTable) {
 /// loop, after it by the ongoing one. `TOO_LARGE` the same state would draw
 /// again: while staged that is a terminal fault (the boot state can never be
 /// fenced), after activation the proposal is dropped and the next interval
-/// proposes a newer snapshot. Bounded / panic-free.
-unsafe fn drain_assigned(s: &mut ModuleState, sys: &SyscallTable) {
+/// proposes a newer snapshot. True when a message was read, so the next pass
+/// reads the next. Bounded / panic-free.
+unsafe fn drain_assigned(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     if s.assigned_chan < 0 {
-        return;
+        return false;
     }
     let (msg, got, _) = net_read_frame_sized(
         sys,
@@ -657,7 +662,7 @@ unsafe fn drain_assigned(s: &mut ModuleState, sys: &SyscallTable) {
         s.barrier_buf.len(),
     );
     if msg == 0 {
-        return;
+        return false;
     }
     let buf = &s.barrier_buf[..3 + got];
     match proposal_reply_action(buf, s.corr, s.proposed, !s.active, dev_millis(sys)) {
@@ -702,6 +707,7 @@ unsafe fn drain_assigned(s: &mut ModuleState, sys: &SyscallTable) {
         }
         ReplyAction::Ignore => {}
     }
+    true
 }
 
 /// Drain the commit-horizon channel (barrier_in / consensus.committed_entries)
@@ -711,9 +717,11 @@ unsafe fn drain_assigned(s: &mut ModuleState, sys: &SyscallTable) {
 /// The frame is `[0x24][len:u16]` and a payload that opens with the partition,
 /// term and index; the entry behind them, which may be a whole checkpoint, is
 /// dropped with the frame. Consensus holds back for a reader that does not read,
-/// so this goes on reading once the module is active. Panic-free / bounded.
-unsafe fn drain_barrier(s: &mut ModuleState, sys: &SyscallTable) {
+/// so this goes on reading once the module is active. True when an entry was
+/// read, so the next pass reads on. Panic-free / bounded.
+unsafe fn drain_barrier(s: &mut ModuleState, sys: &SyscallTable) -> bool {
     let mut left = BARRIER_READS;
+    let mut read = false;
     while left > 0 {
         left -= 1;
         let (msg, got, _) = net_read_frame_sized(
@@ -723,8 +731,9 @@ unsafe fn drain_barrier(s: &mut ModuleState, sys: &SyscallTable) {
             s.barrier_buf.len(),
         );
         if msg == 0 {
-            return;
+            return read;
         }
+        read = true;
         if s.active || msg != agg::MSG_COMMITTED_ENTRY {
             continue;
         }
@@ -734,6 +743,7 @@ unsafe fn drain_barrier(s: &mut ModuleState, sys: &SyscallTable) {
             on_verdict(s, sys, verdict);
         }
     }
+    read
 }
 
 /// Committed entries read in one step.
@@ -832,9 +842,9 @@ fn build_spec<'a>(
 }
 
 /// Emit a checkpoint on out[1] when the event interval has elapsed and the
-/// channel accepts it. Retried every step (independent of input) so a transient
-/// full/not-yet-ready channel never drops the checkpoint. Snapshots into
-/// ir_scratch (unused after load).
+/// channel accepts it. A full channel retains the record, and its drain steps
+/// the module again, so a transient full/not-yet-ready channel never drops the
+/// checkpoint. Snapshots into `ckpt_stage`.
 unsafe fn try_checkpoint(s: &mut ModuleState, sys: &SyscallTable) {
     if s.ckpt_chan < 0 {
         return;
@@ -874,233 +884,257 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
-
-        // Publish telemetry (throttled; zero-cost when no consumer). A stateful
-        // operator exports its saturation/late/correction and checkpoint/barrier
-        // state. Emitted before the early returns so a faulted / barrier-staged
-        // module still reports.
-        s.mode = if s.faulted {
-            Mode::Faulted.as_u8()
-        } else if !s.active {
-            Mode::BarrierWait.as_u8()
-        } else if s.cont_len < 36 {
-            Mode::AwaitingConfig.as_u8()
-        } else if s.emit_head < s.emit_tail || !s.ckpt_pending.is_empty() {
-            Mode::OutputBlocked.as_u8()
-        } else {
-            Mode::Ready.as_u8()
-        };
-        if let Some((midx, t)) = tlm_tick(sys, &mut s.tlm_last_ms) {
-            // ids 0..13: the baseline accounting block (events as inputs, window
-            // emissions as fan-out outputs).
-            acct_emit(sys, midx, t, 0, &s.acct);
-            // ids 14..: aggregation's own instruments. module_mode, then the
-            // saturation / late / correction counters and checkpoint/term health that
-            // an edge counter cannot express — each a refinement of the baseline, not
-            // a replacement. `emit_overflow` refines `outputs_failed`.
-            let b = ACCT_METRIC_COUNT as u16;
-            tlm_gauge(sys, midx, t, b, s.mode as u64);
-            tlm_counter(sys, midx, t, b + 1, s.emit_overflow as u64);
-            tlm_counter(sys, midx, t, b + 2, s.agg.lane_overflows() as u64);
-            tlm_counter(sys, midx, t, b + 3, s.agg.late_drops() as u64);
-            tlm_counter(sys, midx, t, b + 4, s.agg.corrections() as u64);
-            tlm_counter(sys, midx, t, b + 5, s.agg.pane_overflows() as u64);
-            tlm_counter(sys, midx, t, b + 6, s.agg.coll_overflows() as u64);
-            tlm_counter(sys, midx, t, b + 7, s.agg.emit_failures() as u64);
-            let since = if s.ckpt_chan >= 0 {
-                s.events_since_ckpt
-            } else {
-                s.events_since_prop
-            };
-            tlm_gauge(sys, midx, t, b + 8, since as u64);
-            tlm_gauge(sys, midx, t, b + 9, s.current_term);
-            // work units — window emissions produced (fold/finalize work).
-            tlm_counter(sys, midx, t, b + 10, s.acct.work_units);
-            // Emissions that withheld a value because a Count/Sum/Avg or a
-            // TopK sum overflowed i64.
-            tlm_counter(sys, midx, t, b + 11, s.agg.arith_overflows() as u64);
-            // Checkpoint proposals consensus refused (MSG_PROPOSAL_REFUSED).
-            tlm_counter(sys, midx, t, b + 12, s.refused as u64);
+        // Nothing wired in: no event, horizon or reply can ever arrive.
+        if s.in_chan < 0 && s.barrier_chan < 0 && s.assigned_chan < 0 && s.leader_chan < 0 {
+            return StepReturn::Done;
         }
+        let mut w = Wake::new(dev_millis(sys));
+        let r = agg_step(s, sys, &mut w);
+        // A refused proposal waits out its gate on the clock.
+        if s.raft_mode && !s.proposed && s.retry_at_ms > w.now() {
+            w.at(s.retry_at_ms);
+        }
+        if let Some(at) = tlm_next_ms(sys, s.tlm_last_ms) {
+            w.at(at);
+        }
+        w.arm(sys);
+        r
+    }
+}
 
-        // A present-but-invalid supplied checkpoint is a terminal fault: refuse
-        // input rather than run with silently-erased history.
-        if s.faulted {
+/// One step. Every record it moves reports `w.again()`, so the next pass looks
+/// for the next one; a step that moves nothing waits on its inputs, the drain of
+/// an output it found full, or the deadlines `module_step` arms.
+unsafe fn agg_step(s: &mut ModuleState, sys: &SyscallTable, w: &mut Wake) -> StepReturn {
+    // Publish telemetry (throttled; zero-cost when no consumer). A stateful
+    // operator exports its saturation/late/correction and checkpoint/barrier
+    // state. Emitted before the early returns so a faulted / barrier-staged
+    // module still reports.
+    s.mode = if s.faulted {
+        Mode::Faulted.as_u8()
+    } else if !s.active {
+        Mode::BarrierWait.as_u8()
+    } else if s.cont_len < 36 {
+        Mode::AwaitingConfig.as_u8()
+    } else if s.emit_head < s.emit_tail || !s.ckpt_pending.is_empty() {
+        Mode::OutputBlocked.as_u8()
+    } else {
+        Mode::Ready.as_u8()
+    };
+    if let Some((midx, t)) = tlm_tick(sys, &mut s.tlm_last_ms) {
+        // ids 0..13: the baseline accounting block (events as inputs, window
+        // emissions as fan-out outputs).
+        acct_emit(sys, midx, t, 0, &s.acct);
+        // ids 14..: aggregation's own instruments. module_mode, then the
+        // saturation / late / correction counters and checkpoint/term health that
+        // an edge counter cannot express — each a refinement of the baseline, not
+        // a replacement. `emit_overflow` refines `outputs_failed`.
+        let b = ACCT_METRIC_COUNT as u16;
+        tlm_gauge(sys, midx, t, b, s.mode as u64);
+        tlm_counter(sys, midx, t, b + 1, s.emit_overflow as u64);
+        tlm_counter(sys, midx, t, b + 2, s.agg.lane_overflows() as u64);
+        tlm_counter(sys, midx, t, b + 3, s.agg.late_drops() as u64);
+        tlm_counter(sys, midx, t, b + 4, s.agg.corrections() as u64);
+        tlm_counter(sys, midx, t, b + 5, s.agg.pane_overflows() as u64);
+        tlm_counter(sys, midx, t, b + 6, s.agg.coll_overflows() as u64);
+        tlm_counter(sys, midx, t, b + 7, s.agg.emit_failures() as u64);
+        let since = if s.ckpt_chan >= 0 {
+            s.events_since_ckpt
+        } else {
+            s.events_since_prop
+        };
+        tlm_gauge(sys, midx, t, b + 8, since as u64);
+        tlm_gauge(sys, midx, t, b + 9, s.current_term);
+        // work units — window emissions produced (fold/finalize work).
+        tlm_counter(sys, midx, t, b + 10, s.acct.work_units);
+        // Emissions that withheld a value because a Count/Sum/Avg or a
+        // TopK sum overflowed i64.
+        tlm_counter(sys, midx, t, b + 11, s.agg.arith_overflows() as u64);
+        // Checkpoint proposals consensus refused (MSG_PROPOSAL_REFUSED).
+        tlm_counter(sys, midx, t, b + 12, s.refused as u64);
+    }
+
+    // A present-but-invalid supplied checkpoint is a terminal fault: refuse
+    // input rather than run with silently-erased history.
+    if s.faulted {
+        return StepReturn::Continue;
+    }
+
+    // Distributed activation barrier: while staged behind an unmet barrier,
+    // drain commit horizons and process NO events (upstream back-pressures on
+    // record_in). In raft-propose mode also drive the producer loop: learn
+    // the term, propose our checkpoint, learn its index, then wait for the
+    // commit horizon to cross it. Once crossed the module activates and runs.
+    if !s.active {
+        if s.raft_mode {
+            w.again_if(drain_leader(s, sys));
+            try_propose(s, sys);
+            w.again_if(drain_assigned(s, sys));
+        }
+        w.again_if(drain_barrier(s, sys));
+        if !s.active {
             return StepReturn::Continue;
         }
-
-        // Distributed activation barrier: while staged behind an unmet barrier,
-        // drain commit horizons and process NO events (upstream back-pressures on
-        // record_in). In raft-propose mode also drive the producer loop: learn
-        // the term, propose our checkpoint, learn its index, then wait for the
-        // commit horizon to cross it. Once crossed the module activates and runs.
-        if !s.active {
-            if s.raft_mode {
-                drain_leader(s, sys);
-                try_propose(s, sys);
-                drain_assigned(s, sys);
-            }
-            drain_barrier(s, sys);
-            if !s.active {
-                return StepReturn::Continue;
-            }
-        } else {
-            drain_barrier(s, sys);
-            if s.raft_mode {
-                drain_leader(s, sys);
-            }
+    } else {
+        w.again_if(drain_barrier(s, sys));
+        if s.raft_mode {
+            w.again_if(drain_leader(s, sys));
         }
+    }
 
-        // Drain any retained window emissions before admitting the next event. One
-        // frame per step, all-or-nothing: a full output ring leaves the frame in the
-        // queue (head not advanced) to retry, and the next event is not admitted
-        // until the queue empties — so a fan-out event never loses an emission under
-        // RETRY. Byte cursors are u32 because the queue exceeds 64 KiB.
-        if s.emit_head < s.emit_tail {
-            let head = s.emit_head as usize;
-            let flen = u16::from_le_bytes([s.emit_q[head], s.emit_q[head + 1]]) as usize;
-            let poll_out = (sys.channel_poll)(s.out_chan, 0x02);
-            if poll_out > 0 && (poll_out as u32 & 0x02) != 0 {
-                let w = (sys.channel_write)(s.out_chan, s.emit_q.as_ptr().add(head + 2), flen);
-                if w == flen as i32 {
-                    s.emit_head += (2 + flen) as u32;
-                    s.acct.output_drained(flen as u32);
-                    if s.emit_head >= s.emit_tail {
-                        s.emit_head = 0;
-                        s.emit_tail = 0;
-                        // The whole queue drained: this event's every emission is
-                        // delivered, so the in-flight event is now resolved.
-                        s.acct.input_succeeded();
-                    }
+    // Drain any retained window emissions before admitting the next event. One
+    // frame per step, all-or-nothing: a full output ring leaves the frame in the
+    // queue (head not advanced) until the ring drains, and the next event is not
+    // admitted until the queue empties — so a fan-out event never loses an
+    // emission under RETRY. Byte cursors are u32 because the queue exceeds 64 KiB.
+    if s.emit_head < s.emit_tail {
+        let head = s.emit_head as usize;
+        let flen = u16::from_le_bytes([s.emit_q[head], s.emit_q[head + 1]]) as usize;
+        let poll_out = (sys.channel_poll)(s.out_chan, 0x02);
+        if poll_out > 0 && (poll_out as u32 & 0x02) != 0 {
+            let n = (sys.channel_write)(s.out_chan, s.emit_q.as_ptr().add(head + 2), flen);
+            if n == flen as i32 {
+                w.again();
+                s.emit_head += (2 + flen) as u32;
+                s.acct.output_drained(flen as u32);
+                if s.emit_head >= s.emit_tail {
+                    s.emit_head = 0;
+                    s.emit_tail = 0;
+                    // The whole queue drained: this event's every emission is
+                    // delivered, so the in-flight event is now resolved.
+                    s.acct.input_succeeded();
                 }
             }
-            return StepReturn::Continue;
         }
-
-        // Checkpoint only when no emissions are pending — a checkpoint must not get
-        // ahead of undelivered output. Retried every step until accepted.
-        try_checkpoint(s, sys);
-
-        // ONGOING replicated checkpoint (raft-propose mode, post-activation): every
-        // `checkpoint_every` events, propose the current state as a NEW generation
-        // with a fresh correlation id — so state is periodically replicated, not
-        // only fenced once at boot. A term change re-proposes under the new
-        // term (drain_leader keeps `current_term` current). Delivery is checked in
-        // `try_propose`; the boot gate is not re-driven here — commit-acknowledged
-        // retry-until-durable is clustor-coordinated.
-        if s.raft_mode {
-            // Refusals of an ongoing proposal, so its correlation is freed and
-            // it is proposed again (`repropose`) rather than lost.
-            drain_assigned(s, sys);
-        }
-        if s.raft_mode && s.ckpt_every > 0 && (s.events_since_prop >= s.ckpt_every || s.repropose) {
-            if s.proposed {
-                s.corr = s.corr.wrapping_add(1);
-                s.proposed = false;
-            }
-            try_propose(s, sys);
-            if s.proposed {
-                s.events_since_prop = 0;
-                s.repropose = false;
-            }
-        }
-
-        if s.in_chan < 0 || s.cont_len < 36 {
-            return StepReturn::Continue;
-        }
-        let cont_len = s.cont_len as usize;
-
-        // Parse the param container into an AggSpec (borrows a raw view of s.cont,
-        // so it does not tie up a borrow of `s`).
-        let mut ops = [OpSpec {
-            kind: agg::AggOp::Count,
-            selector: &[],
-            sel_cost: 0,
-            predicate: &[],
-            pred_cost: 0,
-        }; MAX_OPS];
-        let cont = core::slice::from_raw_parts(s.cont.as_ptr(), cont_len);
-        let Some((spec, _nops)) = build_spec(cont, &mut ops) else {
-            return StepReturn::Continue;
-        };
-
-        // Admit exactly one whole typed event frame (peek-confirmed, never partial).
-        let inch = SysChan::new(sys, s.in_chan);
-        let read = match admit_frame(&inch, &mut s.in_buf, frame_len) {
-            Admit::Complete(nn) => {
-                s.acct.admit_input(nn as u64);
-                nn
-            }
-            Admit::Empty | Admit::NeedMore => return StepReturn::Continue,
-            Admit::BoundaryLost => {
-                // An event frame beyond max_record: observed and rejected.
-                let _ = drain_all(&inch, &mut s.in_buf);
-                s.acct.reject_input(0);
-                return StepReturn::Continue;
-            }
-            // A channel fault before an event is framed is a dependency error.
-            Admit::ChanError(_) => return StepReturn::Continue,
-        };
-        let frame = core::slice::from_raw_parts(s.in_buf.as_ptr(), read);
-
-        // Ingest the event, CAPTURING every window emission into the queue instead of
-        // writing inline. `ingest` commits its state; the captured emissions are then
-        // drained over the following steps. Raw pointers into the queue fields so the
-        // emit closure does not borrow `s` while `ingest` holds `&mut s.agg`.
-        let eq_ptr = s.emit_q.as_mut_ptr();
-        let tail_ptr = &mut s.emit_tail as *mut u32;
-        let mut overflow = false;
-        // Fan-out accounting: how many emissions this event captured (and their total
-        // bytes) versus how many the bounded queue could not hold.
-        let mut captured: u32 = 0;
-        let mut captured_bytes: u32 = 0;
-        let mut dropped: u32 = 0;
-        let lost = s.agg.answers_lost();
-        let folded = ingest(&mut s.agg, &spec, frame, |out_frame| {
-            let flen = out_frame.len();
-            let t = *tail_ptr as usize;
-            if flen > EMIT_FRAME_MAX || t + 2 + flen > EMIT_Q_CAP {
-                // A single event exceeded the queue's proven bound — a bounded-state
-                // overflow, counted like lane/pane overflow, never a silent loss.
-                overflow = true;
-                dropped += 1;
-                return;
-            }
-            *eq_ptr.add(t) = (flen & 0xff) as u8;
-            *eq_ptr.add(t + 1) = ((flen >> 8) & 0xff) as u8;
-            core::ptr::copy_nonoverlapping(out_frame.as_ptr(), eq_ptr.add(t + 2), flen);
-            *tail_ptr = (t + 2 + flen) as u32;
-            captured += 1;
-            captured_bytes += flen as u32;
-        });
-        if overflow {
-            s.emit_overflow = s.emit_overflow.wrapping_add(1);
-        }
-        // Account the event's fan-out: captured emissions are generated+pending (they
-        // drain over the following steps); dropped emissions are generated+failed. An
-        // event that produced NO retained emission has met its output obligation now
-        // and is resolved immediately; otherwise it resolves when the queue drains.
-        if captured > 0 {
-            s.acct.outputs_staged_bulk(captured, captured_bytes);
-        }
-        // An answer the engine could not give at all failed too.
-        dropped += s.agg.answers_lost().saturating_sub(lost);
-        if dropped > 0 {
-            s.acct.outputs_failed_bulk(dropped);
-        }
-        if captured == 0 {
-            if folded.is_ok() {
-                s.acct.input_succeeded();
-            } else {
-                // Refused: a key, time or value the engine cannot read. It
-                // moved no state.
-                s.acct.input_failed();
-            }
-        }
-        // work units: this event's window emissions are its fold/finalize work.
-        s.acct.add_work(captured as u64);
-        s.events_since_ckpt = s.events_since_ckpt.wrapping_add(1);
-        s.events_since_prop = s.events_since_prop.wrapping_add(1);
-        StepReturn::Continue
+        return StepReturn::Continue;
     }
+
+    // Checkpoint only when no emissions are pending — a checkpoint must not get
+    // ahead of undelivered output. Retried until accepted: a full ring steps
+    // the module again when it drains.
+    try_checkpoint(s, sys);
+
+    // ONGOING replicated checkpoint (raft-propose mode, post-activation): every
+    // `checkpoint_every` events, propose the current state as a NEW generation
+    // with a fresh correlation id — so state is periodically replicated, not
+    // only fenced once at boot. A term change re-proposes under the new
+    // term (drain_leader keeps `current_term` current). Delivery is checked in
+    // `try_propose`; the boot gate is not re-driven here — commit-acknowledged
+    // retry-until-durable is clustor-coordinated.
+    if s.raft_mode {
+        // Refusals of an ongoing proposal, so its correlation is freed and
+        // it is proposed again (`repropose`) rather than lost.
+        w.again_if(drain_assigned(s, sys));
+    }
+    if s.raft_mode && s.ckpt_every > 0 && (s.events_since_prop >= s.ckpt_every || s.repropose) {
+        if s.proposed {
+            s.corr = s.corr.wrapping_add(1);
+            s.proposed = false;
+        }
+        try_propose(s, sys);
+        if s.proposed {
+            s.events_since_prop = 0;
+            s.repropose = false;
+        }
+    }
+
+    if s.in_chan < 0 || s.cont_len < 36 {
+        return StepReturn::Continue;
+    }
+    let cont_len = s.cont_len as usize;
+
+    // Parse the param container into an AggSpec (borrows a raw view of s.cont,
+    // so it does not tie up a borrow of `s`).
+    let mut ops = [OpSpec {
+        kind: agg::AggOp::Count,
+        selector: &[],
+        sel_cost: 0,
+        predicate: &[],
+        pred_cost: 0,
+    }; MAX_OPS];
+    let cont = core::slice::from_raw_parts(s.cont.as_ptr(), cont_len);
+    let Some((spec, _nops)) = build_spec(cont, &mut ops) else {
+        return StepReturn::Continue;
+    };
+
+    // Admit exactly one whole typed event frame (peek-confirmed, never partial).
+    let inch = SysChan::new(sys, s.in_chan);
+    let read = match admit_frame(&inch, &mut s.in_buf, frame_len) {
+        Admit::Complete(nn) => {
+            s.acct.admit_input(nn as u64);
+            w.again();
+            nn
+        }
+        Admit::Empty | Admit::NeedMore => return StepReturn::Continue,
+        Admit::BoundaryLost => {
+            // An event frame beyond max_record: observed and rejected.
+            let _ = drain_all(&inch, &mut s.in_buf);
+            s.acct.reject_input(0);
+            w.again();
+            return StepReturn::Continue;
+        }
+        // A channel fault before an event is framed is a dependency error.
+        Admit::ChanError(_) => return StepReturn::Continue,
+    };
+    let frame = core::slice::from_raw_parts(s.in_buf.as_ptr(), read);
+
+    // Ingest the event, CAPTURING every window emission into the queue instead of
+    // writing inline. `ingest` commits its state; the captured emissions are then
+    // drained over the following steps. Raw pointers into the queue fields so the
+    // emit closure does not borrow `s` while `ingest` holds `&mut s.agg`.
+    let eq_ptr = s.emit_q.as_mut_ptr();
+    let tail_ptr = &mut s.emit_tail as *mut u32;
+    let mut overflow = false;
+    // Fan-out accounting: how many emissions this event captured (and their total
+    // bytes) versus how many the bounded queue could not hold.
+    let mut captured: u32 = 0;
+    let mut captured_bytes: u32 = 0;
+    let mut dropped: u32 = 0;
+    let lost = s.agg.answers_lost();
+    let folded = ingest(&mut s.agg, &spec, frame, |out_frame| {
+        let flen = out_frame.len();
+        let t = *tail_ptr as usize;
+        if flen > EMIT_FRAME_MAX || t + 2 + flen > EMIT_Q_CAP {
+            // A single event exceeded the queue's proven bound — a bounded-state
+            // overflow, counted like lane/pane overflow, never a silent loss.
+            overflow = true;
+            dropped += 1;
+            return;
+        }
+        *eq_ptr.add(t) = (flen & 0xff) as u8;
+        *eq_ptr.add(t + 1) = ((flen >> 8) & 0xff) as u8;
+        core::ptr::copy_nonoverlapping(out_frame.as_ptr(), eq_ptr.add(t + 2), flen);
+        *tail_ptr = (t + 2 + flen) as u32;
+        captured += 1;
+        captured_bytes += flen as u32;
+    });
+    if overflow {
+        s.emit_overflow = s.emit_overflow.wrapping_add(1);
+    }
+    // Account the event's fan-out: captured emissions are generated+pending (they
+    // drain over the following steps); dropped emissions are generated+failed. An
+    // event that produced NO retained emission has met its output obligation now
+    // and is resolved immediately; otherwise it resolves when the queue drains.
+    if captured > 0 {
+        s.acct.outputs_staged_bulk(captured, captured_bytes);
+    }
+    // An answer the engine could not give at all failed too.
+    dropped += s.agg.answers_lost().saturating_sub(lost);
+    if dropped > 0 {
+        s.acct.outputs_failed_bulk(dropped);
+    }
+    if captured == 0 {
+        if folded.is_ok() {
+            s.acct.input_succeeded();
+        } else {
+            // Refused: a key, time or value the engine cannot read. It
+            // moved no state.
+            s.acct.input_failed();
+        }
+    }
+    // work units: this event's window emissions are its fold/finalize work.
+    s.acct.add_work(captured as u64);
+    s.events_since_ckpt = s.events_since_ckpt.wrapping_add(1);
+    s.events_since_prop = s.events_since_prop.wrapping_add(1);
+    StepReturn::Continue
 }

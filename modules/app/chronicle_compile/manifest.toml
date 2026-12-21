@@ -32,10 +32,15 @@ default  = true
 requires_contract = "fs"
 access            = "read"
 
+# The applet writes a program or a refusal in records of at most 4096 bytes
+# (`WRITE_CHUNK`), each whole or not at all, and a record larger than the ring
+# is refused outright: the ring holds one with its length prefix.
 [[ports]]
 name         = "output"
 direction    = "output"
 content_type = "OctetStream"
+max_record   = 4096
+buffer_size  = 4098
 
 [[ports]]
 name         = "diagnostics"
@@ -43,6 +48,8 @@ index        = 1
 direction    = "output"
 content_type = "OctetStream"
 required     = false
+max_record   = 4096
+buffer_size  = 4098
 
 [[ports]]
 name         = "exit"
@@ -50,6 +57,7 @@ index        = 2
 direction    = "output"
 content_type = "OctetStream"
 required     = false
+max_record   = 4
 
 [observability]
 exempt = "build-time tool: compiles one program and finishes"

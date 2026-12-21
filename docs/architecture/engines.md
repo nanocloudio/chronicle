@@ -266,10 +266,19 @@ Source: `modules/common/pack_core.rs`, `modules/common/lower_core.rs`,
 The steady-state modules share one framed-admission and pending-delivery
 discipline (`io_core.rs`): a whole typed frame is admitted without consuming it
 until it is complete, at most one record is in flight per step, and a blocked
-output is retained and driven again, never dropped. The expression and decision
-modules' step logic is a core that also builds off-device
-(`expression_step_core.rs`, `decision_step_core.rs`), and each module's
-`module_step` is a thin ABI adapter over it.
+output is retained and driven again when its ring drains, never dropped. The
+expression and decision modules' step logic is a core that also builds
+off-device (`expression_step_core.rs`, `decision_step_core.rs`), and each
+module's `module_step` is a thin ABI adapter over it.
+
+A module is stepped only when something wakes it. A step that moved a record
+asks for the next pass, since bytes left unread on an input do not wake it
+again; a step that moved nothing waits for a write to one of its inputs, the
+drain of an output it found full, or a deadline it armed: a refused checkpoint
+proposal's retry, and the telemetry snapshot while a consumer collects it. Each
+module arms that wake once per step (`wake_core.rs`). `chronicle_compile`, a
+source with no input, steps itself while it reads, compiles and writes, waits
+on the FS provider's answer or a full output, and finishes `Done`.
 
 Every record a module observes is classified into exactly one disposition by a
 common accounting taxonomy (`accounting_core.rs`), and its identities hold by
@@ -286,7 +295,8 @@ bound that shapes what a module admits is in the [limit
 register](limit-register.md), and each module's ports and instruments are in the
 [resource summary](resource-summary.md).
 
-Source: `modules/common/io_core.rs`, `modules/common/accounting_core.rs`.
+Source: `modules/common/io_core.rs`, `modules/common/accounting_core.rs`,
+`modules/common/wake_core.rs`.
 
 ## Safety
 

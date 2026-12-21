@@ -12,9 +12,11 @@
 // `Chan::write` promises `0` ("retain and retry"). A FIFO write is all-or-nothing,
 // so `POLL_OUT` (some space) followed by a frame larger than that space is exactly
 // this case, and it is transient: the frame must be retained and retried, never
-// counted as a failure that drops it. A frame larger than the whole ring would
-// retain forever; the loader refuses any wiring whose declared `max_record`
-// exceeds the ring, and every module mounting this seam declares one.
+// counted as a failure that drops it. A frame larger than the whole ring (its
+// length prefix included) could never fit: the kernel refuses it as `INVALID`,
+// which passes through as a failure. The composer refuses any wiring whose
+// declared `max_record` exceeds the ring, and every module mounting this seam
+// declares one.
 
 /// A borrowed `(syscall table, handle)` pair presented as an `io_core::Chan`.
 pub struct SysChan<'a> {

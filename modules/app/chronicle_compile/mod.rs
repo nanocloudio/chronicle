@@ -217,15 +217,31 @@ fn refuse_overlong(s: &mut State) {
     finish(s, p, 1);
 }
 
+/// The FS contract's "not decided yet": the provider steps this module again
+/// once it can answer, so the step waits rather than failing.
+const fn fs_pending(n: i32) -> bool {
+    n == abi::kernel_abi::answer::RETRY || n == abi::kernel_abi::answer::IN_PROGRESS
+}
+
+/// What a step of the applet left: more to do in the next pass, or a wait on
+/// the FS provider or a full output, whose answer steps it again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    Again,
+    Wait,
+}
+
 /// One step of reading the plan into `src`.
-fn step_read(s: &mut State) {
+fn step_read(s: &mut State) -> Next {
     let sys = unsafe { &*s.syscalls };
     if s.file < 0 {
         if s.overlong != 0 {
-            return refuse_overlong(s);
+            refuse_overlong(s);
+            return Next::Again;
         }
         if s.input_len == 0 {
-            return refuse(s, b"error: no input plan\n");
+            refuse(s, b"error: no input plan\n");
+            return Next::Again;
         }
         let mut path = [0u8; MAX_PATH + 1];
         path[..s.input_len].copy_from_slice(&s.input[..s.input_len]);
@@ -239,11 +255,15 @@ fn step_read(s: &mut State) {
                 0,
             )
         };
+        if fs_pending(file) {
+            return Next::Wait;
+        }
         if file < 0 {
-            return refuse(s, b"error: cannot open the plan\n");
+            refuse(s, b"error: cannot open the plan\n");
+            return Next::Again;
         }
         s.file = file;
-        return;
+        return Next::Again;
     }
     if s.src_len == PLAN_BUF {
         // Full: one byte more says the plan is past the bound.
@@ -256,18 +276,19 @@ fn step_read(s: &mut State) {
             let mut p = append(&mut s.w.out, 0, b"error: the plan is larger than the ");
             p = tc::append_u32(&mut s.w.out, p, PLAN_BUF as u32);
             p = append(&mut s.w.out, p, b" bytes the step reads\n");
-            return finish(s, p, 1);
+            finish(s, p, 1);
+            return Next::Again;
         }
-        if n == abi::kernel_abi::answer::RETRY {
-            return;
-        }
-        if n < 0 {
-            close(s);
-            return refuse(s, b"error: cannot read the plan\n");
+        if fs_pending(n) {
+            return Next::Wait;
         }
         close(s);
-        s.phase = PH_COMPILE;
-        return;
+        if n < 0 {
+            refuse(s, b"error: cannot read the plan\n");
+        } else {
+            s.phase = PH_COMPILE;
+        }
+        return Next::Again;
     }
     let room = (PLAN_BUF - s.src_len).min(READ_CHUNK);
     let n = unsafe {
@@ -285,10 +306,13 @@ fn step_read(s: &mut State) {
     } else if n == 0 {
         close(s);
         s.phase = PH_COMPILE;
-    } else if n != abi::kernel_abi::answer::RETRY {
+    } else if fs_pending(n) {
+        return Next::Wait;
+    } else {
         close(s);
         refuse(s, b"error: cannot read the plan\n");
     }
+    Next::Again
 }
 
 fn close(s: &mut State) {
@@ -339,7 +363,18 @@ fn step_compile(s: &mut State) {
     finish(s, n, code);
 }
 
-fn send(sys: &SyscallTable, chan: i32, buf: &[u8], sent: &mut usize) -> bool {
+/// How far a send got.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// Every byte is on the channel.
+    All,
+    /// The ring is full: its drain steps the module again.
+    Full,
+    /// The channel refused the write outright: nothing more will cross it.
+    Refused,
+}
+
+fn send(sys: &SyscallTable, chan: i32, buf: &[u8], sent: &mut usize) -> Sent {
     while *sent < buf.len() {
         let w = unsafe {
             (sys.channel_write)(
@@ -348,12 +383,15 @@ fn send(sys: &SyscallTable, chan: i32, buf: &[u8], sent: &mut usize) -> bool {
                 (buf.len() - *sent).min(WRITE_CHUNK),
             )
         };
+        if w == abi::kernel_abi::answer::RETRY {
+            return Sent::Full;
+        }
         if w <= 0 {
-            return false;
+            return Sent::Refused;
         }
         *sent += w as usize;
     }
-    true
+    Sent::All
 }
 
 // --- Module ABI ----------------------------------------------------------
@@ -404,39 +442,60 @@ pub unsafe extern "C" fn module_step(state: *mut c_void) -> StepReturn {
     }
     let s = &mut *(state as *mut State);
     let sys = &*s.syscalls;
-    match s.phase {
-        PH_READ => {
-            step_read(s);
-            StepReturn::Continue
-        }
+    // A source: nothing writes to it, so a phase that has more to do steps
+    // again itself, and one that waits is stepped by the FS provider's answer
+    // or by an output's drain. Finished, it is `Done`.
+    let next = match s.phase {
+        PH_READ => step_read(s),
         PH_COMPILE => {
             step_compile(s);
-            StepReturn::Continue
+            Next::Again
         }
         PH_WRITE => {
-            let done = if s.code == 0 {
-                s.output < 0 || send(sys, s.output, &s.w.out[..s.send_len], &mut s.sent)
+            let sent = if s.code == 0 {
+                if s.output < 0 {
+                    Sent::All
+                } else {
+                    send(sys, s.output, &s.w.out[..s.send_len], &mut s.sent)
+                }
             } else if s.diagnostics >= 0 {
                 send(sys, s.diagnostics, &s.w.diag[..s.send_len], &mut s.sent)
             } else {
                 dev_log(sys, 1, s.w.diag.as_ptr(), s.send_len);
-                true
+                Sent::All
             };
-            if done {
-                s.phase = PH_EXIT;
+            match sent {
+                Sent::All => {
+                    s.phase = PH_EXIT;
+                    Next::Again
+                }
+                Sent::Full => Next::Wait,
+                Sent::Refused => {
+                    let m: &'static [u8] =
+                        b"[chronicle_compile] the output channel refused the result";
+                    dev_log(sys, 1, m.as_ptr(), m.len());
+                    if s.code == 0 {
+                        s.code = 1;
+                    }
+                    s.phase = PH_EXIT;
+                    Next::Again
+                }
             }
-            StepReturn::Continue
         }
         PH_EXIT => {
             let code = s.code.to_le_bytes();
-            if s.exit < 0 || send(sys, s.exit, &code, &mut s.exit_sent) {
+            if s.exit < 0 || send(sys, s.exit, &code, &mut s.exit_sent) != Sent::Full {
                 s.phase = PH_DONE;
                 return StepReturn::Done;
             }
-            StepReturn::Continue
+            Next::Wait
         }
-        _ => StepReturn::Done,
+        _ => return StepReturn::Done,
+    };
+    if next == Next::Again {
+        dev_wake_self(sys);
     }
+    StepReturn::Continue
 }
 
 fluxor_rt::wasm_entry!();

@@ -50,6 +50,8 @@ use dec::{
 
 // Telemetry emit helpers — crate root, after the SDK runtime so its primitives are in scope.
 include!("../../common/telemetry_core.rs");
+// The step's next wake, armed once before it returns.
+include!("../../common/wake_core.rs");
 
 /// One typed record frame, in and out.
 ///
@@ -278,85 +280,110 @@ pub extern "C" fn module_step(state: *mut u8) -> StepReturn {
     unsafe {
         let s = &mut *(state as *mut ModuleState);
         let sys = &*s.syscalls;
-
-        s.mode = if s.faulted != 0 {
-            Mode::Faulted.as_u8()
-        } else if s.cont_len == 0 {
-            Mode::AwaitingConfig.as_u8()
-        } else if !s.pending.is_empty() {
-            Mode::OutputBlocked.as_u8()
-        } else {
-            Mode::Ready.as_u8()
-        };
-        if let Some((midx, t)) = tlm_tick(sys, &mut s.tlm_last_ms) {
-            // ids 0..13: the baseline accounting block.
-            acct_emit(sys, midx, t, 0, &s.acct);
-            // ids 14..: decision's own instruments. module_mode, the init
-            // fault flag, the failure-reason splits (frame, encode, and absent
-            // at the end, as ids are wire positions), and the `Fired` audit —
-            // no_match count and the last rule index (0xFFFF = default).
-            let b = ACCT_METRIC_COUNT as u16;
-            tlm_gauge(sys, midx, t, b, s.mode as u64);
-            tlm_gauge(sys, midx, t, b + 1, s.faulted as u64);
-            tlm_counter(sys, midx, t, b + 2, s.errors_frame as u64);
-            tlm_counter(sys, midx, t, b + 3, s.errors_encode as u64);
-            tlm_counter(sys, midx, t, b + 4, s.no_match as u64);
-            tlm_gauge(sys, midx, t, b + 5, s.last_rule as u64);
-            // work units — VM instructions across predicates + the chosen result.
-            tlm_counter(sys, midx, t, b + 6, s.acct.work_units);
-            tlm_counter(sys, midx, t, b + 7, s.errors_absent as u64);
+        // Nothing wired in: no record can ever arrive.
+        if s.in_chan < 0 {
+            return StepReturn::Done;
         }
-
-        if s.in_chan < 0 || s.cont_len == 0 || s.faulted != 0 {
-            return StepReturn::Continue;
-        }
-        let inch = SysChan::new(sys, s.in_chan);
-        let outch = SysChan::new(sys, s.out_chan);
-        let cont_len = s.cont_len as usize;
-        // The whole record lifecycle lives in `decision_step` over the io_core seam;
-        // the shell only adapts the ABI and maps the disposition to counters.
-        let mut ran = Ran::Nothing;
-        let r = decision_step(
-            &inch,
-            &outch,
-            &mut s.in_buf,
-            &mut s.out_buf,
-            &mut s.pending,
-            &s.cont[..cont_len],
-            &mut ran,
-            &mut s.acct,
+        let mut w = Wake::new(dev_millis(sys));
+        // One record a step. A step that admitted or delivered one looks for the
+        // next in the next pass; one that moved nothing waits for a write to
+        // `record_in` or the drain of `result_out`.
+        let moved = (
+            s.acct.inputs_observed,
+            s.acct.outputs_delivered,
+            s.acct.outputs_failed,
         );
-        // The audit: which branch produced the result, or where a run that
-        // decided nothing stopped.
-        match ran {
-            Ran::Fired(Branch::Rule(i)) => s.last_rule = u16::from(i),
-            Ran::Fired(Branch::Default) => {
-                s.last_rule = 0xFFFF;
-                s.no_match = s.no_match.wrapping_add(1);
-            }
-            Ran::Undecided(u) => {
-                if u.error == DecisionError::Absent {
-                    s.errors_absent = s.errors_absent.wrapping_add(1);
-                }
-                failed_closed(s, sys, u);
-            }
-            Ran::Nothing => {}
+        let r = step(s, sys);
+        w.again_if(
+            moved
+                != (
+                    s.acct.inputs_observed,
+                    s.acct.outputs_delivered,
+                    s.acct.outputs_failed,
+                ),
+        );
+        if let Some(at) = tlm_next_ms(sys, s.tlm_last_ms) {
+            w.at(at);
         }
-        // The step core has already recorded every disposition into `acct`. The
-        // wrapper adds the failure-reason SPLITS that refine `inputs_failed`: a
-        // frame-decode failure (a miswired channel) and an oversized-result
-        // encode failure; `errors_absent` is counted from the audit above.
-        match r {
-            StepResult::Failed(Reason::Malformed) => {
-                s.errors_frame = s.errors_frame.wrapping_add(1)
-            }
-            StepResult::Failed(Reason::TooLarge) => {
-                s.errors_encode = s.errors_encode.wrapping_add(1)
-            }
-            _ => {}
-        }
-        StepReturn::Continue
+        w.arm(sys);
+        r
     }
+}
+
+unsafe fn step(s: &mut ModuleState, sys: &SyscallTable) -> StepReturn {
+    s.mode = if s.faulted != 0 {
+        Mode::Faulted.as_u8()
+    } else if s.cont_len == 0 {
+        Mode::AwaitingConfig.as_u8()
+    } else if !s.pending.is_empty() {
+        Mode::OutputBlocked.as_u8()
+    } else {
+        Mode::Ready.as_u8()
+    };
+    if let Some((midx, t)) = tlm_tick(sys, &mut s.tlm_last_ms) {
+        // ids 0..13: the baseline accounting block.
+        acct_emit(sys, midx, t, 0, &s.acct);
+        // ids 14..: decision's own instruments. module_mode, the init
+        // fault flag, the failure-reason splits (frame, encode, and absent
+        // at the end, as ids are wire positions), and the `Fired` audit —
+        // no_match count and the last rule index (0xFFFF = default).
+        let b = ACCT_METRIC_COUNT as u16;
+        tlm_gauge(sys, midx, t, b, s.mode as u64);
+        tlm_gauge(sys, midx, t, b + 1, s.faulted as u64);
+        tlm_counter(sys, midx, t, b + 2, s.errors_frame as u64);
+        tlm_counter(sys, midx, t, b + 3, s.errors_encode as u64);
+        tlm_counter(sys, midx, t, b + 4, s.no_match as u64);
+        tlm_gauge(sys, midx, t, b + 5, s.last_rule as u64);
+        // work units — VM instructions across predicates + the chosen result.
+        tlm_counter(sys, midx, t, b + 6, s.acct.work_units);
+        tlm_counter(sys, midx, t, b + 7, s.errors_absent as u64);
+    }
+
+    if s.in_chan < 0 || s.cont_len == 0 || s.faulted != 0 {
+        return StepReturn::Continue;
+    }
+    let inch = SysChan::new(sys, s.in_chan);
+    let outch = SysChan::new(sys, s.out_chan);
+    let cont_len = s.cont_len as usize;
+    // The whole record lifecycle lives in `decision_step` over the io_core seam;
+    // the shell only adapts the ABI and maps the disposition to counters.
+    let mut ran = Ran::Nothing;
+    let r = decision_step(
+        &inch,
+        &outch,
+        &mut s.in_buf,
+        &mut s.out_buf,
+        &mut s.pending,
+        &s.cont[..cont_len],
+        &mut ran,
+        &mut s.acct,
+    );
+    // The audit: which branch produced the result, or where a run that
+    // decided nothing stopped.
+    match ran {
+        Ran::Fired(Branch::Rule(i)) => s.last_rule = u16::from(i),
+        Ran::Fired(Branch::Default) => {
+            s.last_rule = 0xFFFF;
+            s.no_match = s.no_match.wrapping_add(1);
+        }
+        Ran::Undecided(u) => {
+            if u.error == DecisionError::Absent {
+                s.errors_absent = s.errors_absent.wrapping_add(1);
+            }
+            failed_closed(s, sys, u);
+        }
+        Ran::Nothing => {}
+    }
+    // The step core has already recorded every disposition into `acct`. The
+    // wrapper adds the failure-reason SPLITS that refine `inputs_failed`: a
+    // frame-decode failure (a miswired channel) and an oversized-result
+    // encode failure; `errors_absent` is counted from the audit above.
+    match r {
+        StepResult::Failed(Reason::Malformed) => s.errors_frame = s.errors_frame.wrapping_add(1),
+        StepResult::Failed(Reason::TooLarge) => s.errors_encode = s.errors_encode.wrapping_add(1),
+        _ => {}
+    }
+    StepReturn::Continue
 }
 
 /// A run that decided nothing: no rule and no default fired, and nothing was
